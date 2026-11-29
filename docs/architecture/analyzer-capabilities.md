@@ -312,7 +312,7 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
    - `module`: The root file scope (exactly one per submission, `scope_id = "<module>"`).
    - `function`: Top-level or nested functions.
    - `method`: Functions defined within a class body.
-   - `class`: Class body definitions.
+   - `class_body`: Class body definitions. The public scope type is canonically `class_body` (matching `PublicScopeType` in `backend/app/schemas/metrics.py` and `backend/app/analyzers/scope_discovery.py`), distinguishing class definition suites from functions, methods, and modules.
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
@@ -333,20 +333,156 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 | **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
 
-### 11.2 Acceptance Consideration 14 Clarification
+### 11.2 Execution Paths and Runtime Integration
+
+The HTTP analysis endpoint (`POST /api/analyze`) processes incoming submissions through two distinct runtime execution paths depending on whether syntax parsing succeeds:
+
+```text
+Path A: Successful Parsing
+--------------------------
+POST /api/analyze
+       |
+       v
+AnalyzeRequest
+       |
+       v
+AnalysisService.analyze_code()
+       |
+       v
+SafeASTParser.parse_code()
+       |
+       v
+Successful AST (ast.Module)
+       |
+       v
+ComplexityAnalyzer.analyze()
+       |
+       v
+UnifiedMetricsPipeline.run()
+       |
+       v
+AnalyzeResponse
+(scope_metrics, project_metrics populated)
+```
+
+```text
+Path B: Parsing Failure
+-----------------------
+POST /api/analyze
+       |
+       v
+AnalyzeRequest
+       |
+       v
+AnalysisService.analyze_code()
+       |
+       v
+SafeASTParser.parse_code()
+       |
+       v
+Syntax / Resource Error (SyntaxErrorInfo)
+       |
+       v
+Early error-response return
+(AnalyzeResponse with success=False, error populated)
+```
+
+#### Runtime Sequence Distinctions
+
+1. **Successful Parsing Path**:
+   - `AnalysisService.analyze_code()` delegates source text to `SafeASTParser.parse_code()`.
+   - On successful validation and tree creation, `AnalysisService` passes the parsed AST to `ComplexityAnalyzer.analyze()`.
+   - `ComplexityAnalyzer.analyze()` immediately executes `UnifiedMetricsPipeline.run(tree)`.
+   - The returned `scope_metrics` and `project_metrics` populate the top-level `AnalyzeResponse`.
+   - These dynamic metrics are serialized in the HTTP 200 response body for frontend consumption.
+2. **Parsing Failure Path**:
+   - If `SafeASTParser.parse_code()` encounters a Python syntax error or violates resource limits (length, lines, node count, or depth), it returns a structured `SyntaxErrorInfo`.
+   - `AnalysisService.analyze_code()` constructs an early error `AnalyzeResponse` immediately and returns it.
+   - **Crucially, neither `ComplexityAnalyzer.analyze()` nor `UnifiedMetricsPipeline.run()` is invoked on a failed parse.**
+   - While the Pydantic `AnalyzeResponse` schema specifies default values (`scope_metrics = []` and `project_metrics = None`), their presence in the schema contract does not indicate that the metrics pipeline ran for a failed parse.
+   - Therefore, the metrics pipeline does **not** run for every HTTP request, and HTTP responses indicating syntax errors (`success: false`) do not contain dynamically populated metrics.
+3. **Database Persistence Boundary**:
+   - Dynamically calculated Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
+   - They are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`), which only stores core asymptotic results and legacy statistics.
+
+### 11.3 Acceptance Consideration 14 Reconciliation
 
 > [!IMPORTANT]
-> **Maintainer Verification Regarding Acceptance Consideration 14**:
+> **Maintainer Clarification on Acceptance Consideration 14**:
 > Acceptance Consideration 14 in Issue #22 originally noted:
 > *"CFG and Phase 1B.2 metrics are not described as integrated into the published HTTP analysis path."*
 >
-> However, verification of the upstream codebase baseline (`b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`) proves that **CFG and Phase 1B.2 metrics ARE actively integrated into the published HTTP analysis path**:
-> 1. `ComplexityAnalyzer.analyze()` directly executes `UnifiedMetricsPipeline.run(tree)` on line 36 of `backend/app/analyzers/complexity_analyzer.py`.
-> 2. `ComplexityAnalyzer` sets `scope_metrics=scope_metrics` and `project_metrics=project_metrics` on the returned `AnalyzeResponse` (lines 185–186).
-> 3. `POST /api/analyze` returns this `AnalyzeResponse` directly to clients.
+> However, verification of the authoritative published repository baseline establishes that **CFG and Phase 1B.2 metrics ARE actively integrated into the published HTTP analysis path for all successfully parsed submissions**:
+> 1. `AnalysisService.analyze_code()` invokes `SafeASTParser.parse_code()`.
+> 2. On parse success, `AnalysisService` passes the AST to `ComplexityAnalyzer.analyze(tree)`.
+> 3. `ComplexityAnalyzer.analyze()` directly executes `UnifiedMetricsPipeline.run(tree)` on line 36 of `backend/app/analyzers/complexity_analyzer.py`.
+> 4. `ComplexityAnalyzer` assigns the dynamically computed metrics to `scope_metrics=scope_metrics` and `project_metrics=project_metrics` in `AnalyzeResponse` (lines 185–186).
+> 5. The `/api/analyze` route returns this populated `AnalyzeResponse` directly over HTTP.
 >
-> **The Critical Persistence Distinction**:
-> While `scope_metrics` and `project_metrics` are dynamically computed and returned in every successful HTTP response from `POST /api/analyze`, they are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`). Consequently, historical records retrieved via `GET /api/history/{submission_id}` omit these fields.
+> In accordance with open-source engineering standards, the published source implementation is authoritative and takes precedence over contradictory issue acceptance text. The architecture documentation accurately records the verified integration status. (Note: The GitHub issue body, assignment, and labels are left untouched in this repository contribution; the issue-text discrepancy is recorded here for maintainer clarification.)
+
+### 11.4 ProjectMetricsSummary Architecture and Diagnostic Segregation
+
+The project-level metrics summary is modeled by `ProjectMetricsSummary` in `backend/app/schemas/metrics.py`. It summarizes scope counts, procedural averages, and diagnostic populations across the entire module:
+
+```python
+class ProjectMetricsSummary(BaseModel):
+    # Scope Breakdown
+    total_scopes: int
+    procedural_scopes: int
+    module_scopes: int
+    class_scopes: int
+
+    # Structural Procedural Averages (Denominator = procedural_scopes)
+    average_statement_count: Optional[float] = None
+    average_ast_depth: Optional[float] = None
+    average_control_nesting_depth: Optional[float] = None
+
+    # Cyclomatic Procedural Average (Denominator = cyclomatic_evaluated_scopes)
+    average_cyclomatic_complexity: Optional[float] = None
+    cyclomatic_evaluated_scopes: int = 0
+
+    # Fully Classified Halstead Procedural Averages (Coverage == FULL)
+    average_halstead_volume: Optional[float] = None
+    average_halstead_effort: Optional[float] = None
+    halstead_volume_evaluated_scopes: int = 0
+    halstead_effort_evaluated_scopes: int = 0
+
+    # Partial-Coverage Diagnostic Populations (Coverage == PARTIAL)
+    partial_coverage_volume_scopes: int = 0
+    average_partial_halstead_volume: Optional[float] = None
+    partial_coverage_effort_scopes: int = 0
+    average_partial_halstead_effort: Optional[float] = None
+
+    # Unclassified Syntax Diagnostic Population (Coverage == UNCLASSIFIED_SYNTAX)
+    unclassified_syntax_scopes: int = 0
+
+    # Correlation Analysis
+    correlation: ProjectCorrelationReport
+```
+
+#### Key Architectural and Statistical Invariants
+
+1. **Procedural Scope Denominators**:
+   - `procedural_scopes` counts scopes of type `function` and `method` (including nested callables).
+   - Structural averages (`average_statement_count`, `average_ast_depth`, `average_control_nesting_depth`) use `procedural_scopes` as their denominator. If `procedural_scopes == 0`, these averages remain `None` (`null` in JSON).
+2. **Cyclomatic Scope Denominator**:
+   - `cyclomatic_evaluated_scopes` tracks procedural scopes whose CFG analysis achieved `COMPLETE` status.
+   - `average_cyclomatic_complexity` is computed strictly over `cyclomatic_evaluated_scopes`. If no procedural scopes achieve `COMPLETE` CFG status, the average is `None`.
+3. **Halstead Population Segregation**:
+   - To prevent mathematical corruption of metrics, the engine strictly segregates fully classified scopes from diagnostic partial-coverage scopes.
+   - Fully classified procedural averages (`average_halstead_volume`, `average_halstead_effort`) include only procedural scopes with `syntax_coverage_status == "FULL"`. Their denominators are tracked independently by `halstead_volume_evaluated_scopes` and `halstead_effort_evaluated_scopes`.
+   - **No Average Halstead Difficulty**: Halstead difficulty ($D = \frac{\eta_1}{2} \times \frac{N_2}{\eta_2}$) is a non-linear ratio metric representing program error-proneness per scope. It is intentionally omitted from project-level averaging in `ProjectMetricsSummary` to avoid mathematically meaningless aggregate difficulty values.
+   - Partial-coverage populations (`partial_coverage_volume_scopes`, `partial_coverage_effort_scopes`) and their corresponding averages (`average_partial_halstead_volume`, `average_partial_halstead_effort`) are segregated into separate diagnostic fields.
+   - Scopes with completely unclassified syntax are recorded in `unclassified_syntax_scopes` and excluded from all numerical Halstead averages.
+4. **Statistical Correlation Dimensions**:
+   - `correlation` contains a `ProjectCorrelationReport` evaluating co-variation between cyclomatic complexity and each of the 5 approved metric dimensions:
+     1. `cyclomatic_vs_statement_count`
+     2. `cyclomatic_vs_ast_depth`
+     3. `cyclomatic_vs_control_nesting_depth`
+     4. `cyclomatic_vs_halstead_volume`
+     5. `cyclomatic_vs_halstead_effort`
+   - All correlation coefficients reflect descriptive statistical association across eligible complete procedural scopes and carry an explicit disclaimer that correlation does not imply causality or predict runtime performance.
 
 ---
 
