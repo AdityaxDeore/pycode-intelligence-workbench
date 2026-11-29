@@ -24,11 +24,19 @@ class ComparisonService:
         base_sub = base_record.submission
         target_sub = target_record.submission
 
-        base_snap = base_record.comparison_snapshot or {}
-        target_snap = target_record.comparison_snapshot or {}
+        base_snap = (
+            getattr(base_record, "comparison_snapshot", None)
+            or (base_record.statistics.get("comparison_snapshot") if isinstance(base_record.statistics, dict) else None)
+            or {}
+        )
+        target_snap = (
+            getattr(target_record, "comparison_snapshot", None)
+            or (target_record.statistics.get("comparison_snapshot") if isinstance(target_record.statistics, dict) else None)
+            or {}
+        )
 
-        base_is_legacy = base_record.comparison_snapshot is None
-        target_is_legacy = target_record.comparison_snapshot is None
+        base_is_legacy = not bool(base_snap)
+        target_is_legacy = not bool(target_snap)
 
         base_version = base_snap.get("schema_version")
         target_version = target_snap.get("schema_version")

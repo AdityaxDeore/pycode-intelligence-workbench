@@ -79,18 +79,20 @@ class AnalysisService:
                 "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
             }
 
+            stats_data = response.statistics.model_dump()
+            stats_data["comparison_snapshot"] = comparison_snapshot
+
             result_record = AnalysisResult(
                 submission_id=submission.id,
                 time_complexity=response.time_complexity,
                 space_complexity=response.space_complexity,
                 confidence=response.confidence,
                 complexity_reasoning=response.complexity_reasoning,
-                statistics=response.statistics.model_dump(),
+                statistics=stats_data,
                 structure=response.structure.model_dump(),
                 graph_data=response.graph.model_dump(),
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
-                comparison_snapshot=comparison_snapshot,
             )
             db.add(result_record)
             db.commit()
