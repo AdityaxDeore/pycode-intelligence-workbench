@@ -275,6 +275,9 @@ def classify(value):
             if block.block_type == "branch_header" and block.label.startswith("match case ")
         ]
         assert len(pattern_blocks) == 7
+        assert any(block.label.endswith(": 1") for block in pattern_blocks)
+        assert any(block.label.endswith(": None") for block in pattern_blocks)
+        assert any(block.label.endswith(": _") for block in pattern_blocks)
         assert "match subject: value" in [block.label for block in cfg.nodes.values()]
         assert any("2 | 3" in block.label for block in pattern_blocks)
         assert any("[head, *tail]" in block.label for block in pattern_blocks)
