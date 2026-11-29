@@ -62,6 +62,34 @@ function validateWorkflows() {
       }
     }
 
+    // 1d. Check shared repository-wide concurrency queue and triggers for issue-assignment-expiry.yml
+    if (file === 'issue-assignment-expiry.yml') {
+      const hasRepoConcurrency = content.includes('group: issue-commands-${{ github.repository }}');
+      const hasQueueMax = content.includes('queue: max');
+      const hasCancelFalse = content.includes('cancel-in-progress: false');
+      const hasSchedule = content.includes('schedule:') && content.includes('cron:');
+      const hasDispatch = content.includes('workflow_dispatch:');
+
+      if (hasRepoConcurrency && hasQueueMax && hasCancelFalse && hasSchedule && hasDispatch) {
+        console.log(`  ✔ Shared repository-wide concurrency queue and schedule/dispatch triggers verified`);
+      } else {
+        console.error(`  ❌ issue-assignment-expiry.yml must specify shared concurrency (issue-commands-\${{ github.repository }}), queue: max, cancel-in-progress: false, schedule, and workflow_dispatch!`);
+        hasErrors = true;
+      }
+    }
+
+    // 1e. Check PR summary workflow permissions contract
+    if (file === 'pull-request-summary.yml') {
+      const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+      const hasIssuesWrite = /issues:\s*write/.test(content);
+      if (hasPullRequestsRead && hasIssuesWrite) {
+        console.log(`  ✔ Required permissions (issues: write, pull-requests: read) verified`);
+      } else {
+        console.error(`  ❌ pull-request-summary.yml must specify issues: write and pull-requests: read permissions!`);
+        hasErrors = true;
+      }
+    }
+
     // 2. Check permissions block
     if (!content.includes('permissions:')) {
       console.error(`  ❌ Missing top-level permissions block!`);
