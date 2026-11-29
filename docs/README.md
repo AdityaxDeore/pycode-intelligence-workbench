@@ -15,6 +15,7 @@ This directory contains version-controlled technical documentation. It is mainta
 
 ## API
 
+- [Static Analysis API](api/ANALYZE_API.md)
 - [Analysis History API](api/ANALYSIS_HISTORY_API.md)
 
 ## Root-level guides
