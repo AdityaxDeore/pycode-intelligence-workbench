@@ -109,15 +109,29 @@ Please wait for a repository maintainer to verify your assignment before beginni
 }
 
 /**
- * Failure message posted when post-assignment confirmation comment fails and assignment is rolled back.
+ * Failure message posted when post-assignment confirmation comment fails.
+ * Truthfully reflects whether rollback was verified or unverified/aborted.
  *
  * @param {string} username - Contributor login
  * @param {number} issueNumber - Issue number
  * @param {string} [errorMsg] - Error explanation
+ * @param {object} [options]
+ * @param {boolean} [options.verified=false] - Whether rollback was safely executed and verified
+ * @param {string} [options.rollbackMessage] - Details about rollback result
  * @returns {string} Markdown formatted comment body
  */
-export function claimConfirmationFailed(username, issueNumber, errorMsg) {
-  return `Hi @${username}, automated assignment confirmation failed (${errorMsg || 'API error'}). Your assignment has been safely rolled back. Please try claiming again shortly.`;
+export function claimConfirmationFailed(username, issueNumber, errorMsg, options = {}) {
+  const verified = Boolean(options.verified);
+  if (verified) {
+    return `Hi @${username}, automated assignment confirmation failed (${errorMsg || 'API error'}). Your assignment has been safely rolled back. Please try claiming again shortly.`;
+  }
+
+  const details = options.rollbackMessage ? `\n\n**Rollback status:** ${options.rollbackMessage}` : '';
+  return `⚠️ Hi @${username}, automated assignment confirmation encountered an error (${errorMsg || 'API error'}).
+
+Automatic rollback could not be completed or verified.${details}
+
+**Important:** Your assignment may still be active on GitHub. A repository maintainer must verify the issue status before you proceed.`;
 }
 
 /**

@@ -971,16 +971,66 @@ export async function handleIssueComment({ client, event, options = {} }) {
     const intentCreatedAt = intentComment?.created_at ? new Date(intentComment.created_at) : intentTimestamp;
 
     // 8. Transaction Phase 2: Perform GitHub assignment
+    let addAssigneesError = null;
     try {
       await client.addAssignees(issueNumber, [commentAuthor]);
     } catch (err) {
-      await updateOrPostComment(
-        client,
-        issueNumber,
-        intentComment?.id,
-        templates.claimFailedMessage(commentAuthor, issueNumber, err.message || 'Unknown error')
-      );
-      return { handled: true, action: 'claim_failed_api_error' };
+      addAssigneesError = err;
+    }
+
+    if (addAssigneesError) {
+      // When addAssignees() throws, do not automatically assume the assignment was not applied.
+      // Re-fetch the issue and reconcile its actual state before deciding what response to publish.
+      let reconciledIssue = null;
+      try {
+        reconciledIssue = await client.getIssue(issueNumber);
+      } catch (getErr) {
+        console.warn(`Could not re-fetch issue #${issueNumber} after addAssignees error: ${getErr.message}`);
+      }
+
+      const reconciledAssignees = (reconciledIssue?.assignees || []).map(a => a.login);
+
+      if (reconciledAssignees.includes(commentAuthor)) {
+        // Assignment took effect server-side despite addAssignees() throwing an error.
+        // Execute rollback to avoid leaving an unconfirmed/errored mutation.
+        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor, { intentTimestamp: intentCreatedAt });
+        const failureText = templates.claimConfirmationFailed(
+          commentAuthor,
+          issueNumber,
+          `Assignment API error (${addAssigneesError.message || 'Unknown error'})`,
+          { verified: rollback.verified, rollbackMessage: rollback.message }
+        );
+
+        // If rollback was NOT verified, contributor remains assigned -> preserve intent metadata for later recovery!
+        const finalBody = rollback.verified
+          ? failureText
+          : `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${failureText}`;
+
+        await updateOrPostComment(client, issueNumber, intentComment?.id, finalBody);
+
+        if (rollback.verified) {
+          return { handled: true, action: 'claim_failed_api_error' };
+        } else {
+          throw new Error(`addAssignees failed on issue #${issueNumber} (${addAssigneesError.message}), but assignee was present. Rollback could not be verified (${rollback.message}). Assignment for @${commentAuthor} may still be active on GitHub.`);
+        }
+      } else {
+        // If reconciledIssue could not be retrieved (network/API failure), we cannot verify whether
+        // the assignment applied -> retain metadata alongside failure message for later recovery!
+        if (!reconciledIssue) {
+          const ambiguousFailBody = `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${templates.claimFailedMessage(commentAuthor, issueNumber, addAssigneesError.message || 'Unknown error')}`;
+          await updateOrPostComment(client, issueNumber, intentComment?.id, ambiguousFailBody);
+          return { handled: true, action: 'claim_failed_api_error' };
+        }
+
+        // Reconciled issue confirms contributor is NOT assigned. Safe to post failure message.
+        await updateOrPostComment(
+          client,
+          issueNumber,
+          intentComment?.id,
+          templates.claimFailedMessage(commentAuthor, issueNumber, addAssigneesError.message || 'Unknown error')
+        );
+        return { handled: true, action: 'claim_failed_api_error' };
+      }
     }
 
     // 9. Transaction Phase 3: Post-assignment verification and confirmation
@@ -990,13 +1040,22 @@ export async function handleIssueComment({ client, event, options = {} }) {
       updatedIssue = await client.getIssue(issueNumber);
     } catch (fetchErr) {
       console.error(`Post-assignment getIssue failed on issue #${issueNumber}: ${fetchErr.message}`);
-      await updateOrPostComment(
-        client,
-        issueNumber,
-        intentComment?.id,
-        templates.claimFailedMessage(commentAuthor, issueNumber, fetchErr.message)
-      );
       const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor, { intentTimestamp: intentCreatedAt });
+
+      const failureNotice = templates.claimConfirmationFailed(
+        commentAuthor,
+        issueNumber,
+        `Post-assignment verification fetch failed (${fetchErr.message})`,
+        { verified: rollback.verified, rollbackMessage: rollback.message }
+      );
+
+      // If rollback was not verified, contributor may still be assigned -> preserve metadata!
+      const commentBody = rollback.verified
+        ? failureNotice
+        : `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${failureNotice}`;
+
+      await updateOrPostComment(client, issueNumber, intentComment?.id, commentBody);
+
       if (rollback.verified) {
         throw new Error(`Post-assignment verification failed on issue #${issueNumber} (${fetchErr.message}). Assignment for @${commentAuthor} was safely rolled back and verified.`);
       } else {
@@ -1059,11 +1118,14 @@ export async function handleIssueComment({ client, event, options = {} }) {
         }
       } else {
         // Ambiguous provenance: do NOT perform destructive guess
+        // Contributor may remain assigned -> preserve metadata!
+        const raceNotice = `Hi @${commentAuthor}, an ambiguous concurrent assignment was detected on this issue with multiple assignees (${updatedAssignees.join(', ')}). Automation aborted rollback to avoid removing manual assignments. A maintainer must review and resolve issue assignees.`;
+        const raceBody = `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${raceNotice}`;
         await updateOrPostComment(
           client,
           issueNumber,
           intentComment?.id,
-          `Hi @${commentAuthor}, an ambiguous concurrent assignment was detected on this issue with multiple assignees (${updatedAssignees.join(', ')}). Automation aborted rollback to avoid removing manual assignments. A maintainer must review and resolve issue assignees.`
+          raceBody
         );
         return { handled: true, action: 'claim_ambiguous_race_error' };
       }
@@ -1095,15 +1157,18 @@ export async function handleIssueComment({ client, event, options = {} }) {
 
       if (!matchingEvent) {
         console.warn(`Could not locate authoritative assignment event on issue #${issueNumber} for @${commentAuthor}. Event history unavailable or unverified.`);
+        const warningNotice = templates.claimAmbiguousWarning(
+          commentAuthor,
+          issueNumber,
+          'Authoritative assignment event could not be verified in issue events history. Assignment remains active pending maintainer confirmation.'
+        );
+        // Contributor remains assigned! Must preserve durable assignment intent metadata for scheduled expiry!
+        const warningBody = `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${warningNotice}`;
         await updateOrPostComment(
           client,
           issueNumber,
           intentComment?.id,
-          templates.claimAmbiguousWarning(
-            commentAuthor,
-            issueNumber,
-            'Authoritative assignment event could not be verified in issue events history. Assignment remains active pending maintainer confirmation.'
-          )
+          warningBody
         );
         return { handled: true, action: 'claim_unverified', warning: true };
       }
@@ -1130,11 +1195,15 @@ export async function handleIssueComment({ client, event, options = {} }) {
           intentTimestamp: intentCreatedAt,
           expectedEvent: matchingEvent
         });
+        const failureBody = templates.claimConfirmationFailed(commentAuthor, issueNumber, commentErr.message, {
+          verified: rollback.verified,
+          rollbackMessage: rollback.message
+        });
+        const finalFailureBody = rollback.verified
+          ? failureBody
+          : `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${failureBody}`;
         try {
-          await client.createComment(
-            issueNumber,
-            templates.claimConfirmationFailed(commentAuthor, issueNumber, commentErr.message)
-          );
+          await client.createComment(issueNumber, finalFailureBody);
         } catch (visErr) {
           console.error(`Failed to publish visible rollback failure comment: ${visErr.message}`);
         }
@@ -1149,11 +1218,15 @@ export async function handleIssueComment({ client, event, options = {} }) {
       await updateOrPostComment(client, issueNumber, intentComment?.id, templates.alreadyAssigned(updatedAssignees[0]));
       return { handled: true, action: 'claim_lost_race' };
     } else {
+      const unconfirmedNotice = `Hi @${commentAuthor}, assignment could not be confirmed. Please contact a maintainer to verify your assignment.`;
+      const unconfirmedBody = updatedAssignees.includes(commentAuthor)
+        ? `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->\n\n${unconfirmedNotice}`
+        : unconfirmedNotice;
       await updateOrPostComment(
         client,
         issueNumber,
         intentComment?.id,
-        `Hi @${commentAuthor}, assignment could not be confirmed. Please contact a maintainer to verify your assignment.`
+        unconfirmedBody
       );
       return { handled: true, action: 'claim_unconfirmed' };
     }

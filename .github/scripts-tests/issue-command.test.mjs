@@ -676,6 +676,9 @@ describe('Issue Command Bot Tests', () => {
     assert.equal(client.state.comments.length, 1);
     assert.match(client.state.comments[0].body, /pending manual maintainer verification/i);
     assert.match(client.state.comments[0].body, /Authoritative assignment event could not be verified/i);
+    // Intent metadata is preserved alongside visible warning
+    assert.match(client.state.comments[0].body, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(client.state.comments[0].body, /assignee=aliceContributor/);
   });
 
   test('human reassignment of same contributor before rollback aborts rollback to preserve manual assignment', async () => {
@@ -1578,6 +1581,9 @@ describe('Production Bug Fix — Issue #51 Provenance & Visible Feedback Tests',
     assert.match(commentBody, /pending manual maintainer verification/i);
     assert.match(commentBody, /Authoritative assignment event could not be verified/i);
     assert.doesNotMatch(commentBody, /claim has been successfully approved/i);
+    // Intent metadata is preserved alongside visible warning for future reconciliation
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
   });
 
   test('Test E — post-assignment confirmation failure triggers verified rollback and visible error notice', async () => {
@@ -1711,5 +1717,141 @@ describe('Production Bug Fix — Issue #51 Provenance & Visible Feedback Tests',
     assert.equal(client.state.comments.length, 2);
     assert.match(client.state.comments[0].body, /claim request has been received/i);
     assert.match(client.state.comments[1].body, /claim has been successfully approved/i);
+  });
+
+  test('addAssignees throws but server-side assignment succeeded: verified rollback removes user and posts failure notice', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Simulate server-side assignment succeeding before API connection dropped
+      client.state.issue.assignees = assignees.map(login => ({ login }));
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: assignees[0], type: 'User' },
+        assignee: { login: assignees[0] }
+      });
+      throw new Error('ETIMEDOUT');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_failed_api_error');
+    // Assignee was safely rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /automated assignment confirmation failed/i);
+    assert.match(commentBody, /Your assignment has been safely rolled back/i);
+  });
+
+  test('addAssignees throws and server-side assignment succeeded: unverified rollback preserves metadata and posts truthful notice', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Server-side assignment succeeded
+      client.state.issue.assignees = assignees.map(login => ({ login }));
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: assignees[0], type: 'User' },
+        assignee: { login: assignees[0] }
+      });
+      throw new Error('ETIMEDOUT');
+    };
+    // Rollback unassignment fails
+    client.removeAssignees = async () => {
+      throw new Error('403 Forbidden: insufficient permissions to remove assignees');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /addAssignees failed on issue #101.*Rollback could not be verified.*Assignment for @danContributor may still be active on GitHub/
+    );
+
+    // Contributor remains assigned
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }]);
+
+    // Comment retains machine-readable intent metadata and posts truthful warning
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
+    assert.match(commentBody, /Automatic rollback could not be completed or verified/i);
+    assert.match(commentBody, /Your assignment may still be active on GitHub/i);
+    assert.doesNotMatch(commentBody, /Your assignment has been safely rolled back/i);
+  });
+
+  test('post-assignment confirmation failure with unverified rollback posts truthful warning and does not claim successful rollback', async () => {
+    const client = createMockClient({ updateCommentError: 'PATCH failed with 500 Internal Error' });
+    let createCount = 0;
+    const origCreate = client.createComment.bind(client);
+    client.createComment = async (num, body) => {
+      createCount++;
+      if (createCount === 1) {
+        // Initial intent comment succeeds
+        return origCreate(num, body);
+      }
+      if (createCount === 2) {
+        // Confirmation comment fails
+        throw new Error('POST /comments failed with 500');
+      }
+      // Visible failure notice succeeds
+      return origCreate(num, body);
+    };
+
+    // Rollback unassignment fails
+    client.removeAssignees = async () => {
+      throw new Error('403 Forbidden: unable to remove assignees');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish.*Rollback.*could not be verified/
+    );
+
+    // Contributor remains assigned
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }]);
+
+    // Truthful notification posted with intent metadata preserved
+    const failureNotice = client.state.comments.find(c => c.body.includes('automated assignment confirmation encountered an error'));
+    assert.ok(failureNotice, 'Truthful failure notice must be published');
+    assert.match(failureNotice.body, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(failureNotice.body, /assignee=danContributor/);
+    assert.match(failureNotice.body, /Automatic rollback could not be completed or verified/i);
+    assert.match(failureNotice.body, /Your assignment may still be active on GitHub/i);
+    assert.doesNotMatch(failureNotice.body, /Your assignment has been safely rolled back/i);
+  });
+
+  test('Phase 3 ambiguous concurrent race retains intent metadata in warning comment', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const client = createMockClient({ now: fixedNow });
+    client.addAssignees = async (num, assignees) => {
+      // Multiple assignees present, but events cannot verify clear automated vs manual provenance
+      client.state.issue.assignees = [{ login: 'danContributor' }, { login: 'otherContributor' }];
+      // Empty events to simulate ambiguous provenance
+      client.state.events = [];
+      return client.state.issue;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'danContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_ambiguous_race_error');
+
+    // Multiple assignees remain intact because rollback aborted to avoid destroying manual assignments
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'danContributor' }, { login: 'otherContributor' }]);
+    assert.equal(client.state.comments.length, 1);
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-assignment-intent:v1/);
+    assert.match(commentBody, /assignee=danContributor/);
+    assert.match(commentBody, /ambiguous concurrent assignment was detected/i);
   });
 });
