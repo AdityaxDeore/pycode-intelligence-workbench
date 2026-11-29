@@ -346,6 +346,34 @@ def guarded(value, allowed, enabled):
         assert cfg.decision_points == {"match_guard": 1, "and": 1, "match_case": 1}
         assert cfg.decision_cyclomatic == 4
 
+    def test_non_exhaustive_match_keeps_unmatched_path_to_join(self):
+        code = """\
+def maybe_match(value):
+    match value:
+        case 1:
+            result = True
+    return result
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["maybe_match@1"]
+        pattern = next(
+            block for block in cfg.nodes.values()
+            if block.label.startswith("match case 1:")
+        )
+        join = next(block for block in cfg.nodes.values() if block.label == "Match Join")
+
+        assert any(
+            edge.source == pattern.block_id
+            and edge.target == join.block_id
+            and edge.edge_type == "branch_false"
+            for edge in cfg.edges
+        )
+        assert any(
+            edge.target == join.block_id and edge.edge_type == "fallthrough"
+            for edge in cfg.edges
+        )
+        assert cfg.decision_points == {"match_case": 1}
+        assert cfg.decision_cyclomatic == 2
+
     def test_break_return_and_raise_inside_cases_keep_existing_transfers(self):
         code = """\
 def transfer(value):
