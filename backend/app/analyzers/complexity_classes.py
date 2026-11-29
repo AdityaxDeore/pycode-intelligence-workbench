@@ -504,15 +504,20 @@ class ComplexityClass:
 
     @classmethod
     def dominant_of(cls, *classes: "ComplexityClass") -> "ComplexityClass":
-        valid = [c for c in classes if c.category not in ("unsupported", "unknown")]
-        if not valid:
-            return classes[0] if classes else cls.unsupported()
+        if not classes:
+            return cls.unsupported()
 
+        unsupported = [c for c in classes if c.category == "unsupported"]
+        if unsupported:
+            return unsupported[0]
+
+        unknowns = [c for c in classes if c.category == "unknown"]
+        if unknowns:
+            return unknowns[0]
+
+        valid = list(classes)
         non_constants = [c for c in valid if c.category != "constant"]
         if not non_constants:
-            unknowns = [c for c in classes if c.category in ("unknown", "unsupported")]
-            if unknowns:
-                return unknowns[0]
             return cls.constant()
         if len(non_constants) == 1:
             return non_constants[0]

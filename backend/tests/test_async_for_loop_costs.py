@@ -231,7 +231,7 @@ async def process(stream):
 """
     tree = ast.parse(code)
     op_analyzer = OperationAnalyzer()
-    report = op_analyzer.analyze(tree)
+    report = op_analyzer.analyze_all_scopes(tree)
 
     assert report.has_slice_in_loop is True
     assert report.has_quadratic_insert is True
@@ -303,3 +303,253 @@ async def test_flow(stream):
     assert stats.loop_count == 1
     assert stats.for_loop_count == 1
     assert any(n.node_type == "loop" and "async for" in n.label for n in hierarchy.nodes)
+
+
+# ==============================================================================
+# 5. MAINTAINER REMEDIATION: UNKNOWN CARDINALITY HONESTY & ASYNC COMPREHENSIONS
+# ==============================================================================
+
+
+def test_dominant_of_preserves_unknown_against_known_classes():
+    """ComplexityClass.dominant_of never discards unknown or unsupported contributions."""
+    c_unknown = ComplexityClass.unknown("Unknown async iteration cardinality")
+    c_lin = ComplexityClass.linear()
+    c_log = ComplexityClass.linearithmic()
+    c_poly = ComplexityClass.polynomial(2.0)
+
+    assert ComplexityClass.dominant_of(c_unknown, c_lin) == c_unknown
+    assert ComplexityClass.dominant_of(c_lin, c_unknown) == c_unknown
+    assert ComplexityClass.dominant_of(c_unknown, c_log) == c_unknown
+    assert ComplexityClass.dominant_of(c_log, c_unknown) == c_unknown
+    assert ComplexityClass.dominant_of(c_unknown, c_poly) == c_unknown
+    assert ComplexityClass.dominant_of(c_poly, c_unknown) == c_unknown
+
+
+def test_async_for_with_sorting_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
+    """Unknown async cardinality combined with O(n log n) sorted() operation:
+
+    total time is Unknown, known lower bound is O(n log n), status is PARTIAL.
+    """
+    code = """
+async def process(stream):
+    async for row in stream:
+        sorted(row)
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+
+    assert "Unknown" in res.time_complexity
+    assert res.tight_bound == "Unknown"
+    assert res.known_time_complexity == "O(n log n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert res.cost_model_complete is False
+    assert res.confidence in ("MEDIUM", "LOW")
+    assert any("sorting" in p.lower() for p in res.detected_patterns)
+    assert any(u.get("context") in ("async_loop", "loop") for u in res.unresolved_costs)
+
+
+def test_async_for_with_linear_search_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
+    """Unknown async cardinality combined with linear membership check:
+
+    total time is Unknown, known lower bound is O(n), status is PARTIAL.
+    """
+    code = """
+async def process(stream, values):
+    async for row in stream:
+        row in values
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+
+    assert "Unknown" in res.time_complexity
+    assert res.tight_bound == "Unknown"
+    assert res.known_time_complexity == "O(n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert res.cost_model_complete is False
+
+
+def test_async_for_with_slicing_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
+    """Unknown async cardinality combined with slicing row[:]:
+
+    total time is Unknown, known lower bound is O(n), status is PARTIAL.
+    """
+    code = """
+async def process(stream):
+    async for row in stream:
+        copied = row[:]
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+
+    assert "Unknown" in res.time_complexity
+    assert res.tight_bound == "Unknown"
+    assert res.known_time_complexity == "O(n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert res.cost_model_complete is False
+
+
+def test_async_for_with_copying_preserves_unknown_and_partial(analyzer: ComplexityAnalyzer):
+    """Unknown async cardinality combined with row.copy():
+
+    total time is Unknown, known lower bound is O(n), status is PARTIAL.
+    """
+    code = """
+async def process(stream):
+    async for row in stream:
+        copied = row.copy()
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+
+    assert "Unknown" in res.time_complexity
+    assert res.tight_bound == "Unknown"
+    assert res.known_time_complexity == "O(n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert res.cost_model_complete is False
+
+
+def test_async_list_comprehension_with_awaited_helper(analyzer: ComplexityAnalyzer):
+    """Async list comprehension with awaited helper call:
+
+    call-site has is_in_async_loop=True, is_awaited=True, loop_depth=1.
+    final analysis status is PARTIAL with Unknown total time complexity.
+    """
+    code = """
+async def transform(x):
+    return x * 2
+
+async def process(stream):
+    return [
+        await transform(item)
+        async for item in stream
+    ]
+"""
+    tree = ast.parse(code)
+    index = FunctionIndex.from_ast(tree)
+    cg = CallGraph(index)
+
+    sites = [s for s in cg.call_sites if s.callee_name == "transform"]
+    assert len(sites) == 1
+    assert sites[0].is_in_async_loop is True
+    assert sites[0].is_awaited is True
+    assert sites[0].loop_depth == 1
+
+    res = analyzer.analyze(tree)
+    assert "Unknown" in res.time_complexity
+    assert res.tight_bound == "Unknown"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert res.cost_model_complete is False
+
+
+def test_async_generator_expression_with_awaited_helper(analyzer: ComplexityAnalyzer):
+    """Async generator expression with awaited helper call:
+
+    call-site is in async loop, is_awaited=True, analysis status is PARTIAL.
+    """
+    code = """
+async def transform(x):
+    return x * 2
+
+async def process(stream):
+    return (
+        await transform(item)
+        async for item in stream
+    )
+"""
+    tree = ast.parse(code)
+    index = FunctionIndex.from_ast(tree)
+    cg = CallGraph(index)
+
+    sites = [s for s in cg.call_sites if s.callee_name == "transform"]
+    assert len(sites) == 1
+    assert sites[0].is_in_async_loop is True
+    assert sites[0].is_awaited is True
+
+    res = analyzer.analyze(tree)
+    assert "Unknown" in res.time_complexity
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+
+
+def test_async_comprehension_with_awaited_filter(analyzer: ComplexityAnalyzer):
+    """Async comprehension with awaited helper in filter condition."""
+    code = """
+async def condition(x):
+    return x > 0
+
+async def process(stream):
+    return [
+        item
+        async for item in stream
+        if await condition(item)
+    ]
+"""
+    tree = ast.parse(code)
+    index = FunctionIndex.from_ast(tree)
+    cg = CallGraph(index)
+
+    sites = [s for s in cg.call_sites if s.callee_name == "condition"]
+    assert len(sites) == 1
+    assert sites[0].is_in_async_loop is True
+    assert sites[0].is_awaited is True
+
+    res = analyzer.analyze(tree)
+    assert "Unknown" in res.time_complexity
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_nested_mixed_sync_async_comprehension(analyzer: ComplexityAnalyzer):
+    """Nested synchronous and asynchronous generator clauses in comprehension:
+
+    loop_depth=2, is_in_async_loop=True.
+    """
+    code = """
+async def transform(x):
+    return x * 2
+
+async def process(stream, matrix):
+    return [
+        await transform(x)
+        for row in matrix
+        async for x in stream
+    ]
+"""
+    tree = ast.parse(code)
+    index = FunctionIndex.from_ast(tree)
+    cg = CallGraph(index)
+
+    sites = [s for s in cg.call_sites if s.callee_name == "transform"]
+    assert len(sites) == 1
+    assert sites[0].loop_depth == 2
+    assert sites[0].is_in_async_loop is True
+
+    res = analyzer.analyze(tree)
+    assert "Unknown" in res.time_complexity
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_async_comprehension_with_sorting(analyzer: ComplexityAnalyzer):
+    """Async comprehension with known sorting operation:
+
+    preserves known lower bound O(n log n) while total time is Unknown.
+    """
+    code = """
+async def process(stream):
+    return [
+        sorted(item)
+        async for item in stream
+    ]
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+
+    assert "Unknown" in res.time_complexity
+    assert res.known_time_complexity == "O(n log n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+

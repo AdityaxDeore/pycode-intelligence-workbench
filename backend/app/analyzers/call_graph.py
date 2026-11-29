@@ -315,7 +315,11 @@ class CallGraph:
                 effective_loop_stack = loop_stack[:-1] if is_in_iter_header else loop_stack
                 is_in_loop = len(effective_loop_stack) > 0
                 loop_depth = len(effective_loop_stack)
-                is_in_async_loop = any(isinstance(l, ast.AsyncFor) for l in effective_loop_stack)
+                is_in_async_loop = any(
+                    isinstance(l, ast.AsyncFor)
+                    or (isinstance(l, ast.comprehension) and getattr(l, "is_async", 0) == 1)
+                    for l in effective_loop_stack
+                )
                 enclosing_loop_id = (
                     f"loop@{getattr(effective_loop_stack[-1], 'lineno', node.lineno)}"
                     if effective_loop_stack

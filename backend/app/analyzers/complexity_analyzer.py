@@ -301,6 +301,24 @@ class ComplexityAnalyzer:
         # BRANCH C: NO LOOPS & NO RECURSION (SCALAR / COMPREHENSION / SORT)
         # ----------------------------------------------------
         if stats.comprehension_count > 0:
+            has_async_comp = any(
+                isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+                and any(getattr(g, "is_async", 0) == 1 for g in n.generators)
+                for n in ast.walk(tree)
+            )
+            if has_async_comp:
+                time_comp = "Unknown"
+                tight_bound = "Unknown"
+                space_comp = op_report.space_complexity_from_allocations if op_report.space_complexity_from_allocations != "O(1)" else "O(n)"
+                confidence = "MEDIUM"
+                confidence_reasons = ["Asynchronous collection comprehension iterating over dynamic stream."]
+                detected_patterns.append("Asynchronous comprehension (Unknown cardinality)")
+                reasoning = "Code contains an asynchronous collection comprehension iterating over an asynchronous stream of unknown cardinality."
+                space_breakdown = SpaceBreakdown(
+                    auxiliary=space_comp, recursion_stack="O(1)", output="O(1)", total_retained=space_comp
+                )
+                return time_comp, tight_bound, space_comp, space_breakdown, confidence, confidence_reasons, reasoning, detected_patterns, RecurrenceInfo(present=False)
+
             time_comp = "O(n)"
             tight_bound = "Θ(n)"
             space_comp = op_report.space_complexity_from_allocations if op_report.space_complexity_from_allocations != "O(1)" else "O(n)"
