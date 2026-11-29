@@ -149,6 +149,36 @@ class CostComposer:
         # Finally compute <module> level
         self._compute_single_function("<module>")
 
+    def _callback_costly_work(self, callback: Dict[str, Any]) -> List[str]:
+        """Operations and calls in a lambda body that may cost more than O(1)."""
+        costly_calls = []
+        for name in callback.get("calls", []):
+            if name in BUILTIN_COST_MODEL and BUILTIN_COST_MODEL[name] == ComplexityClass.constant():
+                continue
+            candidates = self.index.name_to_funcs.get(name, [])
+            if len(candidates) == 1:
+                callee_cost = self.computed_costs.get(candidates[0].func_id)
+                if (callee_cost is not None and callee_cost.cost_model_complete
+                        and callee_cost.time_complexity == ComplexityClass.constant()):
+                    continue
+            costly_calls.append(name)
+        return list(dict.fromkeys(list(callback["operations"]) + costly_calls))
+
+    @staticmethod
+    def _add_callback_unresolved_cost(cost: "FunctionCost", line: int, context: str, reason: str):
+        cost.unresolved_costs.append({
+            "operation": "lambda",
+            "line": line,
+            "context": context,
+            "loop_depth": 0,
+            "reason": reason,
+        })
+        cost.limitations.append(reason)
+        cost.confidence = "LOW"
+        cost.cost_model_complete = False
+        cost.analysis_complete = False
+        cost.analysis_status = "PARTIAL"
+
     def _compute_single_function(self, func_id: str):
         func_info = self.index.functions.get(func_id)
         if func_info is None:
@@ -177,29 +207,29 @@ class CostComposer:
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
         for callback in op_report.deferred_callbacks:
-            costly_calls = [
-                c for c in callback.get("calls", [])
-                if not (c in BUILTIN_COST_MODEL and BUILTIN_COST_MODEL[c] == ComplexityClass.constant())
-            ]
-            if not callback["operations"] and not costly_calls:
+            work = self._callback_costly_work(callback)
+            if not work:
                 continue  # body only does O(1) work, e.g. lambda r: len(r)
-            ops = ", ".join(list(dict.fromkeys(callback["operations"] + costly_calls)))
-            reason = (
-                f"deferred_callback: lambda on line {callback['line']} ({ops}) is not invoked in a "
-                "recognised way; its body cost is not included"
+            self._add_callback_unresolved_cost(
+                cost, callback["line"], "deferred_callback",
+                f"deferred_callback: lambda on line {callback['line']} ({', '.join(work)}) is not invoked "
+                "in a recognised way; its body cost is not included",
             )
-            cost.unresolved_costs.append({
-                "operation": "lambda",
-                "line": callback["line"],
-                "context": "deferred_callback",
-                "loop_depth": 0,
-                "reason": reason,
-            })
-            cost.limitations.append(reason)
-            cost.confidence = "LOW"
-            cost.cost_model_complete = False
-            cost.analysis_complete = False
-            cost.analysis_status = "PARTIAL"
+
+        # key= callbacks run once per element of the sorted/searched input.
+        # With an O(1) body that is O(n), already dominated by the call itself;
+        # with any other work the per-element cost has no established size
+        # relationship, so keep the known cost and mark the result PARTIAL.
+        for callback in op_report.repeated_callbacks:
+            work = self._callback_costly_work(callback)
+            if not work:
+                continue
+            self._add_callback_unresolved_cost(
+                cost, callback["line"], "callback_repetition",
+                f"callback_repetition: key callback on line {callback['line']} ({', '.join(work)}) runs once "
+                f"per element in '{callback['invoked_by']}'; its repeated cost is not modelled, so the "
+                "known complexity is a lower bound",
+            )
 
         # 2. Check if this function is recursive (self-recursion)
         recurrence_rel: Optional[RecurrenceRelation] = None

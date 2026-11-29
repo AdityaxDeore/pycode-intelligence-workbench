@@ -295,6 +295,13 @@ class FunctionIndex:
                         if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
                             self.has_executable_module_code = True
                             executable_stmts.append(ast.Expr(value=dec))
+                # Parameter and return annotations also run when the def
+                # executes, unless annotations are postponed (PEP 563/649).
+                if self.eager_annotations:
+                    for ann in _function_annotations(stmt):
+                        if any(isinstance(n, ast.Call) for n in ast.walk(ann)):
+                            self.has_executable_module_code = True
+                            executable_stmts.append(ast.Expr(value=ann))
                 continue
             if isinstance(stmt, ast.ClassDef):
                 continue

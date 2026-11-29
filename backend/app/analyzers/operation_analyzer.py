@@ -2,7 +2,12 @@ import ast
 from functools import partial
 from typing import Callable, Iterator, List, Dict, Any, Tuple, Set, Optional
 
-from app.analyzers.function_index import annotations_evaluated_eagerly, iter_execution_nodes
+from app.analyzers.function_index import (
+    IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
+    IMMEDIATE_KEY_CALLBACK_METHODS,
+    annotations_evaluated_eagerly,
+    iter_execution_nodes,
+)
 
 Walker = Callable[..., Iterator[ast.AST]]
 
@@ -26,6 +31,9 @@ class OperationReport:
         # Lambdas created in this scope whose body has cost-relevant work but
         # is not invoked in a recognised way; their cost is not charged here.
         self.deferred_callbacks: List[Dict[str, Any]] = []
+        # key= lambdas of sorted/min/max/.sort: their body runs once per
+        # element, which the operation scan alone does not multiply.
+        self.repeated_callbacks: List[Dict[str, Any]] = []
 
 
 class LocalTypeInference:
@@ -151,34 +159,58 @@ class OperationAnalyzer:
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
 
+    def _callback_work(self, lam: ast.Lambda, eager_annotations: bool) -> Tuple[List[str], List[str]]:
+        """Cost-relevant work in a lambda body: (operations, called names)."""
+        inner = self.analyze(lam, eager_annotations=eager_annotations)
+        operations = sorted({op["name"] for op in inner.operations})
+        operations += [a["type"] for a in inner.detected_allocations]
+        if any(isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+               for n in iter_execution_nodes([lam.body])):
+            operations.append("comprehension")
+        operations += [f"deferred lambda ({c['line']})" for c in inner.deferred_callbacks]
+        calls = []
+        for n in iter_execution_nodes([lam.body]):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name):
+                    calls.append(n.func.id)
+                elif isinstance(n.func, ast.Attribute):
+                    calls.append(n.func.attr)
+                else:
+                    calls.append("<dynamic>")
+        return list(dict.fromkeys(operations)), list(dict.fromkeys(calls))
+
     def _record_deferred_callbacks(self, body, report: OperationReport, kind: str, eager_annotations: bool):
-        """Reports lambdas whose body does cost-relevant work but is deferred."""
+        """Reports deferred lambdas and repeatedly invoked key= callbacks."""
         deferred: List[ast.Lambda] = []
-        for _ in iter_execution_nodes(body, scope=kind, eager_annotations=eager_annotations,
-                                      deferred_lambdas=deferred):
-            pass
+        repeated: List[Tuple[ast.Lambda, str]] = []
+        for node in iter_execution_nodes(body, scope=kind, eager_annotations=eager_annotations,
+                                         deferred_lambdas=deferred):
+            if isinstance(node, ast.Call):
+                func = node.func
+                invoked_by = None
+                if isinstance(func, ast.Name) and func.id in IMMEDIATE_KEY_CALLBACK_FUNCTIONS:
+                    invoked_by = func.id
+                elif isinstance(func, ast.Attribute) and func.attr in IMMEDIATE_KEY_CALLBACK_METHODS:
+                    invoked_by = func.attr
+                if invoked_by:
+                    repeated.extend((kw.value, invoked_by) for kw in node.keywords
+                                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda))
         for lam in deferred:
-            inner = self.analyze(lam, eager_annotations=eager_annotations)
-            operations = sorted({op["name"] for op in inner.operations})
-            operations += [a["type"] for a in inner.detected_allocations]
-            if any(isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
-                   for n in iter_execution_nodes([lam.body])):
-                operations.append("comprehension")
-            operations += [f"deferred lambda ({c['line']})" for c in inner.deferred_callbacks]
-            calls = []
-            for n in iter_execution_nodes([lam.body]):
-                if isinstance(n, ast.Call):
-                    if isinstance(n.func, ast.Name):
-                        calls.append(n.func.id)
-                    elif isinstance(n.func, ast.Attribute):
-                        calls.append(n.func.attr)
-                    else:
-                        calls.append("<dynamic>")
+            operations, calls = self._callback_work(lam, eager_annotations)
             if operations or calls:
                 report.deferred_callbacks.append({
                     "line": getattr(lam, "lineno", 0),
-                    "operations": list(dict.fromkeys(operations)),
-                    "calls": list(dict.fromkeys(calls)),
+                    "operations": operations,
+                    "calls": calls,
+                })
+        for lam, invoked_by in repeated:
+            operations, calls = self._callback_work(lam, eager_annotations)
+            if operations or calls:
+                report.repeated_callbacks.append({
+                    "line": getattr(lam, "lineno", 0),
+                    "invoked_by": invoked_by,
+                    "operations": operations,
+                    "calls": calls,
                 })
 
     def analyze_all_scopes(self, tree: ast.AST) -> OperationReport:
@@ -197,6 +229,7 @@ class OperationAnalyzer:
             part = self.analyze(scope, eager_annotations=eager)
             merged.operations.extend(part.operations)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
+            merged.repeated_callbacks.extend(part.repeated_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
             merged.space_reasoning.extend(part.space_reasoning)
             merged.optimization_hints.extend(part.optimization_hints)

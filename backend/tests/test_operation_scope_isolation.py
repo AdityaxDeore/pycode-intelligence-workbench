@@ -9,6 +9,7 @@ resolved call graph.
 """
 
 import ast
+import sys
 import textwrap
 
 import pytest
@@ -17,6 +18,13 @@ from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.function_index import FunctionIndex, annotations_evaluated_eagerly, iter_execution_nodes
 from app.analyzers.operation_analyzer import OperationAnalyzer
+
+
+# Annotation tests that go through the full analyzer use the running
+# interpreter's semantics; Python 3.14+ evaluates annotations lazily (PEP 649).
+eager_host = pytest.mark.skipif(
+    sys.version_info >= (3, 14), reason="annotations are lazy on Python 3.14+ (PEP 649)"
+)
 
 
 def _tree(source: str) -> ast.Module:
@@ -360,6 +368,7 @@ def test_function_annotations_run_at_definition_time():
     assert OperationAnalyzer().analyze(_func(tree, "helper"), eager_annotations=True).operations == []
 
 
+@eager_host
 def test_function_annotations_are_composed_into_enclosing_cost():
     _, fa = _analyses(ANNOTATED)
     assert fa["outer"]["time_complexity"] == "O(n log n)"
@@ -585,3 +594,215 @@ def test_module_level_class_body_allocation_is_visible_in_module_scan():
     report = OperationAnalyzer().analyze(tree)
     assert report.space_complexity_from_allocations == "O(n²)"
     assert report.has_sorting is False
+
+
+# ------------------------------------------------------------------------------
+# Review 2: key= callbacks run once per element (invocation frequency)
+# ------------------------------------------------------------------------------
+
+def _outer(source):
+    result, fa = _analyses(source)
+    return result, fa["outer"]
+
+
+def _contexts(analysis):
+    return [u["context"] for u in analysis["unresolved_costs"]]
+
+
+@pytest.mark.parametrize("body", [
+    "return sorted(rows, key=lambda row: sorted(row))",
+    "rows.sort(key=lambda row: sorted(row))\n    return rows",
+    "return min(rows, key=lambda row: sorted(row))",
+    "return max(rows, key=lambda row: [x for x in row])",
+])
+def test_expensive_key_callback_is_not_reported_complete(body):
+    result, outer = _outer(f"def outer(rows):\n    {body}\n")
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["cost_model_complete"] is False
+    assert outer["time_complexity"] != "O(n log n)"
+    assert "callback_repetition" in _contexts(outer)
+    entry = next(u for u in outer["unresolved_costs"] if u["context"] == "callback_repetition")
+    assert entry["line"] == 2
+    assert "runs once per element" in entry["reason"]
+    assert result.analysis_status == "PARTIAL"
+
+
+def test_expensive_sorted_key_preserves_known_cost_and_explains():
+    result, outer = _outer("""
+        def outer(rows):
+            return sorted(rows, key=lambda row: sorted(row))
+    """)
+    # The known part (the outer sort) is kept as a lower bound...
+    assert outer["known_time_complexity"] == "O(n log n)"
+    assert result.known_time_complexity == "O(n log n)"
+    # ...but the result is not presented as a complete O(n log n) bound.
+    assert result.time_complexity != "O(n log n)"
+    entry = next(u for u in outer["unresolved_costs"] if u["context"] == "callback_repetition")
+    assert entry["reason"] == (
+        "callback_repetition: key callback on line 3 (sorted) runs once per element in 'sorted'; "
+        "its repeated cost is not modelled, so the known complexity is a lower bound"
+    )
+
+
+def test_expensive_sort_method_key_is_flagged():
+    _, outer = _outer("""
+        def outer(rows):
+            rows.sort(key=lambda row: sorted(row))
+            return rows
+    """)
+    entry = next(u for u in outer["unresolved_costs"] if u["context"] == "callback_repetition")
+    assert "in 'sort'" in entry["reason"]
+    assert outer["analysis_status"] == "PARTIAL"
+
+
+@pytest.mark.parametrize("call", [
+    "sorted(rows, key=lambda row: row[0])",
+    "sorted(rows, key=lambda row: len(row))",
+    "min(rows, key=lambda row: abs(row))",
+    "max(rows, key=lambda row: -row)",
+])
+def test_constant_key_callback_keeps_complete_result(call):
+    """n invocations of O(1) work are O(n), dominated by the call itself."""
+    _, outer = _outer(f"def outer(rows):\n    return {call}\n")
+    assert outer["analysis_status"] == "COMPLETE"
+    assert "callback_repetition" not in _contexts(outer)
+
+
+def test_constant_key_callback_on_sort_method_is_not_flagged():
+    _, outer = _outer("""
+        def outer(rows):
+            rows.sort(key=lambda row: row[0])
+            return rows
+    """)
+    assert "callback_repetition" not in _contexts(outer)
+
+
+def test_key_callback_to_constant_helper_is_complete():
+    result, fa = _analyses("""
+        def first(row):
+            return row[0]
+
+        def outer(rows):
+            return sorted(rows, key=lambda row: first(row))
+    """)
+    assert fa["first"]["time_complexity"] == "O(1)"
+    assert fa["outer"]["analysis_status"] == "COMPLETE"
+    assert fa["outer"]["time_complexity"] == "O(n log n)"
+
+
+def test_key_callback_to_linear_helper_is_partial():
+    _, fa = _analyses("""
+        def total(row):
+            s = 0
+            for x in row:
+                s += x
+            return s
+
+        def outer(rows):
+            return sorted(rows, key=lambda row: total(row))
+    """)
+    assert fa["total"]["time_complexity"] == "O(n)"
+    outer = fa["outer"]
+    assert outer["analysis_status"] == "PARTIAL"
+    assert "(total)" in next(u["reason"] for u in outer["unresolved_costs"] if u["context"] == "callback_repetition")
+
+
+def test_repeated_callbacks_are_recorded_by_operation_analyzer():
+    tree = _tree("""
+        def outer(rows):
+            rows.sort(key=lambda row: sorted(row))
+            return (lambda: sorted(rows))()
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.repeated_callbacks == [
+        {"line": 3, "invoked_by": "sort", "operations": ["sorted"], "calls": ["sorted"]}
+    ]
+    assert report.deferred_callbacks == []  # the IIFE runs once and is charged normally
+
+
+def test_expensive_key_callback_via_analyze_endpoint():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    code = "def outer(rows):\n    return sorted(rows, key=lambda row: sorted(row))\n"
+    with TestClient(app) as client:
+        data = client.post("/api/analyze", json={"title": "key callback", "code": code}).json()
+    assert data["success"] is True
+    assert data["analysis_status"] == "PARTIAL"
+    assert data["known_time_complexity"] == "O(n log n)"
+    assert data["time_complexity"] != "O(n log n)"
+    assert any(u["context"] == "callback_repetition" for u in data["unresolved_costs"])
+
+
+# ------------------------------------------------------------------------------
+# Review 2: eager annotations of top-level functions run at module level
+# ------------------------------------------------------------------------------
+
+TOP_LEVEL_ANNOTATION = """
+values = [3, 1, 2]
+
+def prepare():
+    return sorted(values)
+
+def endpoint(data: prepare()):
+    pass
+"""
+
+
+def _module_edges(source):
+    cg = CallGraph(FunctionIndex.from_ast(ast.parse(textwrap.dedent(source))))
+    return {cg.index.functions[c].name for c in cg.adj_list["<module>"]}
+
+
+@eager_host
+def test_top_level_annotation_call_is_composed_into_module():
+    assert annotations_evaluated_eagerly(ast.parse(TOP_LEVEL_ANNOTATION), (3, 13)) is True
+    assert "prepare" in _module_edges(TOP_LEVEL_ANNOTATION)
+    result, _ = _analyses(TOP_LEVEL_ANNOTATION)
+    assert result.analysis_scope == "module"
+    assert result.time_complexity == "O(n log n)"
+    assert result.analysis_status == "COMPLETE"
+    assert "Sequential call to 'prepare' (O(n log n))" in result.detected_patterns
+
+
+@eager_host
+def test_top_level_return_and_async_annotations_are_composed():
+    source = """
+        def prepare():
+            return sorted([3, 1, 2])
+
+        async def fetch() -> prepare():
+            pass
+    """
+    assert "prepare" in _module_edges(source)
+    result, _ = _analyses(source)
+    assert result.analysis_scope == "module"
+    assert result.time_complexity == "O(n log n)"
+
+
+def test_top_level_annotation_with_future_import_is_not_executed():
+    source = "from __future__ import annotations\n" + TOP_LEVEL_ANNOTATION
+    index = FunctionIndex.from_ast(ast.parse(source))
+    assert index.eager_annotations is False
+    assert "prepare" not in _module_edges(source)
+    assert not any(isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                   for s in index.module_statements)
+    result, _ = _analyses(source)
+    assert "Sequential call to 'prepare' (O(n log n))" not in result.detected_patterns
+
+
+def test_annotation_without_calls_does_not_make_module_executable():
+    index = FunctionIndex.from_ast(_tree("""
+        def endpoint(data: list) -> int:
+            return 0
+    """))
+    assert index.has_executable_module_code is False
+    assert index.module_statements == []
+
+
+@eager_host
+def test_nested_function_annotation_behavior_is_preserved():
+    """Top-level handling does not change nested annotations (covered above too)."""
+    _, fa = _analyses(ANNOTATED)
+    assert "Sequential call to 'sorted' (O(n log n))" in fa["outer"]["patterns"]
+    assert fa["outer"]["analysis_status"] == "COMPLETE"
