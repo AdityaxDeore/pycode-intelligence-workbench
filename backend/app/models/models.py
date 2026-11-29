@@ -76,6 +76,7 @@ class AnalysisResult(Base):
     graph_data = Column(JSON, nullable=False)
     detected_patterns = Column(JSON, nullable=False)
     optimization_suggestions = Column(JSON, nullable=False)
+    comparison_snapshot = Column(JSON, nullable=True)
 
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
 

@@ -1,4 +1,9 @@
-import { AnalyzeResponse, HistoryItem, HistoryDetail } from "@/types/analysis";
+import {
+  AnalyzeResponse,
+  HistoryItem,
+  HistoryDetail,
+  HistoryComparisonResponse,
+} from "@/types/analysis";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
 
@@ -47,6 +52,29 @@ export async function getHistoryDetail(submissionId: string): Promise<HistoryDet
 
   if (!response.ok) {
     throw new Error(`Failed to load analysis detail: ${response.status}`);
+  }
+
+  return response.json();
+}
+
+export async function compareHistory(
+  baseSubmissionId: string,
+  targetSubmissionId: string
+): Promise<HistoryComparisonResponse> {
+  const response = await fetch(`${API_BASE}/history/compare`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      base_submission_id: baseSubmissionId,
+      target_submission_id: targetSubmissionId,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({ detail: "Failed to compare runs" }));
+    throw new Error(errorData.detail || `Server error: ${response.status}`);
   }
 
   return response.json();
