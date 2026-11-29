@@ -156,7 +156,7 @@ class RecursionAnalyzer:
                 orelse_calls = self._calculate_worst_case_branches(stmt.orelse, func_name) if stmt.orelse else 0
                 calls_on_path += test_calls + max(body_calls, orelse_calls)
 
-            elif isinstance(stmt, (ast.For, ast.While)):
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
                 # If a loop has a recursive call, it will execute repeatedly per frame
                 loop_calls = self._calculate_worst_case_branches(stmt.body, func_name)
                 if loop_calls > 0:
@@ -186,12 +186,12 @@ class RecursionAnalyzer:
 
     def _check_recursion_in_loop(self, func_node: ast.AST, func_name: str) -> Tuple[bool, Optional[str]]:
         for node in ast.walk(func_node):
-            if isinstance(node, (ast.For, ast.While)):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 for child in ast.walk(node):
                     if isinstance(child, ast.Call) and isinstance(child.func, ast.Name) and child.func.id == func_name:
                         # Extract loop bound
                         bound = "n"
-                        if isinstance(node, ast.For) and isinstance(node.iter, ast.Call):
+                        if isinstance(node, (ast.For, ast.AsyncFor)) and isinstance(node.iter, ast.Call):
                             if isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range" and node.iter.args:
                                 bound = ast.unparse(node.iter.args[-1]) if hasattr(ast, "unparse") else "n"
                         return True, bound

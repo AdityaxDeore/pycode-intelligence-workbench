@@ -510,6 +510,9 @@ class ComplexityClass:
 
         non_constants = [c for c in valid if c.category != "constant"]
         if not non_constants:
+            unknowns = [c for c in classes if c.category in ("unknown", "unsupported")]
+            if unknowns:
+                return unknowns[0]
             return cls.constant()
         if len(non_constants) == 1:
             return non_constants[0]
@@ -577,6 +580,10 @@ class ComplexityClass:
             return c2
         if c2.category == "constant":
             return c1
+        if c1.category in ("unknown", "unsupported"):
+            return c1
+        if c2.category in ("unknown", "unsupported"):
+            return c2
 
         vars1 = cls._get_class_vars(c1)
         vars2 = cls._get_class_vars(c2)

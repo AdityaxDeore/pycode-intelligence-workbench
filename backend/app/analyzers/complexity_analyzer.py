@@ -362,15 +362,22 @@ class ComplexityAnalyzer:
         all_reasons: List[str] = []
         all_evidence: List[str] = []
         overall_conf = "HIGH"
+        has_unknown = False
 
         for comp_class, depth, reason, patterns, conf, evidence in tree_results:
             all_patterns.extend(patterns)
             all_reasons.append(reason)
             all_evidence.extend(evidence)
-            if comp_class > best_class:
+            if comp_class.category in ("unknown", "unsupported"):
+                has_unknown = True
+            elif comp_class > best_class:
                 best_class = comp_class
             if conf != "HIGH":
                 overall_conf = conf
+
+        if has_unknown and best_class == ComplexityClass.constant():
+            unknown_res = [c for c, _, _, _, _, _ in tree_results if c.category in ("unknown", "unsupported")]
+            best_class = unknown_res[0] if unknown_res else ComplexityClass.unknown()
 
         if len(loops) > 1:
             all_patterns.append(f"{len(loops)} independent sequential loop blocks")
@@ -414,6 +421,11 @@ class ComplexityAnalyzer:
             else:
                 current_class = ComplexityClass.linear()
                 patterns.append(f"Dependent triangular loop bound {node.bound_symbol}")
+        elif node.loop_type == "async_for" or node.complexity_class.startswith("Unknown") or node.bound_symbol == "unknown":
+            current_class = ComplexityClass.unknown("Unknown async iteration cardinality" if node.loop_type == "async_for" else "Unknown loop bound")
+            patterns.append("Asynchronous iteration with unknown cardinality" if node.loop_type == "async_for" else "Loop with unknown iteration bound")
+            evidence.append(node.reasoning or "Asynchronous iteration cardinality cannot be determined statically.")
+            conf = "MEDIUM"
         else:
             var_name = node.bound_symbol if node.bound_symbol in ("m", "k", "W") else "n"
             current_class = ComplexityClass.linear(var_name)

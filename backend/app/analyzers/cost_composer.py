@@ -367,7 +367,11 @@ class CostComposer:
             # 3. Retained output space (with alias tracking)
             retained_output_class = ComplexityClass.constant()
             if self._detect_retained_loop_appends(func_info.node) and loops:
-                loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
+                has_unknown_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
+                if has_unknown_loop:
+                    loop_multiplier = ComplexityClass.unknown("Unknown async iteration cardinality")
+                else:
+                    loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
                 for site in self.call_graph.call_sites:
                     if site.caller_id == func_id and site.is_in_loop and site.callee_id:
                         c_cost = self.computed_costs.get(site.callee_id)
@@ -403,7 +407,7 @@ class CostComposer:
     def _detect_retained_loop_appends(self, node: ast.AST) -> bool:
         """Detects if results from helper calls inside loops are collected into a persistent data structure."""
         for child in ast.walk(node):
-            if isinstance(child, (ast.For, ast.While)):
+            if isinstance(child, (ast.For, ast.AsyncFor, ast.While)):
                 # Track variables assigned from calls inside loop to detect aliased outputs
                 call_assigned_vars: Set[str] = set()
                 for sub in ast.walk(child):
@@ -571,7 +575,20 @@ class CostComposer:
                         if site.callee_name == "sum":
                             loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
                     else:
-                        if c_cost > ComplexityClass.constant():
+                        if site.is_in_async_loop:
+                            scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
+                            max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
+                            if cost.confidence == "HIGH":
+                                cost.confidence = "MEDIUM"
+                            cost.limitations.append("Asynchronous iteration over dynamic streams cannot be bounded statically.")
+                            cost.detected_patterns.append(
+                                f"Async loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
+                            )
+                            reasoning_additions.append(
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside async loop of depth {site.loop_depth} "
+                                f"executes with unknown asynchronous iteration cardinality."
+                            )
+                        elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
 

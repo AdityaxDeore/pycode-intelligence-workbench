@@ -177,9 +177,12 @@ class OperationAnalyzer:
         # 1. Identify all nodes located inside loops
         loop_nodes: Set[int] = set()
         for node in ast.walk(tree):
-            if isinstance(node, (ast.For, ast.While)):
-                for descendant in ast.walk(node):
-                    if descendant is not node:
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                for stmt in node.body:
+                    for descendant in ast.walk(stmt):
+                        loop_nodes.add(id(descendant))
+                if isinstance(node, ast.While):
+                    for descendant in ast.walk(node.test):
                         loop_nodes.add(id(descendant))
 
         # 2. Perform local type inference per scope to track string vs non-string variables
@@ -356,8 +359,8 @@ class OperationAnalyzer:
                     t2 = else_env.get(k, "unknown")
                     current_env[k] = t1 if t1 == t2 else "unknown"
 
-            elif isinstance(stmt, (ast.For, ast.While)):
-                if isinstance(stmt, ast.For):
+            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
                     inspect_node_operations(stmt.iter, current_env)
                 elif isinstance(stmt, ast.While):
                     inspect_node_operations(stmt.test, current_env)
