@@ -62,3 +62,24 @@ def test_history_endpoint(client: TestClient):
     response = client.get("/api/history")
     assert response.status_code == 200
     assert isinstance(response.json(), list)
+
+@pytest.mark.parametrize("limit", [1, 100])
+def test_history_accepts_boundary_limits(client: TestClient, limit: int):
+    response = client.get(f"/api/history?limit={limit}")
+
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
+
+
+@pytest.mark.parametrize("limit", [0, -1, -10, 101, 1000000])
+def test_history_rejects_invalid_limits(client: TestClient, limit: int):
+    response = client.get(f"/api/history?limit={limit}")
+
+    assert response.status_code == 422
+
+
+def test_history_default_limit(client: TestClient):
+    response = client.get("/api/history")
+
+    assert response.status_code == 200
+    assert isinstance(response.json(), list)
