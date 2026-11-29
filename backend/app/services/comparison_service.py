@@ -1,5 +1,7 @@
 from typing import Dict, Any, List, Optional, Tuple, Callable
+from collections import defaultdict
 from datetime import datetime
+import re
 
 from app.models.models import AnalysisResult
 from app.schemas.project import (
@@ -312,6 +314,154 @@ class ComparisonService:
             retained=retained,
         )
 
+    @staticmethod
+    def _exact_scope_key(s: Dict[str, Any]) -> str:
+        """Deterministic exact key preserving scope type and complete canonical scope ID."""
+        stype = s.get("scope_type", "function")
+        sid = s.get("scope_id")
+        if sid:
+            return f"{stype}:{sid}"
+        sname = s.get("name", "<anonymous>")
+        slineno = s.get("lineno")
+        return f"{stype}:{sname}@{slineno}"
+
+    @staticmethod
+    def _normalized_scope_key(s: Dict[str, Any]) -> str:
+        """Derives a normalized logical identity by stripping only a terminal numeric line suffix (@\\d+$).
+
+        Preserves the entire qualified parent hierarchy (e.g. ClassA.check vs ClassB.check)
+        and scope_type.
+        """
+        stype = s.get("scope_type", "function")
+        sid = s.get("scope_id")
+        if sid:
+            base_sid = re.sub(r"@\d+$", "", str(sid))
+            return f"{stype}:{base_sid}"
+        sname = s.get("name", "<anonymous>")
+        return f"{stype}:{sname}"
+
+    @classmethod
+    def _create_matched_scope_diff(
+        cls, b_s: Dict[str, Any], t_s: Dict[str, Any], schema_compatible: bool
+    ) -> ScopeMetricDiff:
+        b_cyc = b_s.get("cyclomatic", {}).get("cyclomatic_complexity")
+        t_cyc = t_s.get("cyclomatic", {}).get("cyclomatic_complexity")
+
+        b_vol = b_s.get("halstead", {}).get("volume")
+        t_vol = t_s.get("halstead", {}).get("volume")
+
+        b_eff = b_s.get("halstead", {}).get("effort")
+        t_eff = t_s.get("halstead", {}).get("effort")
+
+        b_depth = b_s.get("structural", {}).get("ast_depth")
+        t_depth = t_s.get("structural", {}).get("ast_depth")
+
+        b_nest = b_s.get("structural", {}).get("control_nesting_depth")
+        t_nest = t_s.get("structural", {}).get("control_nesting_depth")
+
+        cyc_diff = cls._diff_metric(b_cyc, t_cyc, schema_compatible)
+        vol_diff = cls._diff_metric(b_vol, t_vol, schema_compatible)
+        eff_diff = cls._diff_metric(b_eff, t_eff, schema_compatible)
+        depth_diff = cls._diff_metric(b_depth, t_depth, schema_compatible)
+        nest_diff = cls._diff_metric(b_nest, t_nest, schema_compatible)
+        line_diff = cls._diff_metric(b_s.get("lineno"), t_s.get("lineno"), schema_compatible)
+
+        has_changes = any(
+            d.status == "CHANGED"
+            for d in (cyc_diff, vol_diff, eff_diff, depth_diff, nest_diff, line_diff)
+        )
+        scope_status = "CHANGED" if has_changes else "IDENTICAL"
+
+        return ScopeMetricDiff(
+            canonical_id=t_s.get("scope_id") or b_s.get("scope_id", ""),
+            scope_name=t_s.get("name") or b_s.get("name", "<anonymous>"),
+            scope_type=t_s.get("scope_type") or b_s.get("scope_type", "function"),
+            status=scope_status,
+            line_number=line_diff,
+            cyclomatic_complexity=cyc_diff,
+            halstead_volume=vol_diff,
+            halstead_effort=eff_diff,
+            ast_depth=depth_diff,
+            control_nesting_depth=nest_diff,
+        )
+
+    @classmethod
+    def _create_removed_scope_diff(
+        cls, b_s: Dict[str, Any], schema_compatible: bool
+    ) -> ScopeMetricDiff:
+        b_cyc = b_s.get("cyclomatic", {}).get("cyclomatic_complexity")
+        b_vol = b_s.get("halstead", {}).get("volume")
+        b_eff = b_s.get("halstead", {}).get("effort")
+        b_depth = b_s.get("structural", {}).get("ast_depth")
+        b_nest = b_s.get("structural", {}).get("control_nesting_depth")
+
+        return ScopeMetricDiff(
+            canonical_id=b_s.get("scope_id", ""),
+            scope_name=b_s.get("name", "<anonymous>"),
+            scope_type=b_s.get("scope_type", "function"),
+            status="REMOVED",
+            line_number=cls._diff_metric(b_s.get("lineno"), None, schema_compatible),
+            cyclomatic_complexity=cls._diff_metric(b_cyc, None, schema_compatible),
+            halstead_volume=cls._diff_metric(b_vol, None, schema_compatible),
+            halstead_effort=cls._diff_metric(b_eff, None, schema_compatible),
+            ast_depth=cls._diff_metric(b_depth, None, schema_compatible),
+            control_nesting_depth=cls._diff_metric(b_nest, None, schema_compatible),
+        )
+
+    @classmethod
+    def _create_added_scope_diff(
+        cls, t_s: Dict[str, Any], schema_compatible: bool
+    ) -> ScopeMetricDiff:
+        t_cyc = t_s.get("cyclomatic", {}).get("cyclomatic_complexity")
+        t_vol = t_s.get("halstead", {}).get("volume")
+        t_eff = t_s.get("halstead", {}).get("effort")
+        t_depth = t_s.get("structural", {}).get("ast_depth")
+        t_nest = t_s.get("structural", {}).get("control_nesting_depth")
+
+        return ScopeMetricDiff(
+            canonical_id=t_s.get("scope_id", ""),
+            scope_name=t_s.get("name", "<anonymous>"),
+            scope_type=t_s.get("scope_type", "function"),
+            status="ADDED",
+            line_number=cls._diff_metric(None, t_s.get("lineno"), schema_compatible),
+            cyclomatic_complexity=cls._diff_metric(None, t_cyc, schema_compatible),
+            halstead_volume=cls._diff_metric(None, t_vol, schema_compatible),
+            halstead_effort=cls._diff_metric(None, t_eff, schema_compatible),
+            ast_depth=cls._diff_metric(None, t_depth, schema_compatible),
+            control_nesting_depth=cls._diff_metric(None, t_nest, schema_compatible),
+        )
+
+    @classmethod
+    def _create_unavailable_scope_diff(
+        cls, s: Dict[str, Any], is_target: bool
+    ) -> ScopeMetricDiff:
+        cyc_val = s.get("cyclomatic", {}).get("cyclomatic_complexity")
+        vol_val = s.get("halstead", {}).get("volume")
+        eff_val = s.get("halstead", {}).get("effort")
+        depth_val = s.get("structural", {}).get("ast_depth")
+        nest_val = s.get("structural", {}).get("control_nesting_depth")
+        line_val = s.get("lineno")
+
+        b_line, t_line = (None, line_val) if is_target else (line_val, None)
+        b_cyc, t_cyc = (None, cyc_val) if is_target else (cyc_val, None)
+        b_vol, t_vol = (None, vol_val) if is_target else (vol_val, None)
+        b_eff, t_eff = (None, eff_val) if is_target else (eff_val, None)
+        b_depth, t_depth = (None, depth_val) if is_target else (depth_val, None)
+        b_nest, t_nest = (None, nest_val) if is_target else (nest_val, None)
+
+        return ScopeMetricDiff(
+            canonical_id=s.get("scope_id", ""),
+            scope_name=s.get("name", "<anonymous>"),
+            scope_type=s.get("scope_type", "function"),
+            status="UNAVAILABLE",
+            line_number=MetricDiff(base_value=b_line, target_value=t_line, status="UNAVAILABLE"),
+            cyclomatic_complexity=MetricDiff(base_value=b_cyc, target_value=t_cyc, status="UNAVAILABLE"),
+            halstead_volume=MetricDiff(base_value=b_vol, target_value=t_vol, status="UNAVAILABLE"),
+            halstead_effort=MetricDiff(base_value=b_eff, target_value=t_eff, status="UNAVAILABLE"),
+            ast_depth=MetricDiff(base_value=b_depth, target_value=t_depth, status="UNAVAILABLE"),
+            control_nesting_depth=MetricDiff(base_value=b_nest, target_value=t_nest, status="UNAVAILABLE"),
+        )
+
     @classmethod
     def _compare_scopes(
         cls, base_snap: Dict[str, Any], target_snap: Dict[str, Any], schema_compatible: bool
@@ -322,29 +472,16 @@ class ComparisonService:
         if base_scopes is None and target_scopes is None:
             return []
 
-        def _scope_key(s: Dict[str, Any]) -> str:
-            # Canonical scope matching: prefer scope_id to avoid colliding scopes with same name/type.
-            # Strips line offset (@lineno) so edited functions match the same logical scope across revisions
-            # while preserving the full qualified parent hierarchy (e.g. ClassA.check vs ClassB.check).
-            sid = s.get("scope_id")
-            stype = s.get("scope_type", "function")
-            if sid:
-                base_sid = str(sid).rsplit("@", 1)[0]
-                return f"{stype}:{base_sid}"
-            sname = s.get("name", "<anonymous>")
-            return f"{stype}:{sname}"
-
         # If schemas are incompatible or either side is missing its inventory, do NOT report false ADDED/REMOVED
         if not schema_compatible or base_scopes is None or target_scopes is None:
             active_scopes = target_scopes if target_scopes is not None else (base_scopes or [])
             unavailable_diffs: List[ScopeMetricDiff] = []
             for s in active_scopes:
-                key = _scope_key(s)
                 unavailable_diffs.append(
                     ScopeMetricDiff(
-                        canonical_id=s.get("scope_id", key),
-                        scope_name=s.get("name", key.split(":")[-1]),
-                        scope_type=s.get("scope_type", key.split(":")[0]),
+                        canonical_id=s.get("scope_id", ""),
+                        scope_name=s.get("name", "<anonymous>"),
+                        scope_type=s.get("scope_type", "function"),
                         status="UNAVAILABLE",
                         line_number=cls._diff_metric(None, s.get("lineno"), schema_compatible=False),
                         cyclomatic_complexity=cls._diff_metric(None, None, schema_compatible=False),
@@ -356,107 +493,64 @@ class ComparisonService:
                 )
             return unavailable_diffs
 
-        base_map: Dict[str, Dict[str, Any]] = {_scope_key(s): s for s in base_scopes}
-        target_map: Dict[str, Dict[str, Any]] = {_scope_key(s): s for s in target_scopes}
+        # Priority 1: Exact canonical identity matching (one-to-one)
+        base_exact_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for s in base_scopes:
+            base_exact_groups[cls._exact_scope_key(s)].append(s)
 
-        all_keys = sorted(set(base_map.keys()) | set(target_map.keys()))
+        target_exact_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for s in target_scopes:
+            target_exact_groups[cls._exact_scope_key(s)].append(s)
+
+        all_exact_keys = sorted(set(base_exact_groups.keys()) | set(target_exact_groups.keys()))
         diff_list: List[ScopeMetricDiff] = []
+        unmatched_base: List[Dict[str, Any]] = []
+        unmatched_target: List[Dict[str, Any]] = []
 
-        for key in all_keys:
-            b_s = base_map.get(key)
-            t_s = target_map.get(key)
+        for ek in all_exact_keys:
+            b_list = base_exact_groups.get(ek, [])
+            t_list = target_exact_groups.get(ek, [])
 
-            if b_s and t_s:
-                # Scope exists in both: compare metrics
-                b_cyc = b_s.get("cyclomatic", {}).get("cyclomatic_complexity")
-                t_cyc = t_s.get("cyclomatic", {}).get("cyclomatic_complexity")
+            if len(b_list) == 1 and len(t_list) == 1:
+                diff_list.append(cls._create_matched_scope_diff(b_list[0], t_list[0], schema_compatible))
+            else:
+                unmatched_base.extend(b_list)
+                unmatched_target.extend(t_list)
 
-                b_vol = b_s.get("halstead", {}).get("volume")
-                t_vol = t_s.get("halstead", {}).get("volume")
+        # Priority 2: Safe line-number-independent matching on unmatched scopes
+        base_norm_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for s in unmatched_base:
+            base_norm_groups[cls._normalized_scope_key(s)].append(s)
 
-                b_eff = b_s.get("halstead", {}).get("effort")
-                t_eff = t_s.get("halstead", {}).get("effort")
+        target_norm_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for s in unmatched_target:
+            target_norm_groups[cls._normalized_scope_key(s)].append(s)
 
-                b_depth = b_s.get("structural", {}).get("ast_depth")
-                t_depth = t_s.get("structural", {}).get("ast_depth")
+        all_norm_keys = sorted(set(base_norm_groups.keys()) | set(target_norm_groups.keys()))
 
-                b_nest = b_s.get("structural", {}).get("control_nesting_depth")
-                t_nest = t_s.get("structural", {}).get("control_nesting_depth")
+        for nk in all_norm_keys:
+            b_candidates = base_norm_groups.get(nk, [])
+            t_candidates = target_norm_groups.get(nk, [])
 
-                cyc_diff = cls._diff_metric(b_cyc, t_cyc, schema_compatible)
-                vol_diff = cls._diff_metric(b_vol, t_vol, schema_compatible)
-                eff_diff = cls._diff_metric(b_eff, t_eff, schema_compatible)
-                depth_diff = cls._diff_metric(b_depth, t_depth, schema_compatible)
-                nest_diff = cls._diff_metric(b_nest, t_nest, schema_compatible)
-                line_diff = cls._diff_metric(b_s.get("lineno"), t_s.get("lineno"), schema_compatible)
+            if len(b_candidates) == 1 and len(t_candidates) == 1:
+                # Unambiguous line-shifted match
+                diff_list.append(cls._create_matched_scope_diff(b_candidates[0], t_candidates[0], schema_compatible))
+            elif len(b_candidates) > 0 and len(t_candidates) == 0:
+                # Genuine removals
+                for b_s in b_candidates:
+                    diff_list.append(cls._create_removed_scope_diff(b_s, schema_compatible))
+            elif len(b_candidates) == 0 and len(t_candidates) > 0:
+                # Genuine additions
+                for t_s in t_candidates:
+                    diff_list.append(cls._create_added_scope_diff(t_s, schema_compatible))
+            else:
+                # Ambiguous duplicate candidates (candidates on both sides, but not 1-to-1)
+                for b_s in b_candidates:
+                    diff_list.append(cls._create_unavailable_scope_diff(b_s, is_target=False))
+                for t_s in t_candidates:
+                    diff_list.append(cls._create_unavailable_scope_diff(t_s, is_target=True))
 
-                has_changes = any(
-                    d.status == "CHANGED"
-                    for d in (cyc_diff, vol_diff, eff_diff, depth_diff, nest_diff, line_diff)
-                )
-                scope_status = "CHANGED" if has_changes else "IDENTICAL"
-
-                diff_list.append(
-                    ScopeMetricDiff(
-                        canonical_id=t_s.get("scope_id", key),
-                        scope_name=t_s.get("name", key.split(":")[-1]),
-                        scope_type=t_s.get("scope_type", key.split(":")[0]),
-                        status=scope_status,
-                        line_number=line_diff,
-                        cyclomatic_complexity=cyc_diff,
-                        halstead_volume=vol_diff,
-                        halstead_effort=eff_diff,
-                        ast_depth=depth_diff,
-                        control_nesting_depth=nest_diff,
-                    )
-                )
-
-            elif b_s and not t_s:
-                # Scope removed in target
-                b_cyc = b_s.get("cyclomatic", {}).get("cyclomatic_complexity")
-                b_vol = b_s.get("halstead", {}).get("volume")
-                b_eff = b_s.get("halstead", {}).get("effort")
-                b_depth = b_s.get("structural", {}).get("ast_depth")
-                b_nest = b_s.get("structural", {}).get("control_nesting_depth")
-
-                diff_list.append(
-                    ScopeMetricDiff(
-                        canonical_id=b_s.get("scope_id", key),
-                        scope_name=b_s.get("name", key.split(":")[-1]),
-                        scope_type=b_s.get("scope_type", key.split(":")[0]),
-                        status="REMOVED",
-                        line_number=cls._diff_metric(b_s.get("lineno"), None, schema_compatible),
-                        cyclomatic_complexity=cls._diff_metric(b_cyc, None, schema_compatible),
-                        halstead_volume=cls._diff_metric(b_vol, None, schema_compatible),
-                        halstead_effort=cls._diff_metric(b_eff, None, schema_compatible),
-                        ast_depth=cls._diff_metric(b_depth, None, schema_compatible),
-                        control_nesting_depth=cls._diff_metric(b_nest, None, schema_compatible),
-                    )
-                )
-
-            elif t_s and not b_s:
-                # Scope added in target
-                t_cyc = t_s.get("cyclomatic", {}).get("cyclomatic_complexity")
-                t_vol = t_s.get("halstead", {}).get("volume")
-                t_eff = t_s.get("halstead", {}).get("effort")
-                t_depth = t_s.get("structural", {}).get("ast_depth")
-                t_nest = t_s.get("structural", {}).get("control_nesting_depth")
-
-                diff_list.append(
-                    ScopeMetricDiff(
-                        canonical_id=t_s.get("scope_id", key),
-                        scope_name=t_s.get("name", key.split(":")[-1]),
-                        scope_type=t_s.get("scope_type", key.split(":")[0]),
-                        status="ADDED",
-                        line_number=cls._diff_metric(None, t_s.get("lineno"), schema_compatible),
-                        cyclomatic_complexity=cls._diff_metric(None, t_cyc, schema_compatible),
-                        halstead_volume=cls._diff_metric(None, t_vol, schema_compatible),
-                        halstead_effort=cls._diff_metric(None, t_eff, schema_compatible),
-                        ast_depth=cls._diff_metric(None, t_depth, schema_compatible),
-                        control_nesting_depth=cls._diff_metric(None, t_nest, schema_compatible),
-                    )
-                )
-
+        diff_list.sort(key=lambda d: d.canonical_id)
         return diff_list
 
     @classmethod

@@ -480,3 +480,173 @@ def test_percentage_change_and_zero_baseline_handling():
     assert res4.delta == 5.0
     assert res4.percentage_change is None
 
+
+def test_canonical_scope_matching_with_same_named_functions_in_conditional_branches(db_session: Session):
+    """Verifies that same-named functions under separate conditional branches of the same parent
+
+    retain distinct canonical scope identities and compare the correct definition without collision.
+    """
+    code_base = """def build(condition):
+    if condition:
+        def process(values):
+            return values[0] if values else None
+    else:
+        def process(values):
+            for item in values:
+                if item:
+                    return item
+            return None
+
+    return process
+"""
+    code_target = """def build(condition):
+    if condition:
+        def process(values):
+            return values[0]
+    else:
+        def process(values):
+            for item in values:
+                if item:
+                    return item
+            return None
+
+    return process
+"""
+    service = AnalysisService()
+    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Build V1"), db=db_session)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Build V2"), db=db_session)
+
+    rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
+    rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
+
+    assert rec1 is not None and rec1.comparison_snapshot is not None
+    assert rec2 is not None and rec2.comparison_snapshot is not None
+
+    base_proc_scopes = [s for s in rec1.comparison_snapshot["scope_metrics"] if s.get("name") == "process"]
+    target_proc_scopes = [s for s in rec2.comparison_snapshot["scope_metrics"] if s.get("name") == "process"]
+
+    # Assertions 1-4: Snapshot verification
+    assert len(base_proc_scopes) == 2, f"Expected 2 baseline process scopes, got {len(base_proc_scopes)}"
+    assert len(target_proc_scopes) == 2, f"Expected 2 target process scopes, got {len(target_proc_scopes)}"
+    assert base_proc_scopes[0]["scope_id"] != base_proc_scopes[1]["scope_id"]
+    assert target_proc_scopes[0]["scope_id"] != target_proc_scopes[1]["scope_id"]
+    assert all("build.process" in s["scope_id"] for s in base_proc_scopes + target_proc_scopes)
+
+    diff = ComparisonService.compare_records(rec1, rec2)
+    process_diffs = [s for s in diff.scope_metrics if s.scope_name == "process"]
+
+    # Assertions 5-10: Comparison output verification
+    assert len(process_diffs) == 2, f"Expected 2 process comparison entries, got {len(process_diffs)}"
+    canonical_ids = {s.canonical_id for s in process_diffs}
+    assert len(canonical_ids) == 2, f"Expected distinct canonical IDs, got {canonical_ids}"
+
+    diff_by_id = {s.canonical_id: s for s in process_diffs}
+    first_branch_id = "build.process@3"
+    second_branch_id = "build.process@6"
+
+    assert first_branch_id in diff_by_id, f"Missing first branch {first_branch_id}"
+    assert second_branch_id in diff_by_id, f"Missing second branch {second_branch_id}"
+
+    # First branch changed, second branch remained identical
+    assert diff_by_id[first_branch_id].status == "CHANGED"
+    assert diff_by_id[second_branch_id].status == "IDENTICAL"
+
+
+def test_canonical_scope_matching_unique_scope_across_line_number_changes(db_session: Session):
+    """Verifies that a uniquely identifiable function matches across source line-number changes."""
+    code_base = """def process(values):
+    return values[0]
+"""
+    code_target = """# Added comment
+# Another comment
+
+def process(values):
+    return values[0]
+"""
+    service = AnalysisService()
+    res1 = service.analyze_code(AnalyzeRequest(code=code_base, title="Process V1"), db=db_session)
+    res2 = service.analyze_code(AnalyzeRequest(code=code_target, title="Process V2"), db=db_session)
+
+    rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
+    rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
+
+    assert rec1 is not None and rec1.comparison_snapshot is not None
+    assert rec2 is not None and rec2.comparison_snapshot is not None
+
+    base_proc = [s for s in rec1.comparison_snapshot["scope_metrics"] if s.get("name") == "process"]
+    target_proc = [s for s in rec2.comparison_snapshot["scope_metrics"] if s.get("name") == "process"]
+
+    # 1. Baseline contains one process scope
+    assert len(base_proc) == 1
+    # 2. Target contains one process scope
+    assert len(target_proc) == 1
+
+    # 3. Canonical scope IDs have different line-number suffixes
+    assert base_proc[0]["scope_id"] != target_proc[0]["scope_id"]
+    assert base_proc[0]["lineno"] != target_proc[0]["lineno"]
+
+    # 4. Normalized logical identity is the same
+    norm_base = ComparisonService._normalized_scope_key(base_proc[0])
+    norm_target = ComparisonService._normalized_scope_key(target_proc[0])
+    assert norm_base == norm_target
+
+    diff = ComparisonService.compare_records(rec1, rec2)
+    process_diffs = [s for s in diff.scope_metrics if s.scope_name == "process"]
+
+    # 5. Matched as one comparison entry
+    assert len(process_diffs) == 1
+    matched_diff = process_diffs[0]
+
+    # 6. Not represented as separate REMOVED and ADDED pair
+    assert matched_diff.status != "ADDED"
+    assert matched_diff.status != "REMOVED"
+
+    # 7. Target's full canonical ID remains present in the comparison response
+    assert matched_diff.canonical_id == target_proc[0]["scope_id"]
+
+    # 8. Line-number difference is represented accurately
+    assert matched_diff.line_number.base_value == base_proc[0]["lineno"]
+    assert matched_diff.line_number.target_value == target_proc[0]["lineno"]
+    assert matched_diff.line_number.delta == float(target_proc[0]["lineno"] - base_proc[0]["lineno"])
+
+    # 9. Other comparable metrics remain identical
+    assert matched_diff.cyclomatic_complexity.status == "IDENTICAL"
+    assert matched_diff.ast_depth.status == "IDENTICAL"
+    assert matched_diff.halstead_volume.status == "IDENTICAL"
+
+
+def test_canonical_scope_matching_ambiguous_duplicate_scopes_remain_unavailable():
+    """Verifies that multiple unmatched candidates sharing a normalized identity remain UNAVAILABLE."""
+    base_snap = {
+        "schema_version": "1.0.0",
+        "scope_metrics": [
+            {"scope_id": "build.process@3", "scope_type": "function", "name": "process", "lineno": 3},
+            {"scope_id": "build.process@6", "scope_type": "function", "name": "process", "lineno": 6},
+        ],
+    }
+    target_snap = {
+        "schema_version": "1.0.0",
+        "scope_metrics": [
+            {"scope_id": "build.process@4", "scope_type": "function", "name": "process", "lineno": 4},
+            {"scope_id": "build.process@7", "scope_type": "function", "name": "process", "lineno": 7},
+        ],
+    }
+    rec1 = AnalysisResult(comparison_snapshot=base_snap)
+    rec2 = AnalysisResult(comparison_snapshot=target_snap)
+
+    diff = ComparisonService.compare_records(rec1, rec2)
+    proc_diffs = [s for s in diff.scope_metrics if s.scope_name == "process"]
+
+    # All four individual records must be preserved with their full canonical IDs
+    assert len(proc_diffs) == 4
+    canonical_ids = {s.canonical_id for s in proc_diffs}
+    assert canonical_ids == {
+        "build.process@3",
+        "build.process@6",
+        "build.process@4",
+        "build.process@7",
+    }
+    # None must be arbitrarily paired or reported as ADDED/REMOVED/CHANGED
+    for s in proc_diffs:
+        assert s.status == "UNAVAILABLE"
+        assert s.cyclomatic_complexity.status == "UNAVAILABLE"
