@@ -116,6 +116,8 @@ The request path uses the interprocedural and asymptotic analysis family:
 - `CostComposer`: Composes costs across loops, calls, and function hierarchies.
 - `StructureAnalyzer`: Produces legacy structural statistics and hierarchy nodes.
 
+For exhaustive analyzer capabilities, supported syntax patterns, safety boundary limits, and recurrence families, see [Analyzer Capabilities and Supported Python Patterns](analyzer-capabilities.md).
+
 ---
 
 ## 6. CFG and Phase 1B.2 Unified Metrics Integration
