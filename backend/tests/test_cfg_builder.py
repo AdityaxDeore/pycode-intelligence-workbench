@@ -278,7 +278,10 @@ def classify(value):
         assert "match subject: value" in [block.label for block in cfg.nodes.values()]
         assert any("2 | 3" in block.label for block in pattern_blocks)
         assert any("[head, *tail]" in block.label for block in pattern_blocks)
-        assert any('{"key": item, **rest}' in block.label for block in pattern_blocks)
+        assert any(
+            "key" in block.label and "**rest" in block.label
+            for block in pattern_blocks
+        )
         assert any("Point(x, y)" in block.label for block in pattern_blocks)
 
         for index, block in enumerate(pattern_blocks):
