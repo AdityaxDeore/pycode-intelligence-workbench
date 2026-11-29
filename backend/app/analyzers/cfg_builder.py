@@ -657,7 +657,10 @@ class CFGBuilder:
         depends on the subject at runtime.
         """
         if isinstance(pattern, ast.MatchAs):
-            return pattern.pattern is None or CFGBuilder._is_irrefutable_match_pattern(pattern.pattern)
+            return (
+                pattern.pattern is None
+                or CFGBuilder._is_irrefutable_match_pattern(pattern.pattern)
+            )
         if isinstance(pattern, ast.MatchOr):
             return any(CFGBuilder._is_irrefutable_match_pattern(p) for p in pattern.patterns)
         return False
@@ -666,11 +669,11 @@ class CFGBuilder:
         """Build a conservative, source-ordered CFG for a PEP 634 match statement.
 
         Decision convention: each refutable case contributes one binary
-        \`match_case\` decision; each guard contributes one \`match_guard\`
-        decision. An OR pattern is one case predicate (not one decision per
-        alternative), while an irrefutable capture/wildcard contributes no
-        pattern-failure decision. Guard-false flow continues with the next
-        case. Pattern matching and capture side effects are never executed.
+        match_case decision; each guard contributes one match_guard decision.
+        An OR pattern is one case predicate (not one decision per alternative),
+        while an irrefutable capture/wildcard contributes no pattern-failure
+        decision. Guard-false flow continues with the next case. Pattern
+        matching and capture side effects are never executed.
         """
         self._add_limitation(
             "Match pattern predicates are represented as opaque static tests; "
@@ -731,7 +734,10 @@ class CFGBuilder:
 
             if pattern_base is not None:
                 for node in ast.walk(case.pattern):
-                    if isinstance(node, pattern_base) and not isinstance(node, supported_pattern_types):
+                    if (
+                        isinstance(node, pattern_base)
+                        and not isinstance(node, supported_pattern_types)
+                    ):
                         self._add_limitation(
                             f"Unsupported match pattern form {type(node).__name__} "
                             "is represented as an opaque case test"
