@@ -102,6 +102,9 @@ The main workspace is assembled in `app/page.tsx`. Its principal components are:
 | `CodeEditor` | Wraps Monaco Editor for Python source input. Provides example presets, line/character information, reset and analyze actions, and the Ctrl/Cmd+Enter shortcut. |
 | `ComplexityOverview` | Presents the returned time and space complexity, tight bound when available, confidence, nesting information, and space breakdown. |
 | `StatisticsGrid` | Summarizes code statistics such as function, loop, conditional, recursion, operation, and comprehension counts. |
+| `MetricsOverview` | Presents project-level metrics returned by the backend for the analyzed project. |
+| `ProjectCorrelationSection` | Displays correlations between project metrics and the available per-scope metrics. |
+| `ScopeMetricsTable` | Shows the metrics returned for individual analysis scopes in a tabular view. |
 | `ComplexityChart` | Uses Recharts to display the theoretical growth curves supplied by the backend. |
 | `StructureFlow` | Uses React Flow to render the returned code-structure nodes and edges as an interactive diagram. |
 | `ReasoningPanel` | Displays the complexity explanation, detected patterns, optimization suggestions, and available reasoning details such as recurrence information and limitations. |
