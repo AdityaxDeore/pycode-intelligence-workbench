@@ -172,7 +172,34 @@ class CostComposer:
         cost.loops = loops
 
         # Analyze built-in operations, allocations, and loop-level patterns
-        op_report = self.operation_analyzer.analyze(func_info.node)
+        op_report = self.operation_analyzer.analyze(func_info.node, eager_annotations=self.index.eager_annotations)
+
+        # Lambdas whose body does real work but is not invoked in a recognised
+        # way: their cost is unknown, so report it instead of assuming it.
+        for callback in op_report.deferred_callbacks:
+            costly_calls = [
+                c for c in callback.get("calls", [])
+                if not (c in BUILTIN_COST_MODEL and BUILTIN_COST_MODEL[c] == ComplexityClass.constant())
+            ]
+            if not callback["operations"] and not costly_calls:
+                continue  # body only does O(1) work, e.g. lambda r: len(r)
+            ops = ", ".join(list(dict.fromkeys(callback["operations"] + costly_calls)))
+            reason = (
+                f"deferred_callback: lambda on line {callback['line']} ({ops}) is not invoked in a "
+                "recognised way; its body cost is not included"
+            )
+            cost.unresolved_costs.append({
+                "operation": "lambda",
+                "line": callback["line"],
+                "context": "deferred_callback",
+                "loop_depth": 0,
+                "reason": reason,
+            })
+            cost.limitations.append(reason)
+            cost.confidence = "LOW"
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
 
         # 2. Check if this function is recursive (self-recursion)
         recurrence_rel: Optional[RecurrenceRelation] = None
@@ -268,7 +295,11 @@ class CostComposer:
 
         # Check comprehensions directly in this function body
         comp_count = sum(
-            1 for n in iter_execution_nodes(getattr(func_info.node, "body", []))
+            1 for n in iter_execution_nodes(
+                getattr(func_info.node, "body", []),
+                scope="module" if func_id == "<module>" else "function",
+                eager_annotations=self.index.eager_annotations,
+            )
             if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp))
         )
         if comp_count > 0:

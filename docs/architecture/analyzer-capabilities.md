@@ -233,12 +233,20 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 
 `OperationAnalyzer` (`backend/app/analyzers/operation_analyzer.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) model standard library operation costs and flag algorithmic performance anti-patterns.
 
-**Per-scope analysis (deferred function bodies).** Each function's operations, allocations, loop flags and comprehensions are collected from its own body only, and the module's from its top-level code only. The scans use `iter_execution_nodes()` from `function_index.py`, which applies these rules:
+**Per-scope analysis (execution-time semantics).** Each function's operations, allocations, loop flags and comprehensions are collected only from code that runs when that function's body runs. The module's are collected only from code that runs at module level. The operation scans use `iter_execution_nodes()` from `function_index.py`, and the call-graph visitor applies the same rules:
 
-- **Nested `def` / `async def` bodies:** skipped. Python runs them only when the function is called, and they are analysed as their own scopes. A caller is charged for them only through a resolved call edge in the call graph, e.g. `Sequential call to 'helper' (O(n log n))`. An uncalled helper adds nothing to its enclosing function or module.
-- **Nested `class` bodies:** skipped as well.
-- **Decorators and default argument values:** these run when the `def` statement executes, so they are charged to the enclosing scope. The same applies to class bases and keywords.
-- **Lambda bodies:** kept in the enclosing scope. Lambdas are not indexed as separate scopes and are usually invoked right away, e.g. `sorted(key=lambda ...)`.
+| Construct | Charged to the enclosing scope? |
+|---|---|
+| Nested `def` / `async def` **body** | No. It runs only when called and is analysed as its own scope. Callers are charged through a resolved call edge, e.g. `Sequential call to 'helper' (O(n log n))`. |
+| Decorators and default values of a nested `def` | Yes. They run when the `def` statement executes. |
+| Parameter and return **annotations** of a nested `def` | Yes, when annotations are evaluated eagerly: Python 3.11–3.13 without `from __future__ import annotations`. No under PEP 563 (`from __future__ import annotations`) or Python 3.14+ (PEP 649). See `annotations_evaluated_eagerly()`. |
+| Variable annotations (`x: T = v`) | At module and class scope, only when annotations are eager. Local variable annotations never run. |
+| Nested `class` **body** | Yes. It runs when the `class` statement executes, together with its decorators, bases and keywords. |
+| Method bodies inside a class | No (deferred like any `def`). |
+| Lambda default values | Yes. They run when the lambda is created. |
+| Lambda **body** | Only when the lambda is invoked in a recognised way: called immediately (`(lambda: ...)()`), or passed as `key=` to `sorted`/`min`/`max`/`.sort()`. Otherwise it is deferred. |
+
+A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, or a call that is not a known O(1) built-in) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
 
 The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_scopes()`. It analyses every scope separately and merges the results, so each scope's hints are reported exactly once.
 

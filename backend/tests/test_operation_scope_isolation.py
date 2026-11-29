@@ -14,7 +14,8 @@ import textwrap
 import pytest
 
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
-from app.analyzers.function_index import iter_execution_nodes
+from app.analyzers.call_graph import CallGraph
+from app.analyzers.function_index import FunctionIndex, annotations_evaluated_eagerly, iter_execution_nodes
 from app.analyzers.operation_analyzer import OperationAnalyzer
 
 
@@ -159,7 +160,7 @@ def test_nested_comprehension_is_not_counted_in_enclosing_patterns():
     assert any("comprehension" in p for p in fa["doubled"]["patterns"])
 
 
-def test_nested_class_methods_are_not_charged_to_enclosing():
+def test_nested_class_method_bodies_are_not_charged_to_enclosing():
     tree = _tree("""
         def outer(values):
             class Sorter:
@@ -285,15 +286,6 @@ def test_decorator_and_class_base_run_in_enclosing_scope():
     assert report.has_list_copy is True
 
 
-def test_lambda_body_stays_in_enclosing_scope():
-    """Lambdas are not indexed as separate scopes and usually run immediately."""
-    tree = _tree("""
-        def outer(rows):
-            return list(map(lambda r: sorted(r), rows))
-    """)
-    assert OperationAnalyzer().analyze(_func(tree, "outer")).has_sorting is True
-
-
 def test_iter_execution_nodes_matches_ast_walk_without_nested_scopes():
     tree = _tree("""
         x = [i * 2 for i in range(10)]
@@ -342,3 +334,254 @@ def test_analyze_all_scopes_merges_every_scope():
     assert merged.space_complexity_from_allocations == "O(n²)"
     assert merged.has_list_copy
     assert len([h for h in merged.optimization_hints if "Repeated sorting" in h]) == 1
+
+
+# ------------------------------------------------------------------------------
+# Review: definition-time annotations follow Python's annotation semantics
+# ------------------------------------------------------------------------------
+
+ANNOTATED = """
+def outer(values):
+    def helper(a: sorted(values), /, b: list(values) = 1, *args: min(values),
+               k: max(values) = 2, **kw: sum(values)) -> tuple(values):
+        return a
+    return 0
+"""
+
+
+def test_function_annotations_run_at_definition_time():
+    tree = _tree(ANNOTATED)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"), eager_annotations=True)
+    names = set(_op_names(report))
+    # positional-only, regular, *args, keyword-only, **kwargs and return annotations
+    assert {"sorted", "list_copy", "min", "max", "sum"} <= names
+    assert report.has_sorting is True
+    # The helper's own body does not evaluate its annotations.
+    assert OperationAnalyzer().analyze(_func(tree, "helper"), eager_annotations=True).operations == []
+
+
+def test_function_annotations_are_composed_into_enclosing_cost():
+    _, fa = _analyses(ANNOTATED)
+    assert fa["outer"]["time_complexity"] == "O(n log n)"
+    assert "Sequential call to 'sorted' (O(n log n))" in fa["outer"]["patterns"]
+
+
+def test_future_annotations_are_not_evaluated():
+    source = "from __future__ import annotations\n" + textwrap.dedent(ANNOTATED)
+    tree = ast.parse(source)
+    assert annotations_evaluated_eagerly(tree) is False
+    assert FunctionIndex.from_ast(tree).eager_annotations is False
+    assert OperationAnalyzer().analyze(_func(tree, "outer"), eager_annotations=False).operations == []
+    _, fa = _analyses(source)
+    assert fa["outer"]["time_complexity"] == "O(1)"
+    assert fa["outer"]["patterns"] == []
+
+
+def test_annotation_mode_follows_python_version():
+    tree = _tree(ANNOTATED)
+    assert annotations_evaluated_eagerly(tree, (3, 11)) is True
+    assert annotations_evaluated_eagerly(tree, (3, 13)) is True
+    assert annotations_evaluated_eagerly(tree, (3, 14)) is False  # PEP 649 lazy annotations
+
+
+def test_local_variable_annotations_never_run():
+    tree = _tree("""
+        def outer(values):
+            total: sorted(values) = 0
+            return total
+    """)
+    assert OperationAnalyzer().analyze(_func(tree, "outer"), eager_annotations=True).has_sorting is False
+    _, fa = _analyses(ast.unparse(tree))
+    assert fa["outer"]["time_complexity"] == "O(1)"
+
+
+def test_module_and_class_variable_annotations_run_unless_postponed():
+    source = textwrap.dedent("""
+        data = [3, 1, 2]
+        first: sorted(data) = 1
+
+        class Config:
+            size: list(data) = 2
+    """)
+    eager = OperationAnalyzer().analyze(ast.parse(source), eager_annotations=True)
+    assert eager.has_sorting is True and eager.has_list_copy is True
+    postponed = ast.parse("from __future__ import annotations\n" + source)
+    lazy = OperationAnalyzer().analyze(postponed)
+    assert lazy.has_sorting is False and lazy.has_list_copy is False
+
+
+# ------------------------------------------------------------------------------
+# Review: lambda bodies are deferred unless invoked in a recognised way
+# ------------------------------------------------------------------------------
+
+NEVER_CALLED_LAMBDA = """
+def outer(values):
+    callback = lambda: sorted(values)
+    return len(values)
+"""
+
+
+def test_uncalled_lambda_body_is_not_charged():
+    tree = _tree(NEVER_CALLED_LAMBDA)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is False
+    assert "sorted" not in _op_names(report)
+    assert report.deferred_callbacks == [{"line": 3, "operations": ["sorted"], "calls": ["sorted"]}]
+
+    cg = CallGraph(FunctionIndex.from_ast(tree))
+    assert not [site for site in cg.call_sites if site.callee_name == "sorted"]
+
+
+def test_uncalled_lambda_is_reported_conservatively():
+    _, fa = _analyses(NEVER_CALLED_LAMBDA)
+    outer = fa["outer"]
+    assert not any("sorted" in p or "Sorting" in p for p in outer["patterns"])
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["cost_model_complete"] is False
+    [entry] = outer["unresolved_costs"]
+    assert entry["context"] == "deferred_callback"
+    assert entry["line"] == 3
+    assert "lambda on line 3 (sorted) is not invoked in a recognised way" in entry["reason"]
+
+
+def test_lambda_with_constant_work_is_not_reported():
+    _, fa = _analyses("""
+        def outer(rows):
+            size = lambda r: len(r) + 1
+            return rows
+    """)
+    assert fa["outer"]["analysis_status"] == "COMPLETE"
+    assert fa["outer"]["unresolved_costs"] == []
+
+
+def test_lambda_calling_a_helper_is_reported_not_assumed():
+    tree = _tree("""
+        def heavy(values):
+            return sorted(values)
+
+        def outer(values):
+            later = lambda: heavy(values)
+            return len(values)
+    """)
+    cg = CallGraph(FunctionIndex.from_ast(tree))
+    outer_id = next(f for f, info in cg.index.functions.items() if info.name == "outer")
+    heavy_id = next(f for f, info in cg.index.functions.items() if info.name == "heavy")
+    assert heavy_id not in cg.adj_list[outer_id]
+    _, fa = _analyses(ast.unparse(tree))
+    assert fa["outer"]["analysis_status"] == "PARTIAL"
+    assert "(heavy)" in fa["outer"]["unresolved_costs"][0]["reason"]
+
+
+@pytest.mark.parametrize("call", [
+    "sorted(rows, key=lambda r: sorted(r))",
+    "min(rows, key=lambda r: sorted(r))",
+    "max(rows, key=lambda r: sorted(r))",
+    "rows.sort(key=lambda r: sorted(r))",
+    "(lambda: sorted(rows))()",
+])
+def test_recognised_immediate_lambdas_are_charged(call):
+    tree = _tree(f"""
+        def outer(rows):
+            return {call}
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is True
+    assert report.deferred_callbacks == []
+    cg = CallGraph(FunctionIndex.from_ast(tree))
+    assert [site for site in cg.call_sites if site.callee_name == "sorted"]
+
+
+def test_key_lambda_of_unknown_function_is_deferred():
+    tree = _tree("""
+        def outer(rows, group):
+            return group(rows, key=lambda r: sorted(r))
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is False
+    assert report.deferred_callbacks[0]["operations"] == ["sorted"]
+
+
+def test_map_lambda_is_deferred_and_reported():
+    """map() is lazy and its consumption is not modelled, so nothing is assumed."""
+    tree = _tree("""
+        def outer(rows):
+            return list(map(lambda r: sorted(r), rows))
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is False
+    assert len(report.deferred_callbacks) == 1
+
+
+def test_lambda_defaults_run_at_creation():
+    tree = _tree("""
+        def outer(values):
+            callback = lambda order=sorted(values): order
+            return 0
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is True
+    assert report.deferred_callbacks == []
+
+
+# ------------------------------------------------------------------------------
+# Review: class bodies execute with the class statement; methods stay deferred
+# ------------------------------------------------------------------------------
+
+def test_nested_class_body_allocation_is_charged_to_enclosing():
+    tree = _tree("""
+        def outer(n):
+            class Grid:
+                cells = [[0] * n for _ in range(n)]
+                def method(self):
+                    return [0] * n
+            return Grid
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.space_complexity_from_allocations == "O(n²)"
+    assert [a["type"] for a in report.detected_allocations] == ["2D Matrix / Grid"]
+    _, fa = _analyses(ast.unparse(tree))
+    assert fa["outer"]["space_complexity"] == "O(n²)"
+
+
+def test_nested_class_body_operations_are_charged_but_methods_are_not():
+    tree = _tree("""
+        def outer(values):
+            class Ranked:
+                order = sorted(values)
+                def again(self):
+                    return list(values)
+            return Ranked
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.has_sorting is True
+    assert report.has_list_copy is False
+
+
+def test_class_nested_in_class_and_compound_statement():
+    tree = _tree("""
+        def outer(n, enabled):
+            if enabled:
+                class Outer:
+                    class Inner:
+                        table = [0] * n
+                        def build(self):
+                            return [[0] * n for _ in range(n)]
+                return Outer
+            return None
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "outer"))
+    assert report.space_complexity_from_allocations == "O(n)"
+    assert [a["type"] for a in report.detected_allocations] == ["Linear Array Allocation"]
+
+
+def test_module_level_class_body_allocation_is_visible_in_module_scan():
+    tree = _tree("""
+        n = 10
+        class Grid:
+            cells = [[0] * n for _ in range(n)]
+            def method(self):
+                return sorted(self.cells)
+    """)
+    report = OperationAnalyzer().analyze(tree)
+    assert report.space_complexity_from_allocations == "O(n²)"
+    assert report.has_sorting is False

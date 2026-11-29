@@ -1,7 +1,10 @@
 import ast
-from typing import List, Dict, Any, Tuple, Set, Optional
+from functools import partial
+from typing import Callable, Iterator, List, Dict, Any, Tuple, Set, Optional
 
-from app.analyzers.function_index import iter_execution_nodes
+from app.analyzers.function_index import annotations_evaluated_eagerly, iter_execution_nodes
+
+Walker = Callable[..., Iterator[ast.AST]]
 
 
 class OperationReport:
@@ -20,6 +23,9 @@ class OperationReport:
         self.space_complexity_from_allocations: str = "O(1)"
         self.space_reasoning: List[str] = []
         self.optimization_hints: List[str] = []
+        # Lambdas created in this scope whose body has cost-relevant work but
+        # is not invoked in a recognised way; their cost is not charged here.
+        self.deferred_callbacks: List[Dict[str, Any]] = []
 
 
 class LocalTypeInference:
@@ -109,29 +115,71 @@ class LocalTypeInference:
         return "unknown"
 
 
-def _scope_body(node: ast.AST) -> List[ast.AST]:
-    """The statements that run when ``node``'s scope executes."""
-    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
-        return list(node.body)
-    return [node]
+def _scope_body(node: ast.AST) -> Tuple[List[ast.AST], str]:
+    """The statements that run when ``node``'s scope executes, and the scope kind."""
+    if isinstance(node, ast.Module):
+        return list(node.body), "module"
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return list(node.body), "function"
+    if isinstance(node, ast.Lambda):
+        return [node.body], "function"
+    return [node], "function"
 
 
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
-    def analyze(self, tree: ast.AST) -> OperationReport:
+    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
-        body). Nested function and class bodies are deferred and analysed as
-        their own scopes, so their operations are not charged here; calls to
-        them are composed through the call graph instead.
+        body). Execution follows ``iter_execution_nodes``: nested function
+        bodies are deferred (charged to callers through the call graph),
+        definition-time expressions, eagerly evaluated annotations and class
+        bodies run here, and lambda bodies run here only when invoked in a
+        recognised way. ``eager_annotations`` defaults to the semantics of
+        ``tree`` when it is a module, otherwise to eager evaluation; callers
+        analysing a function pass the value for its module.
         """
+        if eager_annotations is None:
+            eager_annotations = annotations_evaluated_eagerly(tree)
         report = OperationReport()
-        body = _scope_body(tree)
-        self._inspect_allocations(body, report)
-        self._inspect_calls_and_operations(body, report)
+        body, kind = _scope_body(tree)
+        walk = partial(iter_execution_nodes, scope=kind, eager_annotations=eager_annotations)
+        self._inspect_allocations(body, report, walk)
+        self._inspect_calls_and_operations(body, report, walk)
+        self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
+
+    def _record_deferred_callbacks(self, body, report: OperationReport, kind: str, eager_annotations: bool):
+        """Reports lambdas whose body does cost-relevant work but is deferred."""
+        deferred: List[ast.Lambda] = []
+        for _ in iter_execution_nodes(body, scope=kind, eager_annotations=eager_annotations,
+                                      deferred_lambdas=deferred):
+            pass
+        for lam in deferred:
+            inner = self.analyze(lam, eager_annotations=eager_annotations)
+            operations = sorted({op["name"] for op in inner.operations})
+            operations += [a["type"] for a in inner.detected_allocations]
+            if any(isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp))
+                   for n in iter_execution_nodes([lam.body])):
+                operations.append("comprehension")
+            operations += [f"deferred lambda ({c['line']})" for c in inner.deferred_callbacks]
+            calls = []
+            for n in iter_execution_nodes([lam.body]):
+                if isinstance(n, ast.Call):
+                    if isinstance(n.func, ast.Name):
+                        calls.append(n.func.id)
+                    elif isinstance(n.func, ast.Attribute):
+                        calls.append(n.func.attr)
+                    else:
+                        calls.append("<dynamic>")
+            if operations or calls:
+                report.deferred_callbacks.append({
+                    "line": getattr(lam, "lineno", 0),
+                    "operations": list(dict.fromkeys(operations)),
+                    "calls": list(dict.fromkeys(calls)),
+                })
 
     def analyze_all_scopes(self, tree: ast.AST) -> OperationReport:
         """File-wide diagnostics: every scope analysed separately, then merged.
@@ -144,9 +192,11 @@ class OperationAnalyzer:
         scopes.extend(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
         merged = OperationReport()
         rank = {"O(1)": 0, "O(n)": 1, "O(n²)": 2}
+        eager = annotations_evaluated_eagerly(tree) if isinstance(tree, ast.Module) else None
         for scope in scopes:
-            part = self.analyze(scope)
+            part = self.analyze(scope, eager_annotations=eager)
             merged.operations.extend(part.operations)
+            merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
             merged.space_reasoning.extend(part.space_reasoning)
             merged.optimization_hints.extend(part.optimization_hints)
@@ -159,9 +209,9 @@ class OperationAnalyzer:
                 merged.space_complexity_from_allocations = part.space_complexity_from_allocations
         return merged
 
-    def _inspect_allocations(self, body: List[ast.AST], report: OperationReport):
+    def _inspect_allocations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes):
         """Detects data structure creations like [0]*n or [[0]*n for _ in range(n)]."""
-        for node in iter_execution_nodes(body):
+        for node in walk(body):
             if isinstance(node, ast.ListComp):
                 is_matrix = False
                 if isinstance(node.elt, ast.BinOp) and isinstance(node.elt.op, ast.Mult):
@@ -216,30 +266,31 @@ class OperationAnalyzer:
                         f"List multiplication '[...] * {var_operand}' allocates an array proportional to {var_operand}, requiring O(n) auxiliary space."
                     )
 
-    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport):
+    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes):
         # 1. Identify all nodes located inside loops of this scope
         loop_nodes: Set[int] = set()
-        for node in iter_execution_nodes(body):
+        for node in walk(body):
             if isinstance(node, (ast.For, ast.While)):
-                for descendant in iter_execution_nodes([node]):
+                for descendant in walk([node]):
                     if descendant is not node:
                         loop_nodes.add(id(descendant))
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_nodes, report)
+        self._analyze_scope_operations(body, loop_nodes, report, walk)
 
     def _analyze_scope_operations(
         self,
         statements: List[ast.stmt],
         loop_nodes: Set[int],
-        report: OperationReport
+        report: OperationReport,
+        walk: Walker = iter_execution_nodes,
     ):
         env: Dict[str, str] = {}
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
-            for child in iter_execution_nodes([node]):
+            for child in walk([node]):
                 in_loop = id(child) in loop_nodes
                 lineno = getattr(child, "lineno", 0)
 
