@@ -254,31 +254,209 @@ class CodeStatistics(BaseModel):
     imported_modules: List[str] = []
 ```
 
-### 6.5 `UnifiedScopeMetrics` (from `backend/app/schemas/metrics.py`)
+### 6.5 `UnifiedScopeMetrics` and Nested Scope Models (`backend/app/schemas/metrics.py`)
+
+`UnifiedScopeMetrics` binds cyclomatic, structural, and Halstead complexity metrics for a single analysis scope in strict lexical preorder:
+
 ```python
+PublicScopeType = Literal["module", "function", "method", "class_body"]
+
 class UnifiedScopeMetrics(BaseModel):
-    scope_id: str                      # Deterministic identifier, e.g. "func@10" or "<module>"
-    name: str                          # Short callable name
-    scope_type: str                    # "module", "class", "function", or "method"
-    lineno: int                        # 1-indexed start line
-    end_lineno: int                    # 1-indexed end line
-    cyclomatic: ScopeCyclomaticMetrics # Basic blocks, edges, decision points, M = E - N + 2P
-    structural: ScopeStructuralMetrics # AST node counts, depth, statements, parameters
-    halstead: ScopeHalsteadMetrics     # Token inventories (n1, n2, N1, N2), volume, difficulty
+    scope_id: str                      # Canonical identifier, e.g. "func@10", "class_body:Foo@12", or "<module>"
+    name: str                          # Human-readable callable or suite name
+    scope_type: Literal["module", "function", "method", "class_body"]
+    lineno: Optional[int] = None       # 1-indexed start line
+    end_lineno: Optional[int] = None   # 1-indexed end line
+    cyclomatic: ScopeCyclomaticMetrics # CFG topology and cyclomatic complexity
+    structural: ScopeStructuralMetrics # AST statement and node distribution
+    halstead: ScopeHalsteadMetrics     # Halstead complexity, token inventories, and coverage
 ```
 
-### 6.6 `ProjectMetricsSummary` (from `backend/app/schemas/metrics.py`)
+> [!IMPORTANT]
+> The canonical public scope type for class bodies is strictly `"class_body"` (not `"class"`), distinguishing class definition suites from functions, methods, and modules.
+
+#### `ScopeCyclomaticMetrics`
+```python
+class ScopeCyclomaticMetrics(BaseModel):
+    cyclomatic_status: Literal["COMPLETE", "PARTIAL", "UNSUPPORTED"]
+    cyclomatic_complexity: Optional[int] = None   # M = E - N + 2P
+    graph_cyclomatic: Optional[int] = None        # Pure graph-theoretic formula
+    decision_cyclomatic: Optional[int] = None     # Decision points + 1
+    cyclomatic_discrepancy: Optional[int] = None  # graph_cyclomatic - decision_cyclomatic
+    risk_rank: Optional[Literal["A", "B", "C", "D", "E", "F"]] = None  # Standard CC risk tier
+    is_provisional: bool = False
+    total_nodes: int                              # Total basic blocks in CFG
+    total_edges: int                              # Total control-flow branch edges
+    reachable_nodes: int                          # Basic blocks reachable from entry
+    reachable_edges: int                          # Edges between reachable basic blocks
+    unreachable_basic_blocks: int                 # Dead-code basic blocks
+    decision_points: Dict[str, int] = Field(default_factory=dict)
+    limitations: List[str] = Field(default_factory=list)
+```
+
+> [!NOTE]
+> `risk_rank` is defined as a Pydantic `Literal["A", "B", "C", "D", "E", "F"]` corresponding to NIST/McCabe complexity tiers (A: 1–5, B: 6–10, C: 11–20, D: 21–30, E: 31–40, F: 41+). It is not an arbitrary string such as `"LOW"`.
+
+#### `ScopeStructuralMetrics`
+```python
+class ScopeStructuralMetrics(BaseModel):
+    statement_count: int
+    top_level_statement_count: int
+    ast_node_count: int
+    ast_depth: int
+    control_nesting_depth: int
+    if_statement_count: int
+    if_expression_count: int
+    conditional_count: int
+    boolean_operator_count: int
+    assertion_count: int
+    loop_count: int
+    comprehension_count: int
+    parameter_count: Optional[int] = None   # Populated for procedural scopes
+    return_count: Optional[int] = None      # Populated for procedural scopes
+    diagnostics: List[str] = Field(default_factory=list)
+```
+
+#### `ScopeHalsteadMetrics`
+```python
+class ScopeHalsteadMetrics(BaseModel):
+    # Mathematical counts
+    distinct_operators: int
+    distinct_operands: int
+    total_operators: int
+    total_operands: int
+    vocabulary: int
+    length: int
+
+    # Optional mathematical values (null when status is not AVAILABLE)
+    volume: Optional[float] = None
+    difficulty: Optional[float] = None
+    effort: Optional[float] = None
+    theoretical_time_seconds: Optional[float] = None
+    theoretical_delivered_bugs: Optional[float] = None
+
+    # Mathematical Status (Required fields)
+    volume_status: Literal["AVAILABLE", "UNDEFINED_EMPTY_VOCABULARY"]
+    difficulty_status: Literal["AVAILABLE", "UNDEFINED_ZERO_OPERANDS"]
+    effort_status: Literal["AVAILABLE", "UNDEFINED_DEPENDENCY"]
+    undefined_reasons: List[str] = Field(default_factory=list)
+
+    # Tripartite Syntax Coverage Status (Required field)
+    syntax_coverage_status: Literal["FULL", "PARTIAL", "UNCLASSIFIED_SYNTAX"]
+    unclassified_syntax_nodes: List[UnclassifiedSyntaxRecord] = Field(default_factory=list)
+
+    # Detailed Token Inventories
+    operator_inventory: Dict[str, int] = Field(default_factory=dict)
+    operand_inventory: Dict[str, int] = Field(default_factory=dict)
+```
+
+> [!IMPORTANT]
+> **Halstead Schema Invariants**:
+> 1. `volume_status`, `difficulty_status`, `effort_status`, and `syntax_coverage_status` are **required** model fields without default values.
+> 2. The mathematical values (`volume`, `difficulty`, `effort`, `theoretical_time_seconds`, `theoretical_delivered_bugs`) are nullable floats (`Optional[float] = None`). When undefined, the corresponding status field records the mathematical reason, and `undefined_reasons` provides human-readable explanations.
+> 3. Canonical field names:
+>    - `theoretical_time_seconds` (not `time`)
+>    - `theoretical_delivered_bugs` (not `bugs`)
+>    - `syntax_coverage_status` (not `syntax_coverage`)
+>    - `unclassified_syntax_nodes` (not `unclassified_nodes`)
+
+#### `UnclassifiedSyntaxRecord`
+```python
+class UnclassifiedSyntaxRecord(BaseModel):
+    node_class: str               # AST class name of unclassified syntax node
+    lineno: Optional[int] = None
+    col_offset: Optional[int] = None
+    reason: str                   # Reason node could not be categorized as operator/operand
+```
+
+### 6.6 `ProjectMetricsSummary` (`backend/app/schemas/metrics.py`)
+
+`ProjectMetricsSummary` aggregates scope counts, procedural averages, and diagnostic populations across the entire analyzed module:
+
 ```python
 class ProjectMetricsSummary(BaseModel):
+    # Scope Breakdown
     total_scopes: int
-    analyzed_procedural_scopes: int
-    unsupported_scopes: int
-    average_cyclomatic: Optional[float]
-    average_halstead_volume: Optional[float]
-    average_halstead_difficulty: Optional[float]
-    average_halstead_effort: Optional[float]
-    correlation: ProjectCorrelationReport  # 5-dimension Pearson and Spearman correlations
+    procedural_scopes: int
+    module_scopes: int
+    class_scopes: int
+
+    # Structural Procedural Averages (Denominator = procedural_scopes)
+    average_statement_count: Optional[float] = None
+    average_ast_depth: Optional[float] = None
+    average_control_nesting_depth: Optional[float] = None
+
+    # Cyclomatic Procedural Average (Denominator = cyclomatic_evaluated_scopes)
+    average_cyclomatic_complexity: Optional[float] = None
+    cyclomatic_evaluated_scopes: int = 0
+
+    # Fully Classified Halstead Procedural Averages (Coverage == FULL)
+    average_halstead_volume: Optional[float] = None
+    average_halstead_effort: Optional[float] = None
+    halstead_volume_evaluated_scopes: int = 0
+    halstead_effort_evaluated_scopes: int = 0
+
+    # Partial-Coverage Diagnostic Populations (Coverage == PARTIAL)
+    partial_coverage_volume_scopes: int = 0
+    average_partial_halstead_volume: Optional[float] = None
+    partial_coverage_effort_scopes: int = 0
+    average_partial_halstead_effort: Optional[float] = None
+
+    # Unclassified Syntax Diagnostic Population (Coverage == UNCLASSIFIED_SYNTAX)
+    unclassified_syntax_scopes: int = 0
+
+    # Correlation Analysis
+    correlation: ProjectCorrelationReport
 ```
+
+#### Population Segregation and Field Semantics
+
+- **Procedural Scope Denominators**: `procedural_scopes` counts scopes of type `function` and `method`. Structural averages (`average_statement_count`, `average_ast_depth`, `average_control_nesting_depth`) use this denominator and evaluate to `null` if `procedural_scopes == 0`.
+- **Cyclomatic Scope Denominator**: `cyclomatic_evaluated_scopes` counts procedural scopes whose CFG analysis achieved `COMPLETE` status. `average_cyclomatic_complexity` evaluates strictly over this population.
+- **Halstead Fully Classified Averages**: `average_halstead_volume` and `average_halstead_effort` include only procedural scopes with `syntax_coverage_status == "FULL"`, with sample sizes recorded by `halstead_volume_evaluated_scopes` and `halstead_effort_evaluated_scopes`.
+- **No Average Halstead Difficulty**: Halstead difficulty ($D = \frac{\eta_1}{2} \times \frac{N_2}{\eta_2}$) is a per-scope ratio metric and is not averaged at the project level.
+- **Diagnostic Segregation**: Scopes with partial coverage are tracked separately in `partial_coverage_volume_scopes` and `partial_coverage_effort_scopes`. Complete and partial populations are strictly segregated to avoid contaminating quantitative averages.
+
+### 6.7 `ProjectCorrelationReport` and Statistical Dimensions
+
+```python
+class ProjectCorrelationReport(BaseModel):
+    eligible_scope_count: int
+    dimensions: Dict[str, CorrelationDimension] = Field(default_factory=dict)
+    disclaimer: str = Field(default=CORRELATION_DISCLAIMER)
+
+class CorrelationDimension(BaseModel):
+    dimension_name: str
+    pearson_r: Optional[float] = None
+    spearman_rho: Optional[float] = None
+    sample_size: int
+    status: Literal["DESCRIPTIVE_ONLY", "INSUFFICIENT_SAMPLE", "ZERO_VARIANCE"]
+    diagnostic_message: Optional[str] = None
+    pairs: List[CorrelationDataPoint] = Field(default_factory=list)
+
+class CorrelationDataPoint(BaseModel):
+    scope_id: str
+    cyclomatic_complexity: int
+    metric_value: float
+```
+
+#### The Five Authoritative Correlation Dimensions
+
+The correlation engine (`backend/app/analyzers/correlation_engine.py`) computes correlation across exactly five approved dimensions:
+
+1. `cyclomatic_vs_statement_count`
+2. `cyclomatic_vs_ast_depth`
+3. `cyclomatic_vs_control_nesting_depth`
+4. `cyclomatic_vs_halstead_volume`
+5. `cyclomatic_vs_halstead_effort`
+
+#### Correlation Semantics and Invariants
+
+- **Structural Dimensions**: Dimensions (1–3) evaluate eligible procedural scopes (`function`, `method`) whose CFG status is `COMPLETE`.
+- **Halstead Dimensions**: Dimensions (4–5) additionally require `syntax_coverage_status == "FULL"` and non-null metric values.
+- **Insufficient Sample Size (`INSUFFICIENT_SAMPLE`)**: If the eligible sample size is less than 3 ($n < 3$), Pearson $r$ and Spearman $\rho$ are set to `null`, and `status` is set to `"INSUFFICIENT_SAMPLE"`.
+- **Zero Variance (`ZERO_VARIANCE`)**: If variance in either cyclomatic complexity or the target metric is zero across observations, correlation cannot be computed mathematically; coefficients are `null` and `status` is `"ZERO_VARIANCE"`.
+- **Descriptive Nature (`DESCRIPTIVE_ONLY`)**: When $n \ge 3$ and variance is non-zero, coefficients are computed with status `"DESCRIPTIVE_ONLY"`. The report carries an explicit disclaimer that statistical correlation reflects descriptive co-variation only and does not establish causality or predict runtime performance.
 
 ---
 
@@ -305,9 +483,13 @@ class ProjectMetricsSummary(BaseModel):
 
 ## 8. CFG and Phase 1B.2 Dynamic Metrics Integration
 
-### 8.1 Runtime Analysis Path
-Every call to `POST /api/analyze` dynamically executes the unified static metrics pipeline:
-```
+### 8.1 Runtime Analysis Paths
+
+The `/api/analyze` endpoint executes two distinct runtime paths depending on whether the submitted Python code passes AST parsing:
+
+```text
+Path A: Successful Parsing Path
+-------------------------------
 POST /api/analyze
        │
        ▼
@@ -326,15 +508,42 @@ ComplexityAnalyzer.analyze()
 UnifiedMetricsPipeline.run(tree)
        │
        ▼
-AnalyzeResponse (scope_metrics, project_metrics)
+AnalyzeResponse (scope_metrics, project_metrics populated)
 ```
 
-### 8.2 The Persistence Boundary Distinction
-While `scope_metrics` and `project_metrics` are dynamically computed and returned in the HTTP response of `POST /api/analyze`, `AnalysisService` persists only the legacy fields in the database model `AnalysisResult` (`backend/app/models/models.py`).
+```text
+Path B: Parsing Failure Path
+----------------------------
+POST /api/analyze
+       │
+       ▼
+AnalyzeRequest
+       │
+       ▼
+AnalysisService.analyze_code()
+       │
+       ▼
+SafeASTParser.parse_code()
+       │
+       ▼
+Early SyntaxErrorInfo Return
+(AnalyzeResponse with success=False, error populated)
+```
 
-Consequently:
-- The HTTP response from `POST /api/analyze` **always includes** `scope_metrics` and `project_metrics`.
-- Responses retrieved from the history endpoint (`GET /api/history/{submission_id}`) **omit** these fields (returning them as `[]` and `null`).
+#### Key Runtime Behaviors
+
+1. **Successful Submissions**:
+   - `SafeASTParser.parse_code()` validates resource limits and creates an AST tree.
+   - `ComplexityAnalyzer.analyze()` runs `UnifiedMetricsPipeline.run(tree)`.
+   - The returned `scope_metrics` (canonical per-scope records in lexical preorder) and `project_metrics` (project-wide summary, diagnostic populations, and 5-dimension correlation report) populate `AnalyzeResponse`.
+2. **Parser Failures**:
+   - When Python syntax errors or parser resource violations occur, `AnalysisService.analyze_code()` returns an early error response immediately.
+   - **Neither `ComplexityAnalyzer` nor `UnifiedMetricsPipeline` is invoked.**
+   - While the Pydantic response model defines default values (`scope_metrics = []` and `project_metrics = null`), the metrics pipeline does not execute on failed parses.
+3. **Database Persistence Distinction**:
+   - `scope_metrics` and `project_metrics` are computed dynamically on each request and serialized into the HTTP response.
+   - They are **not persisted** to `AnalysisResult` in the relational database.
+   - Responses retrieved from the history endpoint (`GET /api/history/{submission_id}`) omit these fields (returning them as `[]` and `null`).
 
 ---
 
@@ -369,7 +578,7 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
   "confidence_reasons": [
     "Evaluated analysis scope: function (target: total)"
   ],
-  "complexity_reasoning": "Function 'total' performs built-in linear operation 'sum' with complexity O(n).",
+  "complexity_reasoning": "Dominant computational cost derived as O(n).",
   "recurrence": {
     "present": false,
     "expression": null,
@@ -392,21 +601,50 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
     "imported_modules": []
   },
   "detected_patterns": [
-    "Built-in Operation: sum"
+    "Sequential call to 'sum' (O(n))"
   ],
   "optimization_suggestions": [],
   "structure": {
     "nodes": [
       {
-        "id": "func_1",
-        "label": "def total",
+        "id": "root_1",
+        "label": "Module / Program Entry",
+        "node_type": "root",
+        "line": 1,
+        "complexity": "O(1)",
+        "details": "Program execution entry point"
+      },
+      {
+        "id": "function_2",
+        "label": "total(items)",
         "node_type": "function",
         "line": 1,
-        "complexity": "O(n)",
-        "details": null
+        "complexity": null,
+        "details": "Function definition with 1 parameters"
+      },
+      {
+        "id": "return_3",
+        "label": "return sum(items)",
+        "node_type": "return",
+        "line": 2,
+        "complexity": "O(1)",
+        "details": "Function return point"
       }
     ],
-    "edges": []
+    "edges": [
+      {
+        "id": "edge_1",
+        "source": "root_1",
+        "target": "function_2",
+        "label": "defines"
+      },
+      {
+        "id": "edge_2",
+        "source": "function_2",
+        "target": "return_3",
+        "label": "returns"
+      }
+    ]
   },
   "graph": {
     "active_complexity": "O(n)",
@@ -418,7 +656,82 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
         "O(n)": 1.0,
         "O(n log n)": 0.0,
         "O(n²)": 1.0,
-        "O(n³)": 1.0
+        "O(n³)": 1.0,
+        "O(2^n)": 2.0,
+        "O(3^n)": 3.0,
+        "O(n!)": 1.0
+      },
+      {
+        "n": 2,
+        "O(1)": 1.0,
+        "O(log n)": 1.0,
+        "O(n)": 2.0,
+        "O(n log n)": 2.0,
+        "O(n²)": 4.0,
+        "O(n³)": 8.0,
+        "O(2^n)": 4.0,
+        "O(3^n)": 9.0,
+        "O(n!)": 2.0
+      },
+      {
+        "n": 4,
+        "O(1)": 1.0,
+        "O(log n)": 2.0,
+        "O(n)": 4.0,
+        "O(n log n)": 8.0,
+        "O(n²)": 16.0,
+        "O(n³)": 64.0,
+        "O(2^n)": 16.0,
+        "O(3^n)": 81.0,
+        "O(n!)": 24.0
+      },
+      {
+        "n": 8,
+        "O(1)": 1.0,
+        "O(log n)": 3.0,
+        "O(n)": 8.0,
+        "O(n log n)": 24.0,
+        "O(n²)": 64.0,
+        "O(n³)": 512.0,
+        "O(2^n)": 256.0,
+        "O(3^n)": 5000.0,
+        "O(n!)": 5000.0
+      },
+      {
+        "n": 16,
+        "O(1)": 1.0,
+        "O(log n)": 4.0,
+        "O(n)": 16.0,
+        "O(n log n)": 64.0,
+        "O(n²)": 256.0,
+        "O(n³)": 4096.0,
+        "O(2^n)": 5000.0,
+        "O(3^n)": 5000.0,
+        "O(n!)": 5000.0
+      },
+      {
+        "n": 32,
+        "O(1)": 1.0,
+        "O(log n)": 5.0,
+        "O(n)": 32.0,
+        "O(n log n)": 160.0,
+        "O(n²)": 1024.0,
+        "O(n³)": 5000.0,
+        "O(2^n)": 5000.0,
+        "O(3^n)": 5000.0,
+        "O(n!)": 5000.0
+      },
+      {
+        "n": 64,
+        "O(1)": 1.0,
+        "O(log n)": 6.0,
+        "O(n)": 64.0,
+        "O(n log n)": 384.0,
+        "O(n²)": 4096.0,
+        "O(n³)": 5000.0,
+        "O(2^n)": 5000.0,
+        "O(3^n)": 5000.0,
+        "O(n!)": 5000.0
       }
     ],
     "disclaimer": "Theoretical asymptotic growth rate. This illustrates mathematical scaling, not hardware-dependent runtime benchmarks."
@@ -440,9 +753,9 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
       "space_complexity": "O(1)",
       "confidence": "HIGH",
       "is_recursive": false,
-      "reasoning": "Function 'total' performs built-in linear operation 'sum' with complexity O(n).",
+      "reasoning": "Dominant computational cost derived as O(n).",
       "patterns": [
-        "Built-in Operation: sum"
+        "Sequential call to 'sum' (O(n))"
       ],
       "unresolved_costs": [],
       "unresolved_calls": [],
@@ -466,12 +779,71 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
   "unsupported_patterns": [],
   "limitations": [],
   "call_graph": {
-    "functions": [],
-    "call_sites": [],
+    "functions": [
+      {
+        "func_id": "<module>",
+        "name": "<module>",
+        "qualified_name": "<module>",
+        "func_type": "module",
+        "lineno": 1,
+        "end_lineno": 1,
+        "parent_scope_id": null,
+        "parameters": [],
+        "decorators": [],
+        "is_generator": false,
+        "is_async": false,
+        "is_async_generator": false,
+        "has_unknown_decorator": false,
+        "is_recursive": false
+      },
+      {
+        "func_id": "total@1",
+        "name": "total",
+        "qualified_name": "total",
+        "func_type": "function",
+        "lineno": 1,
+        "end_lineno": 2,
+        "parent_scope_id": "<module>",
+        "parameters": [
+          "items"
+        ],
+        "decorators": [],
+        "is_generator": false,
+        "is_async": false,
+        "is_async_generator": false,
+        "has_unknown_decorator": false,
+        "is_recursive": false
+      }
+    ],
+    "call_sites": [
+      {
+        "caller_id": "total@1",
+        "callee_id": null,
+        "callee_name": "sum",
+        "lineno": 2,
+        "col_offset": 11,
+        "is_in_loop": false,
+        "loop_depth": 0,
+        "is_resolved": false,
+        "unresolved_reason": "builtin:sum",
+        "args": [
+          "var:items"
+        ],
+        "arg_classifications": [
+          {
+            "category": "SAME_INPUT_SIZE",
+            "detail": "items"
+          }
+        ],
+        "is_awaited": false,
+        "is_consumed_generator": false,
+        "is_builtin": true
+      }
+    ],
     "unresolved_calls": [],
     "recursion_components": [],
     "scc_count": 1,
-    "mermaid": "flowchart TD\n    total_1[\"total (function)\"]"
+    "mermaid": "flowchart TD\n    module[\"&lt;module&gt; (Module Entry)\"]\n    total_1[\"total (function)\"]"
   },
   "error": null,
   "submission_id": "cb3a17e5-236b-402f-9492-4d28e1c7969f",
@@ -483,19 +855,19 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
       "name": "<module>",
       "scope_type": "module",
       "lineno": 1,
-      "end_lineno": 2,
+      "end_lineno": 1,
       "cyclomatic": {
         "cyclomatic_status": "COMPLETE",
         "cyclomatic_complexity": 1,
         "graph_cyclomatic": 1,
         "decision_cyclomatic": 1,
         "cyclomatic_discrepancy": 0,
-        "risk_rank": "LOW",
+        "risk_rank": "A",
         "is_provisional": false,
-        "total_nodes": 2,
-        "total_edges": 1,
-        "reachable_nodes": 2,
-        "reachable_edges": 1,
+        "total_nodes": 3,
+        "total_edges": 2,
+        "reachable_nodes": 3,
+        "reachable_edges": 2,
         "unreachable_basic_blocks": 0,
         "decision_points": {},
         "limitations": []
@@ -503,8 +875,8 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
       "structural": {
         "statement_count": 1,
         "top_level_statement_count": 1,
-        "ast_node_count": 7,
-        "ast_depth": 4,
+        "ast_node_count": 2,
+        "ast_depth": 2,
         "control_nesting_depth": 0,
         "if_statement_count": 0,
         "if_expression_count": 0,
@@ -527,11 +899,20 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
         "volume": 2.0,
         "difficulty": 0.5,
         "effort": 1.0,
-        "time": 0.056,
-        "bugs": 0.001,
-        "syntax_coverage": "FULL",
-        "unclassified_nodes": [],
-        "diagnostics": []
+        "theoretical_time_seconds": 0.05555555555555555,
+        "theoretical_delivered_bugs": 0.0006666666666666666,
+        "volume_status": "AVAILABLE",
+        "difficulty_status": "AVAILABLE",
+        "effort_status": "AVAILABLE",
+        "undefined_reasons": [],
+        "syntax_coverage_status": "FULL",
+        "unclassified_syntax_nodes": [],
+        "operator_inventory": {
+          "op:def": 1
+        },
+        "operand_inventory": {
+          "id:total": 1
+        }
       }
     },
     {
@@ -546,12 +927,12 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
         "graph_cyclomatic": 1,
         "decision_cyclomatic": 1,
         "cyclomatic_discrepancy": 0,
-        "risk_rank": "LOW",
+        "risk_rank": "A",
         "is_provisional": false,
-        "total_nodes": 2,
-        "total_edges": 1,
-        "reachable_nodes": 2,
-        "reachable_edges": 1,
+        "total_nodes": 3,
+        "total_edges": 2,
+        "reachable_nodes": 3,
+        "reachable_edges": 2,
         "unreachable_basic_blocks": 0,
         "decision_points": {},
         "limitations": []
@@ -559,8 +940,8 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
       "structural": {
         "statement_count": 1,
         "top_level_statement_count": 1,
-        "ast_node_count": 5,
-        "ast_depth": 3,
+        "ast_node_count": 7,
+        "ast_depth": 4,
         "control_nesting_depth": 0,
         "if_statement_count": 0,
         "if_expression_count": 0,
@@ -577,32 +958,55 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
         "distinct_operators": 2,
         "distinct_operands": 2,
         "total_operators": 2,
-        "total_operands": 2,
+        "total_operands": 3,
         "vocabulary": 4,
-        "length": 4,
-        "volume": 8.0,
-        "difficulty": 1.0,
-        "effort": 8.0,
-        "time": 0.444,
-        "bugs": 0.003,
-        "syntax_coverage": "FULL",
-        "unclassified_nodes": [],
-        "diagnostics": []
+        "length": 5,
+        "volume": 10.0,
+        "difficulty": 1.5,
+        "effort": 15.0,
+        "theoretical_time_seconds": 0.8333333333333334,
+        "theoretical_delivered_bugs": 0.0033333333333333335,
+        "volume_status": "AVAILABLE",
+        "difficulty_status": "AVAILABLE",
+        "effort_status": "AVAILABLE",
+        "undefined_reasons": [],
+        "syntax_coverage_status": "FULL",
+        "unclassified_syntax_nodes": [],
+        "operator_inventory": {
+          "op:return": 1,
+          "op:call": 1
+        },
+        "operand_inventory": {
+          "id:items": 2,
+          "id:sum": 1
+        }
       }
     }
   ],
   "project_metrics": {
     "total_scopes": 2,
-    "analyzed_procedural_scopes": 1,
-    "unsupported_scopes": 0,
-    "average_cyclomatic": 1.0,
-    "average_halstead_volume": 8.0,
-    "average_halstead_difficulty": 1.0,
-    "average_halstead_effort": 8.0,
+    "procedural_scopes": 1,
+    "module_scopes": 1,
+    "class_scopes": 0,
+    "average_statement_count": 1.0,
+    "average_ast_depth": 4.0,
+    "average_control_nesting_depth": 0.0,
+    "average_cyclomatic_complexity": 1.0,
+    "cyclomatic_evaluated_scopes": 1,
+    "average_halstead_volume": 10.0,
+    "average_halstead_effort": 15.0,
+    "halstead_volume_evaluated_scopes": 1,
+    "halstead_effort_evaluated_scopes": 1,
+    "partial_coverage_volume_scopes": 0,
+    "average_partial_halstead_volume": null,
+    "partial_coverage_effort_scopes": 0,
+    "average_partial_halstead_effort": null,
+    "unclassified_syntax_scopes": 0,
     "correlation": {
+      "eligible_scope_count": 1,
       "dimensions": {
-        "cyclomatic_vs_ast_nodes": {
-          "dimension_name": "cyclomatic_vs_ast_nodes",
+        "cyclomatic_vs_statement_count": {
+          "dimension_name": "cyclomatic_vs_statement_count",
           "pearson_r": null,
           "spearman_rho": null,
           "sample_size": 1,
@@ -612,7 +1016,67 @@ curl -X POST http://127.0.0.1:8000/api/analyze \
             {
               "scope_id": "total@1",
               "cyclomatic_complexity": 1,
-              "metric_value": 5.0
+              "metric_value": 1.0
+            }
+          ]
+        },
+        "cyclomatic_vs_ast_depth": {
+          "dimension_name": "cyclomatic_vs_ast_depth",
+          "pearson_r": null,
+          "spearman_rho": null,
+          "sample_size": 1,
+          "status": "INSUFFICIENT_SAMPLE",
+          "diagnostic_message": "Insufficient sample size (n=1 < 3) for correlation analysis",
+          "pairs": [
+            {
+              "scope_id": "total@1",
+              "cyclomatic_complexity": 1,
+              "metric_value": 4.0
+            }
+          ]
+        },
+        "cyclomatic_vs_control_nesting_depth": {
+          "dimension_name": "cyclomatic_vs_control_nesting_depth",
+          "pearson_r": null,
+          "spearman_rho": null,
+          "sample_size": 1,
+          "status": "INSUFFICIENT_SAMPLE",
+          "diagnostic_message": "Insufficient sample size (n=1 < 3) for correlation analysis",
+          "pairs": [
+            {
+              "scope_id": "total@1",
+              "cyclomatic_complexity": 1,
+              "metric_value": 0.0
+            }
+          ]
+        },
+        "cyclomatic_vs_halstead_volume": {
+          "dimension_name": "cyclomatic_vs_halstead_volume",
+          "pearson_r": null,
+          "spearman_rho": null,
+          "sample_size": 1,
+          "status": "INSUFFICIENT_SAMPLE",
+          "diagnostic_message": "Insufficient sample size (n=1 < 3) for correlation analysis",
+          "pairs": [
+            {
+              "scope_id": "total@1",
+              "cyclomatic_complexity": 1,
+              "metric_value": 10.0
+            }
+          ]
+        },
+        "cyclomatic_vs_halstead_effort": {
+          "dimension_name": "cyclomatic_vs_halstead_effort",
+          "pearson_r": null,
+          "spearman_rho": null,
+          "sample_size": 1,
+          "status": "INSUFFICIENT_SAMPLE",
+          "diagnostic_message": "Insufficient sample size (n=1 < 3) for correlation analysis",
+          "pairs": [
+            {
+              "scope_id": "total@1",
+              "cyclomatic_complexity": 1,
+              "metric_value": 15.0
             }
           ]
         }
