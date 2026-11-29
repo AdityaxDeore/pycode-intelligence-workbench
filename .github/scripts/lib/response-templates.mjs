@@ -81,6 +81,58 @@ Happy contributing! 🚀`;
 }
 
 /**
+ * Processing notification posted when a claim request is received.
+ * Guarantees visible feedback while assignment verification completes.
+ *
+ * @param {string} username - Contributor login
+ * @returns {string} Markdown formatted comment body
+ */
+export function claimProcessing(username) {
+  return `Hi @${username}, your claim request has been received. Assignment verification is in progress. Please wait for the final confirmation before beginning work.`;
+}
+
+/**
+ * Warning posted when an assignment could not be verified automatically.
+ * Explains unverified status and alerts maintainers without destructive rollback.
+ *
+ * @param {string} username - Contributor login
+ * @param {number} issueNumber - Issue number
+ * @param {string} [details] - Verification failure or ambiguity details
+ * @returns {string} Markdown formatted comment body
+ */
+export function claimAmbiguousWarning(username, issueNumber, details) {
+  return `⚠️ Hi @${username}, your assignment to issue #${issueNumber} is pending manual maintainer verification.
+
+**Status:** ${details || 'Assignment event provenance could not be fully verified automatically.'}
+
+Please wait for a repository maintainer to verify your assignment before beginning work.`;
+}
+
+/**
+ * Failure message posted when post-assignment confirmation comment fails and assignment is rolled back.
+ *
+ * @param {string} username - Contributor login
+ * @param {number} issueNumber - Issue number
+ * @param {string} [errorMsg] - Error explanation
+ * @returns {string} Markdown formatted comment body
+ */
+export function claimConfirmationFailed(username, issueNumber, errorMsg) {
+  return `Hi @${username}, automated assignment confirmation failed (${errorMsg || 'API error'}). Your assignment has been safely rolled back. Please try claiming again shortly.`;
+}
+
+/**
+ * Failure message posted when addAssignees API fails.
+ *
+ * @param {string} username - Contributor login
+ * @param {number} issueNumber - Issue number
+ * @param {string} [errorMsg] - Error explanation
+ * @returns {string} Markdown formatted comment body
+ */
+export function claimFailedMessage(username, issueNumber, errorMsg) {
+  return `Hi @${username}, assignment could not be completed via GitHub API (${errorMsg || 'Unknown error'}). Please ensure you have accepted the repository invitation or interacted with the repository.`;
+}
+
+/**
  * B4. Existing assignee response.
  * @param {string} assignee - Current assignee login
  * @returns {string} Markdown formatted comment body
