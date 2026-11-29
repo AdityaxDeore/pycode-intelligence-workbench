@@ -269,7 +269,30 @@ class CostComposer:
                         if site.callee_name == "sum":
                             loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
                     else:
-                        if c_cost > ComplexityClass.constant():
+                        if site.is_in_async_loop:
+                            scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
+                            loop_class = ComplexityClass.dominant_of(loop_class, scaled_cost)
+                            if cost.confidence == "HIGH":
+                                cost.confidence = "MEDIUM"
+                            cost.cost_model_complete = False
+                            cost.analysis_complete = False
+                            cost.analysis_status = "PARTIAL"
+                            cost.limitations.append("Asynchronous comprehension iteration over dynamic streams cannot be bounded statically.")
+                            cost.detected_patterns.append(
+                                f"Async comprehension on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
+                            )
+                            loop_reasons.append(
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside async comprehension "
+                                f"executes with unknown asynchronous iteration cardinality."
+                            )
+                            cost.unresolved_costs.append({
+                                "operation": site.callee_name,
+                                "line": site.lineno,
+                                "context": "async_comprehension",
+                                "loop_depth": site.loop_depth,
+                                "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async comprehension with unknown stream cardinality",
+                            })
+                        elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
@@ -318,23 +341,52 @@ class CostComposer:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linearithmic())
             cost.detected_patterns.append("Sorting operation (O(n log n))")
 
+        if op_report.has_linear_search_in_loop or op_report.has_slice_in_loop or op_report.has_copy_in_loop or op_report.has_quadratic_insert:
+            builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
+
         if op_report.space_complexity_from_allocations in ("O(n)", "O(n²)"):
             alloc_time = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
             builtin_class = ComplexityClass.dominant_of(builtin_class, alloc_time)
             cost.detected_patterns.append(f"Array allocation ({alloc_time.big_o})")
 
         # Check comprehensions directly in this function body
-        comp_count = sum(
-            1 for n in iter_execution_nodes(
-                getattr(func_info.node, "body", []),
-                scope="module" if func_id == "<module>" else "function",
-                eager_annotations=self.index.eager_annotations,
-            )
-            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp))
-        )
-        if comp_count > 0:
+        sync_comp_count = 0
+        async_comp_count = 0
+        for n in iter_execution_nodes(
+            getattr(func_info.node, "body", []),
+            scope="module" if func_id == "<module>" else "function",
+            eager_annotations=self.index.eager_annotations,
+        ):
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                if any(getattr(g, "is_async", 0) == 1 for g in n.generators):
+                    async_comp_count += 1
+                elif not isinstance(n, ast.GeneratorExp):
+                    sync_comp_count += 1
+
+        if sync_comp_count > 0:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
-            cost.detected_patterns.append(f"{comp_count} collection comprehension(s) (O(n))")
+            cost.detected_patterns.append(f"{sync_comp_count} collection comprehension(s) (O(n))")
+        if async_comp_count > 0:
+            cost.detected_patterns.append(f"{async_comp_count} asynchronous comprehension(s) (Unknown cardinality)")
+
+        has_async_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
+        has_async_iter = has_async_loop or (async_comp_count > 0) or any(s.caller_id == func_id and s.is_in_async_loop for s in self.call_graph.call_sites)
+
+        if has_async_iter:
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+            cost.limitations.append("Asynchronous iteration over dynamic streams cannot be bounded statically.")
+            if not any(u.get("context") in ("async_loop", "async_comprehension") for u in cost.unresolved_costs):
+                cost.unresolved_costs.append({
+                    "operation": "async_for" if has_async_loop else "async_comprehension",
+                    "line": loops[0].lineno if loops else getattr(func_info.node, "lineno", 1),
+                    "context": "async_loop" if has_async_loop else "async_comprehension",
+                    "loop_depth": loops[0].depth if loops else 1,
+                    "reason": "Unknown asynchronous iteration cardinality: stream size cannot be bounded statically",
+                })
 
         # 6. Synthesize combined Time Complexity
         known_time_class = ComplexityClass.dominant_of(loop_class, sequential_call_class, builtin_class)
@@ -358,14 +410,29 @@ class CostComposer:
                 + " ".join(recurrence_rel.derivation_steps)
             )
 
-        cost.known_time_complexity = known_time_class.big_o
+        # Collect all non-unknown, non-unsupported classes to establish the known computational contribution
+        known_classes = [c for c in (loop_class, sequential_call_class, builtin_class) if c.category not in ("unknown", "unsupported")]
+        for site in self.call_graph.call_sites:
+            if site.caller_id == func_id:
+                c_cost, is_complete, _ = self._resolve_call_site_cost(site)
+                if is_complete and c_cost.category not in ("unknown", "unsupported"):
+                    known_classes.append(c_cost)
+        if recurrence_rel is not None and recurrence_rel.is_solved:
+            rec_class = recurrence_rel.solved_complexity
+            if rec_class.category not in ("unknown", "unsupported"):
+                known_classes.append(rec_class)
 
-        if cost.unresolved_calls or cost.unresolved_costs:
-            cost.time_complexity = ComplexityClass.unknown("contains unresolved operations")
+        known_lower_bound = ComplexityClass.dominant_of(*known_classes) if known_classes else ComplexityClass.constant()
+        cost.known_time_complexity = known_lower_bound.big_o
+
+        if has_async_iter or cost.unresolved_calls or cost.unresolved_costs:
+            cost.time_complexity = ComplexityClass.unknown("Unknown async iteration cardinality" if has_async_iter else "contains unresolved operations")
             cost.tight_bound = "Unknown"
             cost.analysis_complete = False
+            cost.cost_model_complete = False
             cost.analysis_status = "PARTIAL"
-            cost.confidence = "LOW"
+            if not has_async_iter and cost.confidence != "UNSUPPORTED":
+                cost.confidence = "LOW"
             op_names = [c.callee_name for c in cost.unresolved_calls] + [u.get("operation", "") for u in cost.unresolved_costs]
             clean_op_names = list(dict.fromkeys(filter(None, op_names)))
             reasoning_prefix = (
@@ -431,7 +498,11 @@ class CostComposer:
             # 3. Retained output space (with alias tracking)
             retained_output_class = ComplexityClass.constant()
             if self._detect_retained_loop_appends(func_info.node) and loops:
-                loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
+                has_unknown_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
+                if has_unknown_loop:
+                    loop_multiplier = ComplexityClass.unknown("Unknown async iteration cardinality")
+                else:
+                    loop_multiplier = ComplexityClass.polynomial(float(len(loops)))
                 for site in self.call_graph.call_sites:
                     if site.caller_id == func_id and site.is_in_loop and site.callee_id:
                         c_cost = self.computed_costs.get(site.callee_id)
@@ -467,7 +538,7 @@ class CostComposer:
     def _detect_retained_loop_appends(self, node: ast.AST) -> bool:
         """Detects if results from helper calls inside loops are collected into a persistent data structure."""
         for child in ast.walk(node):
-            if isinstance(child, (ast.For, ast.While)):
+            if isinstance(child, (ast.For, ast.AsyncFor, ast.While)):
                 # Track variables assigned from calls inside loop to detect aliased outputs
                 call_assigned_vars: Set[str] = set()
                 for sub in ast.walk(child):
@@ -600,20 +671,26 @@ class CostComposer:
 
             max_combined = base_class
 
+            has_sync_loop = any(l.loop_type in ("for", "while") for l in loops)
+
             # Operations inside loop (linear search, quadratic insert, slicing, copying)
             if op_report is not None:
                 if op_report.has_linear_search_in_loop:
-                    max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
-                    cost.detected_patterns.append("Linear search / membership check inside loop (O(n²))")
+                    if has_sync_loop:
+                        max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
+                    cost.detected_patterns.append("Linear search / membership check inside loop (O(n²))" if has_sync_loop else "Linear search / membership check inside loop")
                 if op_report.has_slice_in_loop:
-                    max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
-                    cost.detected_patterns.append("Container slicing inside loop (O(n²))")
+                    if has_sync_loop:
+                        max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
+                    cost.detected_patterns.append("Container slicing inside loop (O(n²))" if has_sync_loop else "Container slicing inside loop")
                 if op_report.has_copy_in_loop:
-                    max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
-                    cost.detected_patterns.append("Container copy inside loop (O(n²))")
+                    if has_sync_loop:
+                        max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
+                    cost.detected_patterns.append("Container copy inside loop (O(n²))" if has_sync_loop else "Container copy inside loop")
                 if op_report.has_quadratic_insert:
-                    max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
-                    cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))")
+                    if has_sync_loop:
+                        max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
+                    cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
             reasoning_additions: List[str] = []
             for site in self.call_graph.call_sites:
                 if site.caller_id == func_id and site.is_in_loop:
@@ -635,7 +712,30 @@ class CostComposer:
                         if site.callee_name == "sum":
                             loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
                     else:
-                        if c_cost > ComplexityClass.constant():
+                        if site.is_in_async_loop:
+                            scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
+                            max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
+                            if cost.confidence == "HIGH":
+                                cost.confidence = "MEDIUM"
+                            cost.cost_model_complete = False
+                            cost.analysis_complete = False
+                            cost.analysis_status = "PARTIAL"
+                            cost.limitations.append("Asynchronous iteration over dynamic streams cannot be bounded statically.")
+                            cost.detected_patterns.append(
+                                f"Async loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
+                            )
+                            reasoning_additions.append(
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside async loop of depth {site.loop_depth} "
+                                f"executes with unknown asynchronous iteration cardinality."
+                            )
+                            cost.unresolved_costs.append({
+                                "operation": site.callee_name,
+                                "line": site.lineno,
+                                "context": "async_loop",
+                                "loop_depth": site.loop_depth,
+                                "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async loop with unknown stream cardinality",
+                            })
+                        elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
 

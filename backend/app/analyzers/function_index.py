@@ -338,7 +338,7 @@ class FunctionIndex:
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             return False
         # Loops, calls, expressions, conditionals with calls/loops are meaningful
-        if isinstance(stmt, (ast.For, ast.While, ast.Try, ast.With)):
+        if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With)):
             return True
         if isinstance(stmt, ast.Expr):
             # Function calls like helper(arr), print(...), etc.
@@ -513,7 +513,7 @@ class FunctionIndex:
             # Discover assigned variables within function body (not in nested
             # defs, classes or lambdas, including those inside compound suites)
             for child in iter_scope_nodes(node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For)):
+                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
                     for target in self._extract_assignment_targets(child):
                         func_info.local_variables.add(target)
                         if target in known_function_names:
@@ -531,9 +531,13 @@ class FunctionIndex:
         elif isinstance(node, ast.AugAssign):
             if isinstance(node.target, ast.Name):
                 targets.append(node.target.id)
-        elif isinstance(node, ast.For):
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
             if isinstance(node.target, ast.Name):
                 targets.append(node.target.id)
+            elif isinstance(node.target, ast.Tuple):
+                for elt in node.target.elts:
+                    if isinstance(elt, ast.Name):
+                        targets.append(elt.id)
         return targets
 
     def resolve_call(

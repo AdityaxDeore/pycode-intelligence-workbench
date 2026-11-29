@@ -31,7 +31,7 @@ class StructureAnalyzer:
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 stats.function_count += 1
-            elif isinstance(node, ast.For):
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
                 stats.loop_count += 1
                 stats.for_loop_count += 1
             elif isinstance(node, ast.While):
@@ -110,7 +110,7 @@ class StructureAnalyzer:
     def _calculate_max_nesting(self, node: ast.AST, current_depth: int = 0) -> int:
         max_depth = current_depth
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.For, ast.While, ast.If, ast.FunctionDef, ast.With, ast.Try)):
+            if isinstance(child, (ast.For, ast.AsyncFor, ast.While, ast.If, ast.FunctionDef, ast.With, ast.Try)):
                 depth = self._calculate_max_nesting(child, current_depth + 1)
                 if depth > max_depth:
                     max_depth = depth
@@ -140,15 +140,16 @@ class StructureAnalyzer:
                 self._create_edge(parent_id, cur_id, label="defines")
                 self._build_flow_hierarchy(child, parent_id=cur_id)
 
-            elif isinstance(child, ast.For):
+            elif isinstance(child, (ast.For, ast.AsyncFor)):
+                prefix = "async for" if isinstance(child, ast.AsyncFor) else "for"
                 iter_str = ast.unparse(child.iter) if hasattr(ast, "unparse") else "iterable"
                 target_str = ast.unparse(child.target) if hasattr(ast, "unparse") else "i"
                 cur_id = self._create_node(
-                    label=f"for {target_str} in {iter_str}",
+                    label=f"{prefix} {target_str} in {iter_str}",
                     node_type="loop",
                     line=child.lineno,
-                    complexity="O(n)",
-                    details=f"For loop iterating over {iter_str}"
+                    complexity="Unknown" if isinstance(child, ast.AsyncFor) else "O(n)",
+                    details=f"{'Async for' if isinstance(child, ast.AsyncFor) else 'For'} loop iterating over {iter_str}"
                 )
                 self._create_edge(parent_id, cur_id, label="loop")
                 self._build_flow_hierarchy(child, parent_id=cur_id)
