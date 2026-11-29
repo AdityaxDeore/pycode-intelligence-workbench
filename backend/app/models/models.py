@@ -76,23 +76,8 @@ class AnalysisResult(Base):
     graph_data = Column(JSON, nullable=False)
     detected_patterns = Column(JSON, nullable=False)
     optimization_suggestions = Column(JSON, nullable=False)
+    comparison_snapshot = Column(JSON, nullable=True)
 
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
-
-    @property
-    def comparison_snapshot(self):
-        if isinstance(self.statistics, dict):
-            return self.statistics.get("comparison_snapshot")
-        return None
-
-    @comparison_snapshot.setter
-    def comparison_snapshot(self, value):
-        if self.statistics is None:
-            self.statistics = {}
-        if isinstance(self.statistics, dict):
-            if value is None:
-                self.statistics.pop("comparison_snapshot", None)
-            else:
-                self.statistics["comparison_snapshot"] = value
 
     submission = relationship("CodeSubmission", back_populates="analysis_results")

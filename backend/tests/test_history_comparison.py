@@ -230,3 +230,253 @@ def test_api_history_compare_endpoints(client: TestClient, db_session: Session):
         json={"base_submission_id": "non-existent-id-12345", "target_submission_id": res2.submission_id}
     )
     assert missing_resp.status_code == 404
+
+
+def test_legacy_baseline_vs_modern_target_scopes_remain_unavailable(db_session: Session):
+    """Finding 1: Missing baseline scope data must not report every target scope as ADDED.
+
+    All scopes must remain UNAVAILABLE.
+    """
+    sub_legacy = CodeSubmission(title="Legacy", code="def f1(): pass\ndef f2(): pass\n")
+    db_session.add(sub_legacy)
+    db_session.flush()
+
+    rec_legacy = AnalysisResult(
+        submission_id=sub_legacy.id,
+        time_complexity="O(1)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="Legacy",
+        statistics={"function_count": 2},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(1)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot=None,  # No snapshot -> no scope_metrics
+    )
+    db_session.add(rec_legacy)
+    db_session.commit()
+
+    service = AnalysisService()
+    modern_res = service.analyze_code(
+        AnalyzeRequest(code="def f1(): pass\ndef f2(): pass\ndef f3(): pass\n", title="Modern"),
+        db=db_session,
+    )
+    modern_rec = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == modern_res.submission_id).first()
+
+    diff = ComparisonService.compare_records(rec_legacy, modern_rec)
+
+    # Scopes must NOT be classified as ADDED
+    assert len(diff.scope_metrics) > 0
+    for s in diff.scope_metrics:
+        assert s.status == "UNAVAILABLE"
+        assert s.cyclomatic_complexity.status == "UNAVAILABLE"
+        assert s.cyclomatic_complexity.delta is None
+
+
+def test_legacy_unresolved_costs_remain_unavailable(db_session: Session):
+    """Finding 1: Missing legacy unresolved-cost data must NOT be treated as zero."""
+    sub_legacy = CodeSubmission(title="Legacy", code="def compute(): pass\n")
+    db_session.add(sub_legacy)
+    db_session.flush()
+
+    rec_legacy = AnalysisResult(
+        submission_id=sub_legacy.id,
+        time_complexity="O(1)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="Legacy",
+        statistics={},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(1)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot=None,
+    )
+    db_session.add(rec_legacy)
+    db_session.commit()
+
+    sub_modern = CodeSubmission(title="Modern", code="async def fetch(s): async for x in s: pass\n")
+    db_session.add(sub_modern)
+    db_session.flush()
+
+    rec_modern = AnalysisResult(
+        submission_id=sub_modern.id,
+        time_complexity="Unknown",
+        space_complexity="O(1)",
+        confidence="MEDIUM",
+        complexity_reasoning="Modern async",
+        statistics={},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "Unknown", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot={
+            "schema_version": "1.0.0",
+            "unresolved_costs": [{"operation": "async_for", "context": "async_loop", "line": 1}],
+            "unresolved_calls": [],
+        },
+    )
+    db_session.add(rec_modern)
+    db_session.commit()
+
+    diff = ComparisonService.compare_records(rec_legacy, rec_modern)
+
+    assert diff.unresolved_costs_diff.status == "UNAVAILABLE"
+    assert diff.unresolved_costs_diff.base_count is None
+    assert diff.unresolved_costs_diff.delta is None
+
+
+def test_incompatible_schema_versions_marked_unavailable():
+    """Finding 1: Comparison across incompatible schema versions marks metrics as UNAVAILABLE."""
+    rec_v1 = AnalysisResult(
+        submission_id="sub-1",
+        time_complexity="O(n)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="v1",
+        statistics={"loop_count": 1},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(n)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot={"schema_version": "1.0.0", "headline": {"time_complexity": "O(n)"}, "statistics": {"loop_count": 1}},
+    )
+    rec_v2 = AnalysisResult(
+        submission_id="sub-2",
+        time_complexity="O(n²)",
+        space_complexity="O(1)",
+        confidence="HIGH",
+        complexity_reasoning="v2",
+        statistics={"loop_count": 2},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(n²)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
+        comparison_snapshot={"schema_version": "2.0.0", "headline": {"time_complexity": "O(n²)"}, "statistics": {"loop_count": 2}},
+    )
+
+    diff = ComparisonService.compare_records(rec_v1, rec_v2)
+
+    assert diff.schema_compatible is False
+    assert diff.headline.time_complexity.status == "UNAVAILABLE"
+    assert diff.statistics["loop_count"].status == "UNAVAILABLE"
+    assert diff.statistics["loop_count"].delta is None
+
+
+def test_missing_metrics_on_one_side_remain_unavailable():
+    """Finding 1: Metrics missing on one side must be UNAVAILABLE, not CHANGED."""
+    res = ComparisonService._diff_metric(None, 42.0)
+    assert res.status == "UNAVAILABLE"
+    assert res.delta is None
+
+    res2 = ComparisonService._diff_metric(10.0, None)
+    assert res2.status == "UNAVAILABLE"
+    assert res2.delta is None
+
+
+def test_canonical_scope_matching_with_same_named_functions_in_different_classes(db_session: Session):
+    """Finding 2: Methods with the same name in different classes remain distinct comparison entries."""
+    code = """
+class UserValidator:
+    def validate(self, data):
+        return len(data) > 0
+
+class OrderValidator:
+    def validate(self, data):
+        for item in data:
+            if not item:
+                return False
+        return True
+"""
+    service = AnalysisService()
+    res1 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V1"), db=db_session)
+    res2 = service.analyze_code(AnalyzeRequest(code=code, title="Validators V2"), db=db_session)
+
+    rec1 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res1.submission_id).first()
+    rec2 = db_session.query(AnalysisResult).filter(AnalysisResult.submission_id == res2.submission_id).first()
+
+    diff = ComparisonService.compare_records(rec1, rec2)
+
+    validate_scopes = [s for s in diff.scope_metrics if s.scope_name == "validate"]
+    assert len(validate_scopes) == 2, f"Expected 2 separate validate scopes, got {len(validate_scopes)}"
+    canonical_ids = {s.canonical_id for s in validate_scopes}
+    assert len(canonical_ids) == 2, f"Expected distinct canonical_ids, got {canonical_ids}"
+
+
+def test_unresolved_calls_and_costs_inventory_diff():
+    """Finding 3: Compares both unresolved calls and unresolved costs with added/removed/retained items."""
+    base_snap = {
+        "schema_version": "1.0.0",
+        "unresolved_costs": [
+            {"operation": "async_for", "context": "async_loop", "line": 10},
+            {"operation": "fetch_data", "context": "loop", "line": 15},
+        ],
+        "unresolved_calls": [
+            {"callee_name": "unknown_helper", "caller_id": "caller@5", "lineno": 12},
+        ],
+    }
+    target_snap = {
+        "schema_version": "1.0.0",
+        "unresolved_costs": [
+            {"operation": "fetch_data", "context": "loop", "line": 15},
+            {"operation": "async_comprehension", "context": "async_comprehension", "line": 20},
+        ],
+        "unresolved_calls": [
+            {"callee_name": "unknown_helper", "caller_id": "caller@5", "lineno": 12},
+            {"callee_name": "remote_api", "caller_id": "caller@5", "lineno": 22},
+        ],
+    }
+
+    costs_diff = ComparisonService._compare_unresolved_inventory(
+        base_snap, target_snap, "unresolved_costs",
+        lambda u: f"{u.get('operation')}:{u.get('context')}:{u.get('line')}",
+        schema_compatible=True,
+    )
+    assert costs_diff.base_count == 2
+    assert costs_diff.target_count == 2
+    assert costs_diff.delta == 0
+    assert costs_diff.status == "CHANGED"
+    assert len(costs_diff.added) == 1
+    assert costs_diff.added[0]["operation"] == "async_comprehension"
+    assert len(costs_diff.removed) == 1
+    assert costs_diff.removed[0]["operation"] == "async_for"
+    assert len(costs_diff.retained) == 1
+    assert costs_diff.retained[0]["operation"] == "fetch_data"
+
+    calls_diff = ComparisonService._compare_unresolved_inventory(
+        base_snap, target_snap, "unresolved_calls",
+        lambda c: f"{c.get('callee_name')}:{c.get('caller_id')}:{c.get('lineno')}",
+        schema_compatible=True,
+    )
+    assert calls_diff.base_count == 1
+    assert calls_diff.target_count == 2
+    assert calls_diff.delta == 1
+    assert len(calls_diff.added) == 1
+    assert calls_diff.added[0]["callee_name"] == "remote_api"
+    assert len(calls_diff.retained) == 1
+    assert calls_diff.retained[0]["callee_name"] == "unknown_helper"
+
+
+def test_percentage_change_and_zero_baseline_handling():
+    """Finding 5: Percentage change calculation handles zero baselines and directionality."""
+    # Positive delta
+    res1 = ComparisonService._diff_metric(10.0, 15.0)
+    assert res1.delta == 5.0
+    assert res1.percentage_change == 50.0
+
+    # Negative delta
+    res2 = ComparisonService._diff_metric(20.0, 10.0)
+    assert res2.delta == -10.0
+    assert res2.percentage_change == -50.0
+
+    # Zero baseline, zero target
+    res3 = ComparisonService._diff_metric(0.0, 0.0)
+    assert res3.delta == 0.0
+    assert res3.percentage_change == 0.0
+
+    # Zero baseline, non-zero target -> None (undefined)
+    res4 = ComparisonService._diff_metric(0.0, 5.0)
+    assert res4.delta == 5.0
+    assert res4.percentage_change is None
+

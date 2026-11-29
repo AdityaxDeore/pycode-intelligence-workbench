@@ -270,22 +270,25 @@ export interface MetricDiff<T = unknown> {
   target_value?: T | null;
   status: "IDENTICAL" | "CHANGED" | "UNAVAILABLE";
   delta?: number | null;
+  percentage_change?: number | null;
 }
 
 export interface HeadlineDiff {
   time_complexity: MetricDiff<string>;
   tight_bound: MetricDiff<string>;
   space_complexity: MetricDiff<string>;
+  auxiliary_space?: MetricDiff<string>;
   confidence: MetricDiff<string>;
   analysis_status: MetricDiff<string>;
   analysis_complete: MetricDiff<boolean>;
+  recurrence?: MetricDiff<string>;
 }
 
 export interface ScopeMetricDiff {
   canonical_id: string;
   scope_name: string;
   scope_type: string;
-  status: "IDENTICAL" | "CHANGED" | "ADDED" | "REMOVED";
+  status: "IDENTICAL" | "CHANGED" | "ADDED" | "REMOVED" | "UNAVAILABLE";
   line_number: MetricDiff<number>;
   cyclomatic_complexity: MetricDiff<number>;
   halstead_volume: MetricDiff<number>;
@@ -294,13 +297,26 @@ export interface ScopeMetricDiff {
   control_nesting_depth: MetricDiff<number>;
 }
 
-export interface UnresolvedCostsDiff {
-  base_count: number;
-  target_count: number;
-  delta: number;
-  base_operations: string[];
-  target_operations: string[];
-  status: string;
+export interface UnresolvedItemRecord {
+  operation?: string;
+  callee_name?: string;
+  caller_id?: string;
+  context?: string;
+  line?: number | null;
+  lineno?: number | null;
+  loop_depth?: number | null;
+  reason?: string | null;
+  is_awaited?: boolean;
+}
+
+export interface UnresolvedInventoryDiff {
+  base_count?: number | null;
+  target_count?: number | null;
+  delta?: number | null;
+  status: "IDENTICAL" | "CHANGED" | "UNAVAILABLE" | string;
+  added: UnresolvedItemRecord[];
+  removed: UnresolvedItemRecord[];
+  retained: UnresolvedItemRecord[];
 }
 
 export interface HistoryComparisonResponse {
@@ -322,7 +338,8 @@ export interface HistoryComparisonResponse {
   patterns_added: string[];
   patterns_removed: string[];
   patterns_retained: string[];
-  unresolved_costs_diff: UnresolvedCostsDiff;
+  unresolved_costs_diff: UnresolvedInventoryDiff;
+  unresolved_calls_diff?: UnresolvedInventoryDiff;
   scope_metrics: ScopeMetricDiff[];
   project_metrics?: Record<string, MetricDiff<number>> | null;
   disclaimer: string;

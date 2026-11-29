@@ -75,12 +75,10 @@ class AnalysisService:
                 "unresolved_costs": [u.model_dump() for u in response.unresolved_costs] if response.unresolved_costs else [],
                 "unresolved_calls": response.unresolved_calls or [],
                 "space_breakdown": response.space_breakdown.model_dump() if response.space_breakdown else None,
+                "recurrence": response.recurrence.model_dump() if response.recurrence else None,
                 "scope_metrics": [s.model_dump() for s in response.scope_metrics] if response.scope_metrics else [],
                 "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
             }
-
-            stats_data = response.statistics.model_dump()
-            stats_data["comparison_snapshot"] = comparison_snapshot
 
             result_record = AnalysisResult(
                 submission_id=submission.id,
@@ -88,11 +86,12 @@ class AnalysisService:
                 space_complexity=response.space_complexity,
                 confidence=response.confidence,
                 complexity_reasoning=response.complexity_reasoning,
-                statistics=stats_data,
+                statistics=response.statistics.model_dump(),
                 structure=response.structure.model_dump(),
                 graph_data=response.graph.model_dump(),
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
+                comparison_snapshot=comparison_snapshot,
             )
             db.add(result_record)
             db.commit()

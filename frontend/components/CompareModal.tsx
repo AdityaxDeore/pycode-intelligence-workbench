@@ -32,12 +32,19 @@ export const CompareModal: React.FC<CompareModalProps> = ({
 }) => {
   if (!isOpen) return null;
 
-  const renderDelta = (delta?: number | null, isHigherBetter = false) => {
+  const renderDelta = (
+    delta?: number | null,
+    isHigherBetter = false,
+    percentageChange?: number | null
+  ) => {
     if (delta === null || delta === undefined) return null;
     if (delta === 0) {
       return (
         <span className="inline-flex items-center gap-0.5 text-[11px] font-mono text-zinc-400">
           <Minus className="w-3 h-3" /> 0
+          {percentageChange !== undefined && percentageChange !== null && (
+            <span className="text-[10px] text-zinc-400">({percentageChange}%)</span>
+          )}
         </span>
       );
     }
@@ -51,6 +58,11 @@ export const CompareModal: React.FC<CompareModalProps> = ({
       <span className={`inline-flex items-center gap-0.5 text-[11px] font-mono font-medium ${colorClass}`}>
         <Icon className="w-3 h-3" />
         {isPositive ? `+${delta}` : delta}
+        {percentageChange !== undefined && percentageChange !== null && (
+          <span className="text-[10px] opacity-80 font-normal">
+            ({isPositive ? `+${percentageChange}%` : `${percentageChange}%`})
+          </span>
+        )}
       </span>
     );
   };
@@ -69,7 +81,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
         <span className={`font-mono text-xs ${metric.status === "CHANGED" ? "text-emerald-400 font-semibold" : "text-zinc-200"}`}>
           {tVal}
         </span>
-        {renderDelta(metric.delta, isHigherBetter)}
+        {renderDelta(metric.delta, isHigherBetter, metric.percentage_change)}
       </div>
     );
   };
@@ -126,6 +138,17 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                   {comparison.disclaimer}
                 </span>
               </div>
+
+              {/* Incompatible Schema Banner */}
+              {!comparison.schema_compatible && (
+                <div className="p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg flex items-start gap-3">
+                  <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-200 leading-relaxed">
+                    <strong className="font-semibold block mb-0.5">Incompatible Snapshot Schema Versions</strong>
+                    Baseline ({comparison.base_schema_version || "legacy"}) and Target ({comparison.target_schema_version || "legacy"}) use differing major schema versions. Structural metric comparisons are displayed as Unavailable to prevent misleading code diff conclusions.
+                  </div>
+                </div>
+              )}
 
               {/* Baseline vs Target Header Cards */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -193,6 +216,18 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                     <span className="text-zinc-400 font-medium">Space Complexity</span>
                     {renderMetricCell(comparison.headline.space_complexity)}
                   </div>
+                  {comparison.headline.auxiliary_space && (
+                    <div className="px-4 py-2.5 flex items-center justify-between text-xs">
+                      <span className="text-zinc-400 font-medium">Auxiliary Space</span>
+                      {renderMetricCell(comparison.headline.auxiliary_space)}
+                    </div>
+                  )}
+                  {comparison.headline.recurrence && (
+                    <div className="px-4 py-2.5 flex items-center justify-between text-xs">
+                      <span className="text-zinc-400 font-medium">Recurrence Relation</span>
+                      {renderMetricCell(comparison.headline.recurrence)}
+                    </div>
+                  )}
                   <div className="px-4 py-2.5 flex items-center justify-between text-xs">
                     <span className="text-zinc-400 font-medium">Static Confidence</span>
                     {renderMetricCell(comparison.headline.confidence)}
@@ -290,6 +325,154 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                 </div>
               </div>
 
+              {/* Unresolved Operations & Calls Diff */}
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/40 p-4 space-y-4">
+                <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-400" />
+                    <h3 className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+                      Unresolved Operations &amp; Calls Diff
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] font-mono">
+                    <span className="text-zinc-400">
+                      Costs: {comparison.unresolved_costs_diff.status}
+                    </span>
+                    {comparison.unresolved_calls_diff && (
+                      <span className="text-zinc-400">
+                        • Calls: {comparison.unresolved_calls_diff.status}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Costs Breakdown */}
+                <div className="space-y-2">
+                  <span className="text-xs font-semibold text-zinc-300 block">
+                    Unresolved Cost Invariants:
+                  </span>
+                  {comparison.unresolved_costs_diff.status === "UNAVAILABLE" ? (
+                    <span className="text-xs text-zinc-400 italic block">
+                      Unresolved cost data is unavailable for one or both comparison snapshots.
+                    </span>
+                  ) : (
+                    <div className="space-y-1.5 text-xs">
+                      {comparison.unresolved_costs_diff.added.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-amber-300 font-medium block">
+                            Added Unresolved Costs:
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {comparison.unresolved_costs_diff.added.map((item, idx) => (
+                              <span key={idx} className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20 font-mono text-[11px]">
+                                + {item.operation} {item.line ? `(line ${item.line})` : ""} {item.reason ? `– ${item.reason}` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {comparison.unresolved_costs_diff.removed.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-emerald-300 font-medium block">
+                            Resolved / Removed Costs:
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {comparison.unresolved_costs_diff.removed.map((item, idx) => (
+                              <span key={idx} className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono text-[11px]">
+                                - {item.operation} {item.line ? `(line ${item.line})` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {comparison.unresolved_costs_diff.retained.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="text-[11px] text-zinc-400 font-medium block">
+                            Retained Unresolved Costs:
+                          </span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {comparison.unresolved_costs_diff.retained.map((item, idx) => (
+                              <span key={idx} className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/60 font-mono text-[11px]">
+                                {item.operation} {item.line ? `(line ${item.line})` : ""}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {comparison.unresolved_costs_diff.added.length === 0 &&
+                        comparison.unresolved_costs_diff.removed.length === 0 &&
+                        comparison.unresolved_costs_diff.retained.length === 0 && (
+                          <span className="text-zinc-400 italic">No unresolved cost items in either snapshot.</span>
+                        )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Calls Breakdown */}
+                {comparison.unresolved_calls_diff && (
+                  <div className="space-y-2 pt-2 border-t border-zinc-800/60">
+                    <span className="text-xs font-semibold text-zinc-300 block">
+                      Unresolved External / Cyclic Calls:
+                    </span>
+                    {comparison.unresolved_calls_diff.status === "UNAVAILABLE" ? (
+                      <span className="text-xs text-zinc-400 italic block">
+                        Unresolved call data is unavailable for one or both comparison snapshots.
+                      </span>
+                    ) : (
+                      <div className="space-y-1.5 text-xs">
+                        {comparison.unresolved_calls_diff.added.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-amber-300 font-medium block">
+                              Added Unresolved Calls:
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {comparison.unresolved_calls_diff.added.map((item, idx) => (
+                                <span key={idx} className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20 font-mono text-[11px]">
+                                  + {item.callee_name || item.operation} {item.lineno || item.line ? `(line ${item.lineno || item.line})` : ""}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {comparison.unresolved_calls_diff.removed.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-emerald-300 font-medium block">
+                              Resolved / Removed Calls:
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {comparison.unresolved_calls_diff.removed.map((item, idx) => (
+                                <span key={idx} className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono text-[11px]">
+                                  - {item.callee_name || item.operation} {item.lineno || item.line ? `(line ${item.lineno || item.line})` : ""}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {comparison.unresolved_calls_diff.retained.length > 0 && (
+                          <div className="space-y-1">
+                            <span className="text-[11px] text-zinc-400 font-medium block">
+                              Retained Unresolved Calls:
+                            </span>
+                            <div className="flex flex-wrap gap-1.5">
+                              {comparison.unresolved_calls_diff.retained.map((item, idx) => (
+                                <span key={idx} className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/60 font-mono text-[11px]">
+                                  {item.callee_name || item.operation} {item.lineno || item.line ? `(line ${item.lineno || item.line})` : ""}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                        {comparison.unresolved_calls_diff.added.length === 0 &&
+                          comparison.unresolved_calls_diff.removed.length === 0 &&
+                          comparison.unresolved_calls_diff.retained.length === 0 && (
+                            <span className="text-zinc-400 italic">No unresolved calls in either snapshot.</span>
+                          )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
               {/* Per-Scope Metrics Diff Table */}
               <div className="rounded-lg border border-zinc-800 bg-zinc-950/40 overflow-hidden">
                 <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
@@ -327,6 +510,7 @@ export const CompareModal: React.FC<CompareModalProps> = ({
                             REMOVED: "bg-rose-500/10 text-rose-300 border-rose-500/20",
                             CHANGED: "bg-amber-500/10 text-amber-300 border-amber-500/20",
                             IDENTICAL: "bg-zinc-800 text-zinc-300 border-zinc-700/60",
+                            UNAVAILABLE: "bg-zinc-800/80 text-zinc-400 border-zinc-700/40 italic",
                           }[s.status] || "bg-zinc-800 text-zinc-300";
 
                           return (

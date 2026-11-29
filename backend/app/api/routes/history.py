@@ -121,11 +121,7 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         graph_data=result.graph_data,
         detected_patterns=result.detected_patterns,
         optimization_suggestions=result.optimization_suggestions,
-        comparison_snapshot=(
-            result.statistics.get("comparison_snapshot")
-            if isinstance(result.statistics, dict)
-            else getattr(result, "comparison_snapshot", None)
-        ),
+        comparison_snapshot=result.comparison_snapshot,
         created_at=result.created_at,
     )
 
