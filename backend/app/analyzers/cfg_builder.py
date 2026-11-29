@@ -534,7 +534,7 @@ class CFGBuilder:
         stmts: List[ast.stmt],
         current_block: BasicBlock,
     ) -> Optional[BasicBlock]:
-        curr = current_block
+        curr: Optional[BasicBlock] = current_block
 
         for i, stmt in enumerate(stmts):
             if curr is None or curr.terminator_type in ("return", "raise", "break", "continue"):
