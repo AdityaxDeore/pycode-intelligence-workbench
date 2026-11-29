@@ -233,6 +233,15 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 
 `OperationAnalyzer` (`backend/app/analyzers/operation_analyzer.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) model standard library operation costs and flag algorithmic performance anti-patterns.
 
+**Per-scope analysis (deferred function bodies).** Each function's operations, allocations, loop flags and comprehensions are collected from its own body only, and the module's from its top-level code only. The scans use `iter_execution_nodes()` from `function_index.py`, which applies these rules:
+
+- **Nested `def` / `async def` bodies:** skipped. Python runs them only when the function is called, and they are analysed as their own scopes. A caller is charged for them only through a resolved call edge in the call graph, e.g. `Sequential call to 'helper' (O(n log n))`. An uncalled helper adds nothing to its enclosing function or module.
+- **Nested `class` bodies:** skipped as well.
+- **Decorators and default argument values:** these run when the `def` statement executes, so they are charged to the enclosing scope. The same applies to class bases and keywords.
+- **Lambda bodies:** kept in the enclosing scope. Lambdas are not indexed as separate scopes and are usually invoked right away, e.g. `sorted(key=lambda ...)`.
+
+The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_scopes()`. It analyses every scope separately and merges the results, so each scope's hints are reported exactly once.
+
 ### 7.1 Built-in Function and Container Method Cost Models
 
 ```python

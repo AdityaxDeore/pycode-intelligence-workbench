@@ -2,7 +2,7 @@ import ast
 from typing import Dict, Any, List, Optional, Set, Tuple
 
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.function_index import FunctionInfo, FunctionIndex, BUILTIN_OPERATIONS
+from app.analyzers.function_index import FunctionInfo, FunctionIndex, BUILTIN_OPERATIONS, iter_execution_nodes
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
@@ -267,7 +267,10 @@ class CostComposer:
             cost.detected_patterns.append(f"Array allocation ({alloc_time.big_o})")
 
         # Check comprehensions directly in this function body
-        comp_count = sum(1 for n in ast.walk(func_info.node) if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp)))
+        comp_count = sum(
+            1 for n in iter_execution_nodes(getattr(func_info.node, "body", []))
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp))
+        )
         if comp_count > 0:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
             cost.detected_patterns.append(f"{comp_count} collection comprehension(s) (O(n))")

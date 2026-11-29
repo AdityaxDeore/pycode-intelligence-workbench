@@ -1,6 +1,8 @@
 import ast
 from typing import List, Dict, Any, Tuple, Set, Optional
 
+from app.analyzers.function_index import iter_execution_nodes
+
 
 class OperationReport:
     def __init__(self):
@@ -107,18 +109,59 @@ class LocalTypeInference:
         return "unknown"
 
 
+def _scope_body(node: ast.AST) -> List[ast.AST]:
+    """The statements that run when ``node``'s scope executes."""
+    if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return list(node.body)
+    return [node]
+
+
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
     def analyze(self, tree: ast.AST) -> OperationReport:
+        """Report for one lexical execution scope.
+
+        ``tree`` is a module (its top-level code) or a function (its own
+        body). Nested function and class bodies are deferred and analysed as
+        their own scopes, so their operations are not charged here; calls to
+        them are composed through the call graph instead.
+        """
         report = OperationReport()
-        self._inspect_allocations(tree, report)
-        self._inspect_calls_and_operations(tree, report)
+        body = _scope_body(tree)
+        self._inspect_allocations(body, report)
+        self._inspect_calls_and_operations(body, report)
         return report
 
-    def _inspect_allocations(self, tree: ast.AST, report: OperationReport):
+    def analyze_all_scopes(self, tree: ast.AST) -> OperationReport:
+        """File-wide diagnostics: every scope analysed separately, then merged.
+
+        Used for whole-file optimization suggestions. Each scope (the module
+        and every function or method, at any nesting depth) is reported once,
+        in module-then-``ast.walk`` order.
+        """
+        scopes: List[ast.AST] = [tree] if isinstance(tree, ast.Module) else []
+        scopes.extend(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
+        merged = OperationReport()
+        rank = {"O(1)": 0, "O(n)": 1, "O(n²)": 2}
+        for scope in scopes:
+            part = self.analyze(scope)
+            merged.operations.extend(part.operations)
+            merged.detected_allocations.extend(part.detected_allocations)
+            merged.space_reasoning.extend(part.space_reasoning)
+            merged.optimization_hints.extend(part.optimization_hints)
+            for flag in ("has_sorting", "has_linear_search_in_loop", "has_quadratic_insert",
+                         "has_repeated_sort_in_loop", "has_string_concat_in_loop", "has_list_copy",
+                         "has_slice_in_loop", "has_copy_in_loop"):
+                if getattr(part, flag):
+                    setattr(merged, flag, True)
+            if rank.get(part.space_complexity_from_allocations, 0) > rank.get(merged.space_complexity_from_allocations, 0):
+                merged.space_complexity_from_allocations = part.space_complexity_from_allocations
+        return merged
+
+    def _inspect_allocations(self, body: List[ast.AST], report: OperationReport):
         """Detects data structure creations like [0]*n or [[0]*n for _ in range(n)]."""
-        for node in ast.walk(tree):
+        for node in iter_execution_nodes(body):
             if isinstance(node, ast.ListComp):
                 is_matrix = False
                 if isinstance(node.elt, ast.BinOp) and isinstance(node.elt.op, ast.Mult):
@@ -173,26 +216,17 @@ class OperationAnalyzer:
                         f"List multiplication '[...] * {var_operand}' allocates an array proportional to {var_operand}, requiring O(n) auxiliary space."
                     )
 
-    def _inspect_calls_and_operations(self, tree: ast.AST, report: OperationReport):
-        # 1. Identify all nodes located inside loops
+    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport):
+        # 1. Identify all nodes located inside loops of this scope
         loop_nodes: Set[int] = set()
-        for node in ast.walk(tree):
+        for node in iter_execution_nodes(body):
             if isinstance(node, (ast.For, ast.While)):
-                for descendant in ast.walk(node):
+                for descendant in iter_execution_nodes([node]):
                     if descendant is not node:
                         loop_nodes.add(id(descendant))
 
-        # 2. Perform local type inference per scope to track string vs non-string variables
-        scopes: List[List[ast.stmt]] = []
-        if isinstance(tree, ast.Module):
-            scopes.append(tree.body)
-
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scopes.append(node.body)
-
-        for scope_stmts in scopes:
-            self._analyze_scope_operations(scope_stmts, loop_nodes, report)
+        # 2. Local type inference over this scope's own statements only
+        self._analyze_scope_operations(body, loop_nodes, report)
 
     def _analyze_scope_operations(
         self,
@@ -203,7 +237,9 @@ class OperationAnalyzer:
         env: Dict[str, str] = {}
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
-            for child in ast.walk(node):
+            # Nested def/class bodies are deferred: only their definition-time
+            # expressions (decorators, defaults, bases) run in this scope.
+            for child in iter_execution_nodes([node]):
                 in_loop = id(child) in loop_nodes
                 lineno = getattr(child, "lineno", 0)
 
@@ -371,5 +407,8 @@ class OperationAnalyzer:
 
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Body deferred / analysed as its own scope; definition-time
+                # expressions still run here.
+                inspect_node_operations(stmt, env)
                 continue
             process_statement(stmt, env)

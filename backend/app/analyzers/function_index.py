@@ -1,4 +1,5 @@
 import ast
+from collections import deque
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
@@ -47,6 +48,33 @@ def iter_scope_nodes(statements: List[ast.stmt]) -> Iterator[ast.AST]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def iter_execution_nodes(nodes) -> Iterator[ast.AST]:
+    """Breadth-first walk (like ``ast.walk``) over code that runs in this scope.
+
+    The bodies of nested ``def``/``async def`` statements are deferred until
+    the function is called, and are analysed as their own scope, so they are
+    skipped. Their definition-time expressions (decorators and default values)
+    are evaluated in the enclosing scope and are still yielded. Nested class
+    bodies are skipped as well; their decorators, bases and keywords are
+    yielded. Lambda bodies are kept: lambdas have no scope of their own in the
+    function index and are usually invoked right away (e.g. ``sorted(key=...)``).
+    """
+    queue = deque(nodes)
+    while queue:
+        node = queue.popleft()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            queue.extend(node.decorator_list)
+            queue.extend(node.args.defaults)
+            queue.extend(d for d in node.args.kw_defaults if d is not None)
+        elif isinstance(node, ast.ClassDef):
+            queue.extend(node.decorator_list)
+            queue.extend(node.bases)
+            queue.extend(kw.value for kw in node.keywords)
+        else:
+            queue.extend(ast.iter_child_nodes(node))
 
 
 class FunctionInfo:
