@@ -1,6 +1,13 @@
 import ast
 from typing import List, Dict, Any, Optional, Set, Tuple
 
+from app.analyzers.function_index import iter_scope_nodes
+
+
+def _has_own_break(loop: ast.AST) -> bool:
+    """True if ``break`` appears in the loop, ignoring nested def/class/lambda bodies."""
+    return any(isinstance(c, ast.Break) for c in iter_scope_nodes([loop]))
+
 
 class LoopInfo:
     def __init__(
@@ -91,10 +98,12 @@ class LoopAnalyzer:
     def __init__(self):
         self.loops: List[LoopInfo] = []
         self._loop_counter = 0
+        self._root: Optional[ast.AST] = None
 
     def analyze(self, tree: ast.AST, skip_nested_functions: bool = False) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
+        self._root = tree
         self._traverse(tree, current_parent=None, current_depth=1, outer_vars=[], skip_nested_functions=skip_nested_functions)
         return self.loops
 
@@ -184,7 +193,7 @@ class LoopAnalyzer:
         var_name = self._get_target_name(node.target)
         iterable_str = ast.unparse(node.iter) if hasattr(ast, "unparse") else "iterable"
 
-        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+        has_break = _has_own_break(node)
 
         bound_symbol = "unknown"
         complexity_class = "Unknown"
@@ -218,7 +227,7 @@ class LoopAnalyzer:
         var_name = self._get_target_name(node.target)
 
         # Check for break statement in body
-        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+        has_break = _has_own_break(node)
 
         # Inspect iterable
         bound_symbol, complexity_class, reasoning, iterable_str, is_dep, dep_deg = self._inspect_for_iterable(
@@ -379,7 +388,7 @@ class LoopAnalyzer:
         loop_id = self._get_next_id()
         lineno = getattr(node, "lineno", 0)
         cond_str = ast.unparse(node.test) if hasattr(ast, "unparse") else "condition"
-        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+        has_break = _has_own_break(node)
 
         is_halving, is_doubling, is_binary_search, var_modified = self._inspect_while_body(node)
         bound_symbol = var_modified or "n"
@@ -396,6 +405,12 @@ class LoopAnalyzer:
         else:
             complexity_class = "O(n)"
             reasoning = f"While loop condition '{cond_str}' appears to iterate proportionally to input size."
+            deferred = self._deferred_condition_updates(node)
+            if deferred:
+                reasoning += (
+                    " " + "; ".join(deferred) + ". Interprocedural loop-bound effects are not modelled, "
+                    "so no logarithmic bound is assumed (conservative fallback)."
+                )
 
         return LoopInfo(
             loop_id=loop_id,
@@ -423,7 +438,10 @@ class LoopAnalyzer:
         has_mid_calc = False
         updates_low_or_high = False
 
-        for body_node in ast.walk(while_node):
+        # Only updates that run in this loop's own scope can bound it. Bodies of
+        # nested functions and lambdas are deferred, and assignments in a class
+        # body bind class attributes, so none of them update the loop variable.
+        for body_node in iter_scope_nodes([while_node]):
             if isinstance(body_node, ast.Assign):
                 for t in body_node.targets:
                     if isinstance(t, ast.Name):
@@ -461,6 +479,36 @@ class LoopAnalyzer:
             target_var = "search_interval"
 
         return is_halving, is_doubling, is_binary_search, target_var
+
+    def _deferred_condition_updates(self, while_node: ast.While) -> List[str]:
+        """Notes for loop-condition variables updated only via a called nested callable.
+
+        A helper declared with ``nonlocal``/``global`` can rebind a variable of
+        the loop condition when it is invoked from the loop. That effect is
+        interprocedural, so it is reported rather than used as a bound.
+        """
+        cond_vars = {n.id for n in ast.walk(while_node.test) if isinstance(n, ast.Name)}
+        called = {
+            n.func.id for n in iter_scope_nodes(while_node.body)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
+        if not cond_vars or not called or self._root is None:
+            return []
+        notes = []
+        for func in ast.walk(self._root):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)) or func.name not in called:
+                continue
+            rebinds = set()
+            for n in iter_scope_nodes(func.body):
+                if isinstance(n, (ast.Nonlocal, ast.Global)):
+                    rebinds.update(n.names)
+            updated = set()
+            for n in iter_scope_nodes(func.body):
+                targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, ast.AugAssign) else []
+                updated.update(t.id for t in targets if isinstance(t, ast.Name))
+            for var in sorted(cond_vars & rebinds & updated):
+                notes.append(f"Condition variable '{var}' is updated only through nested callable '{func.name}'")
+        return list(dict.fromkeys(notes))
 
     def _get_target_name(self, target: ast.AST) -> str:
         if isinstance(target, ast.Name):

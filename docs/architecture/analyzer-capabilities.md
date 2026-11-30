@@ -193,10 +193,17 @@ Loop Structure
 | Halving `while` | `while n > 1: n //= 2` (or `/=`, `>>=`) | $O(\log n)$ | `test_complexity_analyzer.py::test_halving_while_loop_logarithmic` |
 | Doubling `while` | `while i < n: i *= 2` (or `<<=`) | $O(\log n)$ | `test_recurrence_regression.py::test_doubling_while_loop_logarithmic` |
 | Binary Search | `while low <= high: mid = (low+high)//2; low = mid + 1` | $O(\log n)$ | `test_complexity_analyzer.py::test_binary_search` |
+| Update only in a nested scope | `while n > 1: def later(): nonlocal n; n //= 2` (or a class body) | $O(n)$ fallback; a halving/doubling bound needs an update in the loop's own scope | `test_while_bound_deferred_scopes.py` |
+
+Halving, doubling and binary-search detection only count updates that run in the loop's own scope. The scan uses `iter_scope_nodes()`, which skips the bodies of nested functions, lambdas and classes:
+- **Nested function bodies** are deferred until called.
+- **Class-body assignments** bind class attributes, not the loop variable.
+
+If the loop calls a nested helper that rebinds a condition variable through `nonlocal`/`global`, the loop keeps the conservative $O(n)$ fallback. Its reasoning then names the helper and says that interprocedural loop-bound effects are not modelled.
 
 ### 5.2 Break Statement Handling
 
-`LoopAnalyzer` inspects loop bodies for `ast.Break` statements and sets `has_break = True`. However, because static analysis evaluates worst-case asymptotic bounds, the presence of a `break` does not alter the worst-case asymptotic classification.
+`LoopAnalyzer` inspects loop bodies for `ast.Break` statements and sets `has_break = True`. A `break` inside a nested function, lambda or class body belongs to that scope and is ignored. However, because static analysis evaluates worst-case asymptotic bounds, the presence of a `break` does not alter the worst-case asymptotic classification.
 
 ---
 
