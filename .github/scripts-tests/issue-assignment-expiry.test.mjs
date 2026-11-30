@@ -1797,4 +1797,91 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     const expiredNotifs = client.state.postedComments.filter(c => c.body.includes(MARKERS.ASSIGNMENT_EXPIRED));
     assert.equal(expiredNotifs.length, 0);
   });
+
+  // 49. Contributor-authored assignment event matching trusted bot metadata is recognized as automated
+  test('49. Contributor-authored assignment event matching trusted bot metadata expires correctly and respects qualifying PR protection', async () => {
+    const issueNumber = 95;
+    const assignee = 'contributorAuthored';
+    const assignedAt = baseAssignedAt;
+    const expiresAt = baseExpiresAt;
+
+    const issue = {
+      number: issueNumber,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 2' }],
+      assignees: [{ login: assignee }]
+    };
+
+    const assignmentComment = {
+      id: 501,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: `${formatAssignmentMetadata({ assignee, assignedAt, expiresAt })}\nClaim approved.`
+    };
+
+    // Assignment event has actor = contributorAuthored (e.g. from GitHub REST API attribution)
+    const contributorAssignEvent = {
+      event: 'assigned',
+      created_at: baseAssignedAt.toISOString(),
+      assignee: { login: assignee },
+      actor: { login: assignee, type: 'User' }
+    };
+
+    // 1. Before deadline: not expired
+    {
+      const client = createMockClient({
+        openWocsIssues: [issue],
+        comments: new Map([[issueNumber, [assignmentComment]]]),
+        events: new Map([[issueNumber, [contributorAssignEvent]]]),
+        pulls: []
+      });
+      const nowBefore = new Date(baseAssignedAt.getTime() + 1000);
+      const summary = await scanAndExpireAssignments({ client, options: { now: nowBefore } });
+      assert.equal(summary.expired, 0);
+      assert.equal(summary.skippedNotExpired, 1);
+      assert.equal(client.state.removedAssignees.length, 0);
+    }
+
+    // 2. After deadline with qualifying PR: protected
+    {
+      const timelyPr = {
+        number: 301,
+        user: { login: assignee },
+        body: `Fixes #${issueNumber}`,
+        created_at: new Date(baseAssignedAt.getTime() + 86400000).toISOString()
+      };
+      const client = createMockClient({
+        openWocsIssues: [issue],
+        comments: new Map([[issueNumber, [assignmentComment]]]),
+        events: new Map([[issueNumber, [contributorAssignEvent]]]),
+        pulls: [timelyPr]
+      });
+      const nowAfter = new Date(baseExpiresAt.getTime() + 3600000);
+      const summary = await scanAndExpireAssignments({ client, options: { now: nowAfter } });
+      assert.equal(summary.expired, 0);
+      assert.equal(summary.skippedProtectedByPr, 1);
+      assert.equal(client.state.removedAssignees.length, 0);
+    }
+
+    // 3. After deadline without qualifying PR: correctly expired, unassigned, notification posted
+    {
+      const client = createMockClient({
+        openWocsIssues: [issue],
+        comments: new Map([[issueNumber, [assignmentComment]]]),
+        events: new Map([[issueNumber, [contributorAssignEvent]]]),
+        pulls: []
+      });
+      const nowAfter = new Date(baseExpiresAt.getTime() + 3600000);
+      const summary = await scanAndExpireAssignments({ client, options: { now: nowAfter } });
+      assert.equal(summary.expired, 1);
+      assert.equal(summary.skippedManual, 0);
+      assert.equal(client.state.removedAssignees.length, 1);
+      assert.equal(client.state.removedAssignees[0].issueNumber, issueNumber);
+      assert.deepEqual(client.state.removedAssignees[0].assignees, [assignee]);
+      assert.equal(client.state.postedComments.length, 2);
+      assert.match(client.state.postedComments[0].body, /wocs-expiry-operation:v1/);
+      assert.match(client.state.postedComments[1].body, /six-day pull request submission deadline.*has expired/i);
+      assert.match(client.state.postedComments[1].body, /wocs-assignment-expired:v1/);
+    }
+  });
 });

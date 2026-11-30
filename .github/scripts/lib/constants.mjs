@@ -63,6 +63,7 @@ export function isTrustedBotActor(actor) {
  * @param {string} params.assignee - Currently assigned contributor username
  * @param {Array<object>} [params.metadataList] - Trusted bot metadata/intent records
  * @param {number} [params.maxCorrelationSkewMs=120000] - Maximum timestamp delta for correlation
+ * @param {Array<string>} [params.allowedActors=[TRUSTED_BOT_LOGIN]] - Permitted event actors for automated assignment
  * @returns {{
  *   verified: boolean,
  *   isAutomated: boolean,
@@ -74,7 +75,13 @@ export function isTrustedBotActor(actor) {
  *   authoritativeExpiresAt?: Date
  * }}
  */
-export function resolveActiveAssignmentProvenance({ events, assignee, metadataList = [], maxCorrelationSkewMs = 120000 }) {
+export function resolveActiveAssignmentProvenance({
+  events,
+  assignee,
+  metadataList = [],
+  maxCorrelationSkewMs = 120000,
+  allowedActors = [TRUSTED_BOT_LOGIN]
+}) {
   if (!Array.isArray(events) || events.length === 0) {
     return { verified: false, isAutomated: false, isManual: false, reason: 'missing_events' };
   }
@@ -108,8 +115,12 @@ export function resolveActiveAssignmentProvenance({ events, assignee, metadataLi
     return { verified: false, isAutomated: false, isManual: false, reason: 'missing_actor_information' };
   }
 
-  // Check if latest assignment was performed by human maintainer (or untrusted actor)
-  if (!isTrustedBotActor(latestEvent.actor)) {
+  // Check if latest assignment was performed by an allowed actor (trusted bot or explicitly allowed workflow actor)
+  const isAllowedActor =
+    isTrustedBotActor(latestEvent.actor) ||
+    (Array.isArray(allowedActors) && allowedActors.includes(latestEvent.actor?.login));
+
+  if (!isAllowedActor) {
     return { verified: true, isAutomated: false, isManual: true, reason: 'human_assigned', event: latestEvent };
   }
 
@@ -166,6 +177,7 @@ export function resolveActiveAssignmentProvenance({ events, assignee, metadataLi
  * @param {string} params.assignee - Contributor username from the expiry operation
  * @param {object} params.operationMetadata - Parsed expiry operation metadata
  * @param {number} [params.maxCorrelationSkewMs=120000] - Tolerance for intent-to-event correlation
+ * @param {Array<string>} [params.allowedActors=[TRUSTED_BOT_LOGIN]] - Permitted event actors for automated assignment
  * @returns {{
  *   verified: boolean,
  *   isAutomated: boolean,
@@ -177,7 +189,13 @@ export function resolveActiveAssignmentProvenance({ events, assignee, metadataLi
  *   authoritativeExpiresAt?: Date
  * }}
  */
-export function resolveExpiryOperationProvenance({ events, assignee, operationMetadata, maxCorrelationSkewMs = 120000 }) {
+export function resolveExpiryOperationProvenance({
+  events,
+  assignee,
+  operationMetadata,
+  maxCorrelationSkewMs = 120000,
+  allowedActors = [TRUSTED_BOT_LOGIN]
+}) {
   if (!Array.isArray(events) || events.length === 0) {
     return { verified: false, isAutomated: false, isManual: false, reason: 'missing_events' };
   }
@@ -190,12 +208,16 @@ export function resolveExpiryOperationProvenance({ events, assignee, operationMe
     ? operationMetadata.assignedAt.getTime()
     : new Date(operationMetadata.assignedAt).getTime();
 
-  // Find matching bot assignment events for this contributor
+  const isAllowedAssignActor = (actor) =>
+    isTrustedBotActor(actor) ||
+    (Array.isArray(allowedActors) && allowedActors.includes(actor?.login));
+
+  // Find matching assignment events for this contributor
   const botAssignEvents = events.filter(e =>
     e &&
     e.event === 'assigned' &&
     e.assignee?.login === assignee &&
-    isTrustedBotActor(e.actor) &&
+    isAllowedAssignActor(e.actor) &&
     Math.abs(new Date(e.created_at).getTime() - targetAssignedTime) <= maxCorrelationSkewMs
   );
 
