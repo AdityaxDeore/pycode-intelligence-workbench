@@ -295,6 +295,10 @@ class FunctionIndex:
         self.name_origins: Dict[str, Set[str]] = {}
         # Class short name -> __init_subclass__ hooks defined on that class.
         self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
+        # Qualified origins the source rebinds through attribute assignment,
+        # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
+        # The origin and everything under it is no longer trusted.
+        self.reassigned_origins: Set[str] = set()
 
     @classmethod
     def from_ast(cls, tree: ast.AST) -> "FunctionIndex":
@@ -308,6 +312,7 @@ class FunctionIndex:
 
         self.eager_annotations = annotations_evaluated_eagerly(tree)
         self.name_origins = self._collect_name_origins(tree)
+        self.reassigned_origins = self._collect_reassigned_origins(tree)
 
         # 1. Create top-level module pseudo-function
         module_id = "<module>"
@@ -423,15 +428,33 @@ class FunctionIndex:
                 bind(node.name, _SOURCE_BINDING)
         return origins
 
-    def resolve_origin(self, expr: ast.AST) -> Optional[str]:
-        """Fully qualified origin of a name or ``module.attr`` expression.
+    def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
+        """Origins rebound by the source through a module attribute.
 
-        Returns e.g. ``"dataclasses.dataclass"`` for ``dataclass`` imported
-        with ``from dataclasses import dataclass`` (or ``dataclasses.dataclass``
-        after ``import dataclasses``), ``"builtins.property"`` for an unbound
-        built-in, and ``None`` when the name is defined or rebound by the
-        analysed source, bound in more than one way, or not bound at all.
+        Covers ``mod.attr = ...`` (also augmented, annotated, tuple and
+        ``for`` targets), ``del mod.attr`` and ``setattr(mod, "attr", ...)``.
+        A ``setattr``/``delattr`` with a non-constant name marks the whole
+        object as rebound.
         """
+        reassigned: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                origin = self._resolve_raw(node)
+                if origin:
+                    reassigned.add(origin)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("setattr", "delattr") and node.args):
+                owner = self._resolve_raw(node.args[0])
+                if not owner:
+                    continue
+                name = node.args[1] if len(node.args) > 1 else None
+                if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                    reassigned.add(f"{owner}.{name.value}")
+                else:
+                    reassigned.add(owner)
+        return reassigned
+
+    def _resolve_raw(self, expr: ast.AST) -> Optional[str]:
         if isinstance(expr, ast.Name):
             origins = self.name_origins.get(expr.id, set())
             if not origins:
@@ -440,9 +463,28 @@ class FunctionIndex:
                 return next(iter(origins))
             return None
         if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
-            base = self.resolve_origin(expr.value)
+            base = self._resolve_raw(expr.value)
             return f"{base}.{expr.attr}" if base and not base.startswith("builtins.") else None
         return None
+
+    def _is_reassigned(self, origin: str) -> bool:
+        return any(origin == r or origin.startswith(r + ".") for r in self.reassigned_origins)
+
+    def resolve_origin(self, expr: ast.AST) -> Optional[str]:
+        """Fully qualified origin of a name or ``module.attr`` expression.
+
+        Returns e.g. ``"dataclasses.dataclass"`` for ``dataclass`` imported
+        with ``from dataclasses import dataclass`` (or ``dataclasses.dataclass``
+        after ``import dataclasses``), ``"builtins.property"`` for an unbound
+        built-in, and ``None`` when the name is defined or rebound by the
+        analysed source, bound in more than one way, or not bound at all, or
+        when the source reassigns that origin (or an enclosing module
+        attribute), e.g. ``dataclasses.dataclass = custom``.
+        """
+        origin = self._resolve_raw(expr)
+        if origin is None or self._is_reassigned(origin):
+            return None
+        return origin
 
     def is_trusted_decorator(self, dec: ast.AST, trusted: frozenset) -> bool:
         target = dec.func if isinstance(dec, ast.Call) else dec

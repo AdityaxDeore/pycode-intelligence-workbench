@@ -593,3 +593,100 @@ def test_init_subclass_hooks_are_indexed_once():
     assert {owner: [f.qualified_name for f in hooks] for owner, hooks in index.init_subclass_hooks.items()} == {
         "Plugin": ["Plugin.__init_subclass__"],
     }
+
+
+# ------------------------------------------------------------------------------
+# Reassigned module attributes are no longer trusted origins
+# ------------------------------------------------------------------------------
+
+CUSTOM = "def custom_decorator(cls):\n    for i in range(10):\n        pass\n    return cls\n\n"
+
+
+@pytest.mark.parametrize("header,patch,decorator", [
+    # the reviewer's example
+    ("import dataclasses", "dataclasses.dataclass = custom_decorator", "dataclasses.dataclass"),
+    # patched through an alias of the same module
+    ("import dataclasses\nimport dataclasses as dc", "dc.dataclass = custom_decorator", "dataclasses.dataclass"),
+    # imported by name, then the module attribute is patched
+    ("from dataclasses import dataclass\nimport dataclasses", "dataclasses.dataclass = custom_decorator", "dataclass"),
+    # setattr with a constant name
+    ("import dataclasses", "setattr(dataclasses, 'dataclass', custom_decorator)", "dataclasses.dataclass"),
+    # setattr with a dynamic name rebinds any attribute of the module
+    ("import dataclasses\nname = 'dataclass'", "setattr(dataclasses, name, custom_decorator)", "dataclasses.dataclass"),
+    # deletion
+    ("import dataclasses", "del dataclasses.dataclass", "dataclasses.dataclass"),
+    # patched inside a function body
+    ("import dataclasses", "def patch():\n    dataclasses.dataclass = custom_decorator", "dataclasses.dataclass"),
+    # tuple target
+    ("import dataclasses", "dataclasses.dataclass, x = custom_decorator, 1", "dataclasses.dataclass"),
+    # other trusted class decorators
+    ("import functools\nfrom functools import total_ordering", "functools.total_ordering = custom_decorator", "total_ordering"),
+    ("import typing", "typing.final = custom_decorator", "typing.final"),
+])
+def test_reassigned_class_decorator_origin_is_not_trusted(header, patch, decorator):
+    source = f"{header}\n{CUSTOM}{patch}\n\n@{decorator}\nclass Registry:\n    pass\n"
+    index = FunctionIndex.from_ast(_tree(source))
+    target = _tree(source).body[-1].decorator_list[0]
+    assert index.resolve_origin(target) is None
+    result, dynamic = _dynamic(source)
+    assert result.analysis_status == "PARTIAL"
+    assert len(dynamic) == 1
+    assert "could not be verified as the standard-library decorator" in dynamic[0]["reason"]
+
+
+def test_reassigned_function_decorator_origin_is_not_trusted():
+    source = """
+        import functools
+        from functools import lru_cache
+
+        functools.lru_cache = lambda maxsize: (lambda f: f)
+
+        class Registry:
+            @lru_cache(maxsize=None)
+            def value(self):
+                return 1
+    """
+    index = FunctionIndex.from_ast(_tree(source))
+    value = next(f for f in index.functions.values() if f.name == "value")
+    assert value.has_unknown_decorator is True
+    assert index.has_executable_module_code is True
+    assert "lru_cache" in {name for name, _ in _edges(source)}
+
+
+def test_reassigned_builtin_decorator_origin_is_not_trusted():
+    source = """
+        import builtins
+
+        builtins.property = lambda f: f
+
+        class Registry:
+            @property
+            def value(self):
+                return 1
+    """
+    index = FunctionIndex.from_ast(_tree(source))
+    value = next(f for f in index.functions.values() if f.name == "value")
+    assert value.has_unknown_decorator is True
+
+
+@pytest.mark.parametrize("header,patch,metaclass", [
+    ("import abc", "abc.ABCMeta = Meta", "abc.ABCMeta"),
+    ("import abc\nfrom abc import ABCMeta", "setattr(abc, 'ABCMeta', Meta)", "ABCMeta"),
+    ("import builtins", "builtins.type = Meta", "type"),
+])
+def test_reassigned_metaclass_origin_is_disclosed(header, patch, metaclass):
+    source = f"{header}\n\nclass Meta(type):\n    pass\n\n{patch}\n\nclass Registry(metaclass={metaclass}):\n    pass\n"
+    _, dynamic = _dynamic(source)
+    assert len(dynamic) == 1
+    assert f"metaclass '{metaclass}'" in dynamic[0]["reason"]
+
+
+@pytest.mark.parametrize("patch", [
+    "dataclasses.other_name = 1",          # a different attribute of the module
+    "obj = object()\nobj.dataclass = 1",    # an attribute of an unrelated object
+    "self_like = []\nself_like.append(1)",  # no attribute store at all
+])
+def test_unrelated_attribute_assignment_keeps_trust(patch):
+    source = f"import dataclasses\n{patch}\n\n@dataclasses.dataclass\nclass Registry:\n    x: int = 0\n"
+    _, dynamic = _dynamic(source)
+    assert dynamic == []
