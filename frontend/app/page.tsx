@@ -29,6 +29,14 @@ export default function Home() {
   const [activeTab, setActiveTab] = useState<"chart" | "structure">("chart");
   const [isLoading, setIsLoading] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
+  // The exact pair from one analysis: the response, the source it was
+  // produced from, and the timestamp captured once at completion. The
+  // report modal exports this snapshot, never the live editor text.
+  const [analysisSnapshot, setAnalysisSnapshot] = useState<{
+    result: AnalyzeResponse;
+    code: string;
+    generatedAt: string;
+  } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isReportOpen, setIsReportOpen] = useState(false);
@@ -69,6 +77,11 @@ export default function Home() {
     try {
       const res = await analyzeCode(code);
       setAnalysisResult(res);
+      setAnalysisSnapshot({
+        result: res,
+        code,
+        generatedAt: new Date().toISOString(),
+      });
       if (!res.success && res.error) {
         setErrorMessage(
           `Syntax Error on Line ${res.error.line}, Column ${res.error.column}: ${res.error.message}`
@@ -85,6 +98,7 @@ export default function Home() {
   const handleReset = () => {
     setCode("");
     setAnalysisResult(null);
+    setAnalysisSnapshot(null);
     setErrorMessage(null);
   };
 
@@ -99,7 +113,7 @@ export default function Home() {
       const detail = await getHistoryDetail(submissionId);
       setCode(detail.code);
       // Construct analyze response from history detail
-      setAnalysisResult({
+      const restoredResult: AnalyzeResponse = {
         success: true,
         time_complexity: detail.time_complexity,
         space_complexity: detail.space_complexity,
@@ -117,6 +131,12 @@ export default function Home() {
         analysis_complete: null,
         analysis_status: "LEGACY_RECORD",
         submission_id: detail.submission_id,
+      };
+      setAnalysisResult(restoredResult);
+      setAnalysisSnapshot({
+        result: restoredResult,
+        code: detail.code,
+        generatedAt: detail.created_at,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Unknown error";
@@ -335,12 +355,13 @@ export default function Home() {
       />
 
       {/* Export Report Modal */}
-      {analysisResult && (
+      {analysisSnapshot && (
         <ReportModal
           isOpen={isReportOpen}
           onClose={() => setIsReportOpen(false)}
-          result={analysisResult}
-          code={code}
+          result={analysisSnapshot.result}
+          code={analysisSnapshot.code}
+          generatedAt={analysisSnapshot.generatedAt}
         />
       )}
     </div>
