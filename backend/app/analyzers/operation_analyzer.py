@@ -134,6 +134,113 @@ def _scope_body(node: ast.AST) -> Tuple[List[ast.AST], str]:
     return [node], "function"
 
 
+def _is_collection_literal_or_comp(node: ast.AST) -> bool:
+    """Return True when ``node`` is a collection literal or a comprehension.
+
+    Literals are List/Tuple/Set/Dict displays; comprehensions are
+    ListComp/SetComp/DictComp. A Name, Attribute or Call is not a collection
+    even when it happens to evaluate to one at runtime.
+    """
+    return isinstance(
+        node,
+        (ast.List, ast.Tuple, ast.Set, ast.Dict, ast.ListComp, ast.SetComp, ast.DictComp),
+    )
+
+
+def _is_constant_int(node: ast.AST) -> bool:
+    """Return True when ``node`` is an integer literal (not a bool).
+
+    Any integer literal is a compile-time constant, so a collection scaled
+    by one allocates a fixed number of elements, independent of the input.
+    """
+    return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
+
+
+def _is_nonempty_collection_operand(node: ast.AST) -> bool:
+    """Return True when ``node`` is a non-empty collection usable as a
+    multiplication operand.
+
+    A literal is non-empty when it holds at least one element; a string or
+    bytes literal is non-empty when its value is not empty. A comprehension
+    is a collection whose size is only known at runtime, so it counts as a
+    collection operand here. An empty literal (``[]``) does not count:
+    ``[[]] * n`` only aliases one shared inner list, so it is O(n).
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value) > 0
+    if not _is_collection_literal_or_comp(node):
+        return False
+    if isinstance(node, ast.Dict):
+        return len(node.keys) > 0
+    if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        return True
+    return len(node.elts) > 0
+
+
+def _is_constant_sized_iter(node: ast.AST) -> bool:
+    """Return True when iterating ``node`` runs a provably constant number
+    of times.
+
+    ``range`` with only integer-literal arguments, a collection literal
+    (fixed element count) and a string/bytes literal (fixed length) are
+    constant-sized. Anything else (a Name, a Call, an Attribute, a
+    Subscript, ...) may depend on the input, so it is not provably constant.
+    """
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
+        return all(_is_constant_int(arg) for arg in node.args)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return True
+    return False
+
+
+def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
+    """Return True when evaluating ``elt`` once per outer iteration allocates
+    non-constant, input-sized space.
+
+    This is the matrix test for a comprehension element: it is True only when
+    each outer iteration allocates a collection whose size grows with the
+    input, so the whole comprehension allocates O(n²). Scalar values,
+    constant-sized collections and calls with an unknown return type are
+    not dynamic here (a call is conservatively O(n) for the outer
+    comprehension, never a matrix). No ``ast.walk`` is used and the check
+    never descends into Call arguments, Attribute or Name nodes.
+    """
+    # Walrus: the allocated value is the wrapped expression.
+    if isinstance(elt, ast.NamedExpr):
+        return _has_dynamic_inner_allocation(elt.value)
+    # Conditional: dynamic when either branch is dynamic.
+    if isinstance(elt, ast.IfExp):
+        return _has_dynamic_inner_allocation(elt.body) or _has_dynamic_inner_allocation(elt.orelse)
+    # A nested comprehension is dynamic unless every generator iterates a
+    # provably constant-sized collection (e.g. range(<int_const>)).
+    if isinstance(elt, (ast.ListComp, ast.SetComp, ast.DictComp)):
+        return not all(_is_constant_sized_iter(gen.iter) for gen in elt.generators)
+    # A collection literal is dynamic only when one of its elements is.
+    if isinstance(elt, (ast.List, ast.Tuple, ast.Set)):
+        return any(_has_dynamic_inner_allocation(element) for element in elt.elts)
+    if isinstance(elt, ast.Dict):
+        return any(
+            _has_dynamic_inner_allocation(key) for key in elt.keys if key is not None
+        ) or any(_has_dynamic_inner_allocation(value) for value in elt.values)
+    # Scalar multiplication is a matrix only when a non-empty collection (or
+    # string) is scaled by a non-constant factor: [0] * n is O(n²) per
+    # iteration, [0] * 3 is a fixed size, and value * 2 is a scalar.
+    if isinstance(elt, ast.BinOp) and isinstance(elt.op, ast.Mult):
+        for collection, other in ((elt.left, elt.right), (elt.right, elt.left)):
+            if _is_nonempty_collection_operand(collection) and not _is_constant_int(other):
+                return True
+        return False
+    # A slice is a variable-sized copy.
+    if isinstance(elt, ast.Subscript) and isinstance(elt.slice, ast.Slice):
+        return True
+    # Calls, names, attributes, constants, scalar BinOps and generator
+    # expressions allocate at most O(1) per iteration (a generator is a lazy
+    # frame), so they are not a matrix.
+    return False
+
+
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
@@ -243,14 +350,13 @@ class OperationAnalyzer:
         return merged
 
     def _inspect_allocations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes):
-        """Detects data structure creations like [0]*n or [[0]*n for _ in range(n)]."""
+        """Detects data structure creations like [0]*n, [[0]*n for _ in range(n)] and set/dict comprehensions."""
         for node in walk(body):
-            if isinstance(node, ast.ListComp):
-                is_matrix = False
-                if isinstance(node.elt, ast.BinOp) and isinstance(node.elt.op, ast.Mult):
-                    is_matrix = True
-                elif isinstance(node.elt, ast.ListComp):
-                    is_matrix = True
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                # For a dict comprehension the value decides the per-entry
+                # size; for list/set comprehensions it is the element.
+                elt = node.value if isinstance(node, ast.DictComp) else node.elt
+                is_matrix = _has_dynamic_inner_allocation(elt)
 
                 if is_matrix:
                     report.detected_allocations.append({
@@ -265,15 +371,21 @@ class OperationAnalyzer:
                     )
                 else:
                     if report.space_complexity_from_allocations != "O(n²)":
+                        if isinstance(node, ast.SetComp):
+                            comp_kind = "Set"
+                        elif isinstance(node, ast.DictComp):
+                            comp_kind = "Dict"
+                        else:
+                            comp_kind = "List"
                         report.detected_allocations.append({
-                            "type": "1D List Comprehension",
+                            "type": f"1D {comp_kind} Comprehension",
                             "complexity": "O(n)",
                             "line": getattr(node, "lineno", 0),
-                            "snippet": "List comprehension allocation"
+                            "snippet": f"{comp_kind} comprehension allocation"
                         })
                         report.space_complexity_from_allocations = "O(n)"
                         report.space_reasoning.append(
-                            "List comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
+                            f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
                         )
 
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):

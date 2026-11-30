@@ -2293,3 +2293,209 @@ def test_126_factorial_and_exponential_with_independent_poly_multiplier_pareto()
     assert dom_fwd.big_o in expected
     assert dom_rev.big_o in expected
     assert dom_fwd.big_o == dom_rev.big_o
+
+
+# ======================================================================
+# 18. SCALAR MULTIPLICATION IN COMPREHENSIONS VS MATRIX ALLOCATION (Tests 127 - 138)
+# ======================================================================
+
+
+def test_127_scalar_multiplication_in_comprehension_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 127: Issue #36 - Scalar multiplication in a comprehension allocates a
+    1-D list: [value * 2 for value in values] is O(n) space and O(n) time, not a matrix.
+    """
+    code = """
+def scale_values(values):
+    return [value * 2 for value in values]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_128_matrix_comprehension_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 128: Issue #36 - [[0] * n for _ in range(n)] allocates a 2-D matrix:
+    O(n²) space and O(n²) time.
+    """
+    code = """
+def make_matrix(n):
+    return [[0] * n for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_129_nested_comprehension_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 129: Issue #36 - [[0 for _ in range(n)] for _ in range(n)] allocates a
+    2-D matrix: O(n²) space and O(n²) time.
+    """
+    code = """
+def nested_comp(n):
+    return [[0 for _ in range(n)] for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_130_scaled_matrix_rows_are_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 130: Issue #36 - [[v * 2 for v in row] for row in matrix] allocates a
+    new matrix: O(n²) space and O(n²) time.
+    """
+    code = """
+def scaled_rows(matrix):
+    return [[v * 2 for v in row] for row in matrix]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_131_constant_sized_inner_collection_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 131: Issue #36 - A constant-sized inner collection allocates O(n)
+    total: [[x] for x in values] and [[0] * 3 for _ in range(n)] are O(n) space
+    and O(n) time.
+    """
+    code = """
+def const_inner(values):
+    return [[x] for x in values]
+
+
+def const_mult_inner(n):
+    return [[0] * 3 for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["const_inner"]["space_complexity"] == "O(n)"
+    assert fa["const_mult_inner"]["space_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_132_list_multiplication_by_variable_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 132: Issue #36 - [0] * n allocates a 1-D array: O(n) space and O(n) time.
+    """
+    code = """
+def list_mult_n(n):
+    return [0] * n
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_133_scalar_arithmetic_variants_are_linear(analyzer: ComplexityAnalyzer):
+    """Test 133: Issue #36 - Scalar arithmetic in a comprehension is 1-D: [v + 1 ...],
+    [v - 1 ...], [v / 2 ...] and [(y := v * 2) ...] are O(n) space and O(n) time.
+    """
+    code = """
+def add_one(values):
+    return [v + 1 for v in values]
+
+
+def sub_one(values):
+    return [v - 1 for v in values]
+
+
+def halve(values):
+    return [v / 2 for v in values]
+
+
+def walrus(values):
+    return [(y := v * 2) for v in values]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_134_set_and_dict_comprehensions_are_linear(analyzer: ComplexityAnalyzer):
+    """Test 134: Issue #36 - Set and dict comprehensions with scalar elements are
+    1-D: {v * 2 for v in values} and {i: v * 2 for i, v in enumerate(values)} are
+    O(n) space and O(n) time, not matrices.
+    """
+    code = """
+def set_comp(values):
+    return {v * 2 for v in values}
+
+
+def dict_comp(values):
+    return {i: v * 2 for i, v in enumerate(values)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_135_dict_comprehension_with_variable_sized_value_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 135: Issue #36 - A dict comprehension whose value is a variable-sized
+    collection allocates a 2-D structure: {i: [0] * n ...} is O(n²) space and O(n²) time.
+    """
+    code = """
+def dict_of_rows(matrix, n):
+    return {i: [0] * n for i, row in enumerate(matrix)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_136_generator_expression_is_lazy(analyzer: ComplexityAnalyzer):
+    """Test 136: Issue #36 - A generator expression is a lazy frame, not an eager
+    list: (x * 2 for x in values) is O(1) space and O(1) time, not a matrix.
+    """
+    code = """
+def genexp(values):
+    return (x * 2 for x in values)
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(1)"
+    assert res.time_complexity == "O(1)"
+
+
+def test_137_unknown_call_result_is_not_assumed_matrix(analyzer: ComplexityAnalyzer):
+    """Test 137: Issue #36 - A call result is of unknown type, so [make_row(r) ...]
+    is conservatively O(n) space; the analyzer does not assume a matrix. The time
+    is honestly Unknown because the call target is unresolved.
+    """
+    code = """
+def call_rows(rows):
+    return [make_row(r) for r in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    # The call target is unresolved, so the analyzer reports the time as
+    # Unknown instead of inventing a cost; what matters here is that no
+    # O(n²) matrix promotion happens.
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_138_scalar_multiplication_commutes(analyzer: ComplexityAnalyzer):
+    """Test 138: Issue #36 - Metamorphic: swapping the operands of a scalar
+    multiplication does not change the classification: [v * 2 ...] and [2 * v ...]
+    are both O(n) space and O(n) time.
+    """
+    code_a = """
+def scale_a(values):
+    return [v * 2 for v in values]
+    """
+    code_b = """
+def scale_b(values):
+    return [2 * v for v in values]
+    """
+    res_a = analyzer.analyze(ast.parse(code_a))
+    res_b = analyzer.analyze(ast.parse(code_b))
+    assert res_a.space_complexity == res_b.space_complexity == "O(n)"
+    assert res_a.time_complexity == res_b.time_complexity == "O(n)"
