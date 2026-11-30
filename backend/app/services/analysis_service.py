@@ -59,6 +59,27 @@ class AnalysisService:
             db.add(submission)
             db.flush()
 
+            comparison_snapshot = {
+                "schema_version": "1.0.0",
+                "headline": {
+                    "time_complexity": response.time_complexity,
+                    "tight_bound": response.tight_bound,
+                    "space_complexity": response.space_complexity,
+                    "confidence": response.confidence,
+                    "analysis_status": response.analysis_status,
+                    "analysis_complete": response.analysis_complete,
+                    "cost_model_complete": response.cost_model_complete,
+                },
+                "statistics": response.statistics.model_dump(),
+                "detected_patterns": response.detected_patterns,
+                "unresolved_costs": [u.model_dump() for u in response.unresolved_costs] if response.unresolved_costs else [],
+                "unresolved_calls": response.unresolved_calls or [],
+                "space_breakdown": response.space_breakdown.model_dump() if response.space_breakdown else None,
+                "recurrence": response.recurrence.model_dump() if response.recurrence else None,
+                "scope_metrics": [s.model_dump() for s in response.scope_metrics] if response.scope_metrics else [],
+                "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
+            }
+
             result_record = AnalysisResult(
                 submission_id=submission.id,
                 time_complexity=response.time_complexity,
@@ -70,6 +91,7 @@ class AnalysisService:
                 graph_data=response.graph.model_dump(),
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
+                comparison_snapshot=comparison_snapshot,
             )
             db.add(result_record)
             db.commit()

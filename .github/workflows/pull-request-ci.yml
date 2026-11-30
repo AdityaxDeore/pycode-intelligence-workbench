@@ -121,11 +121,24 @@ jobs:
                       """
                   ).fetchall()
               }
+              col_info = connection.execute(
+                  """
+                  SELECT data_type, is_nullable
+                  FROM information_schema.columns
+                  WHERE table_schema = 'public'
+                    AND table_name = 'analysis_results'
+                    AND column_name = 'comparison_snapshot'
+                  """
+              ).fetchone()
 
-          assert revision == "c79742664bb5", revision
+          assert revision == "d8912ef54321", revision
           assert expected_tables <= tables, expected_tables - tables
+          assert col_info is not None, "comparison_snapshot column missing from analysis_results"
+          assert col_info[0] == "json", f"Expected comparison_snapshot data_type 'json', got {col_info[0]}"
+          assert col_info[1] == "YES", f"Expected comparison_snapshot is_nullable 'YES', got {col_info[1]}"
           print(f"Alembic revision: {revision}")
           print(f"Verified application tables: {', '.join(sorted(expected_tables))}")
+          print(f"Verified analysis_results.comparison_snapshot (type={col_info[0]}, nullable={col_info[1]})")
           PY
 
   frontend-check:

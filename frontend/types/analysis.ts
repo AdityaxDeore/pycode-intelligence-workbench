@@ -262,4 +262,86 @@ export interface HistoryDetail extends HistoryItem {
   graph_data: TheoreticalGraphData;
   detected_patterns: string[];
   optimization_suggestions: string[];
+  comparison_snapshot?: Record<string, unknown> | null;
 }
+
+export interface MetricDiff<T = unknown> {
+  base_value?: T | null;
+  target_value?: T | null;
+  status: "IDENTICAL" | "CHANGED" | "UNAVAILABLE";
+  delta?: number | null;
+  percentage_change?: number | null;
+}
+
+export interface HeadlineDiff {
+  time_complexity: MetricDiff<string>;
+  tight_bound: MetricDiff<string>;
+  space_complexity: MetricDiff<string>;
+  auxiliary_space?: MetricDiff<string>;
+  confidence: MetricDiff<string>;
+  analysis_status: MetricDiff<string>;
+  analysis_complete: MetricDiff<boolean>;
+  recurrence?: MetricDiff<string>;
+}
+
+export interface ScopeMetricDiff {
+  canonical_id: string;
+  scope_name: string;
+  scope_type: string;
+  status: "IDENTICAL" | "CHANGED" | "ADDED" | "REMOVED" | "UNAVAILABLE";
+  line_number: MetricDiff<number>;
+  cyclomatic_complexity: MetricDiff<number>;
+  halstead_volume: MetricDiff<number>;
+  halstead_effort: MetricDiff<number>;
+  ast_depth: MetricDiff<number>;
+  control_nesting_depth: MetricDiff<number>;
+}
+
+export interface UnresolvedItemRecord {
+  operation?: string;
+  callee_name?: string;
+  caller_id?: string;
+  context?: string;
+  line?: number | null;
+  lineno?: number | null;
+  loop_depth?: number | null;
+  reason?: string | null;
+  is_awaited?: boolean;
+}
+
+export interface UnresolvedInventoryDiff {
+  base_count?: number | null;
+  target_count?: number | null;
+  delta?: number | null;
+  status: "IDENTICAL" | "CHANGED" | "UNAVAILABLE" | string;
+  added: UnresolvedItemRecord[];
+  removed: UnresolvedItemRecord[];
+  retained: UnresolvedItemRecord[];
+}
+
+export interface HistoryComparisonResponse {
+  base_id: string;
+  base_title: string;
+  base_created_at: string;
+  base_schema_version?: string | null;
+  base_is_legacy: boolean;
+
+  target_id: string;
+  target_title: string;
+  target_created_at: string;
+  target_schema_version?: string | null;
+  target_is_legacy: boolean;
+
+  schema_compatible: boolean;
+  headline: HeadlineDiff;
+  statistics: Record<string, MetricDiff<number | string | boolean | string[]>>;
+  patterns_added: string[];
+  patterns_removed: string[];
+  patterns_retained: string[];
+  unresolved_costs_diff: UnresolvedInventoryDiff;
+  unresolved_calls_diff?: UnresolvedInventoryDiff;
+  scope_metrics: ScopeMetricDiff[];
+  project_metrics?: Record<string, MetricDiff<number>> | null;
+  disclaimer: string;
+}
+
