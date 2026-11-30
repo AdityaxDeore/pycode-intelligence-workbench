@@ -51,6 +51,32 @@ def iter_scope_nodes(statements: List[ast.stmt]) -> Iterator[ast.AST]:
         stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
+# Decorators whose application to a function/method is understood (cost O(1)).
+SAFE_FUNCTION_DECORATORS = frozenset({"staticmethod", "classmethod", "property", "cache", "lru_cache"})
+# Standard-library class decorators whose class-definition work is bounded by
+# the class's own (constant-size) body; applying them is treated as O(1).
+SAFE_CLASS_DECORATORS = frozenset({"dataclass", "total_ordering", "unique", "final", "runtime_checkable"})
+# Metaclasses whose class creation does not run user code.
+KNOWN_METACLASSES = frozenset({"type", "ABCMeta"})
+
+
+def _decorator_name(dec: ast.AST) -> str:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return ""
+
+
+def _base_name(expr: ast.AST) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ""
+
+
 # Built-ins / list methods that call a ``key=`` callback while they run.
 IMMEDIATE_KEY_CALLBACK_FUNCTIONS = frozenset({"sorted", "min", "max"})
 IMMEDIATE_KEY_CALLBACK_METHODS = frozenset({"sort"})
@@ -304,6 +330,11 @@ class FunctionIndex:
                             executable_stmts.append(ast.Expr(value=ann))
                 continue
             if isinstance(stmt, ast.ClassDef):
+                # The class statement runs its decorators, bases, keywords and
+                # body when the module executes it (method bodies stay
+                # deferred); whether that is meaningful work is decided once
+                # the callables are indexed (step 3b).
+                executable_stmts.append(stmt)
                 continue
             executable_stmts.append(stmt)
             # Check if this statement is meaningful execution (loops, calls, expressions)
@@ -328,6 +359,65 @@ class FunctionIndex:
 
         # 5. Detect local variables and shadowed function names
         self._detect_locals_and_shadowing()
+
+        # 6. A class statement is module execution when defining the class
+        #    does work beyond binding names (calls, loops, comprehensions or
+        #    class-creation hooks).
+        for stmt in self.module_statements:
+            if isinstance(stmt, ast.ClassDef) and self.class_definition_has_work(stmt):
+                self.has_executable_module_code = True
+
+    def class_definition_effects(self, cls: ast.ClassDef) -> List[Tuple[int, str]]:
+        """Class-creation behaviour that runs code whose cost is not modelled.
+
+        Returns ``(line, description)`` pairs for: decorators other than the
+        known standard-library ones (the decorator is called with the class),
+        a custom ``metaclass=`` and an ``__init_subclass__`` defined in this
+        source on a directly named base class.
+        """
+        effects: List[Tuple[int, str]] = []
+        for dec in cls.decorator_list:
+            name = _decorator_name(dec)
+            if name not in SAFE_CLASS_DECORATORS:
+                label = name or ast.unparse(dec)
+                effects.append((dec.lineno, f"class decorator '{label}' is applied to class '{cls.name}' when it is defined"))
+        for kw in cls.keywords:
+            if kw.arg == "metaclass" and _base_name(kw.value) not in KNOWN_METACLASSES:
+                effects.append((
+                    kw.value.lineno,
+                    f"metaclass '{ast.unparse(kw.value)}' of class '{cls.name}' runs custom class-creation code",
+                ))
+        base_names = {_base_name(b) for b in cls.bases} - {""}
+        for func in self.functions.values():
+            parent = func.parent_scope_id or ""
+            if func.name != "__init_subclass__" or not parent.startswith("class:"):
+                continue
+            owner = parent[len("class:"):].split("@")[0].rsplit(".", 1)[-1]
+            if owner in base_names:
+                effects.append((cls.lineno, f"'{owner}.__init_subclass__' runs when subclass '{cls.name}' is defined"))
+        return effects
+
+    def class_definition_has_work(self, cls: ast.ClassDef) -> bool:
+        """Whether executing ``class`` does more than bind names.
+
+        Known-safe decorators (``@staticmethod``, ``@dataclass``, ...) do not
+        count; method bodies are deferred and never count.
+        """
+        ignored: Set[int] = set()
+        for node in iter_execution_nodes([cls], scope="module", eager_annotations=self.eager_annotations):
+            if id(node) in ignored:
+                continue
+            if isinstance(node, ast.ClassDef) and self.class_definition_effects(node):
+                return True  # also nested classes, which run with this body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                safe = SAFE_CLASS_DECORATORS if isinstance(node, ast.ClassDef) else SAFE_FUNCTION_DECORATORS
+                for dec in node.decorator_list:
+                    if _decorator_name(dec) in safe:
+                        ignored.update(id(n) for n in ast.walk(dec))
+            elif isinstance(node, (ast.Call, ast.For, ast.AsyncFor, ast.While,
+                                   ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return True
+        return False
 
     def _is_meaningful_execution(self, stmt: ast.stmt) -> bool:
         """Determines whether a module-level statement represents actual execution vs trivial docstrings/imports."""

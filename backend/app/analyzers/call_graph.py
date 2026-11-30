@@ -1,6 +1,13 @@
 import ast
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
-from app.analyzers.function_index import FunctionIndex, FunctionInfo, _function_annotations, _immediately_invoked_lambdas
+from app.analyzers.function_index import (
+    FunctionIndex,
+    FunctionInfo,
+    SAFE_CLASS_DECORATORS,
+    _decorator_name,
+    _function_annotations,
+    _immediately_invoked_lambdas,
+)
 
 BUILTIN_CONTAINER_METHODS: Set[str] = {
     "append", "extend", "pop", "insert", "remove", "clear",
@@ -102,6 +109,10 @@ class CallGraph:
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.unresolved_calls: List[CallSite] = []
+        # Class-creation behaviour (custom metaclass, class decorator,
+        # __init_subclass__) whose cost is not modelled, per executing scope:
+        # {"caller_id", "line", "class_name", "reason"}.
+        self.dynamic_class_definitions: List[Dict[str, Any]] = []
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
         self.func_to_scc: Dict[str, int] = {}
@@ -133,6 +144,8 @@ class CallGraph:
         # lambda bodies are deferred and their calls are not this scope's.
         immediate_lambdas: Set[int] = set()
         parent_stack: List[ast.AST] = []
+        # Depth of class bodies being walked: their variable annotations run.
+        class_depth = [0]
 
         caller_info = self.index.functions.get(caller_id)
         caller_params = set(caller_info.parameters) if caller_info else set()
@@ -248,8 +261,31 @@ class CallGraph:
                         self.visit(ann)
                 # Async function body is deferred, so do not visit node.body here
 
+            # A class statement runs its decorators, bases, keywords and body
+            # in the enclosing scope when it executes. Methods defined in the
+            # body are handled by visit_FunctionDef (definition-time parts only).
             def visit_ClassDef(self, node: ast.ClassDef):
-                pass
+                for dec in node.decorator_list:
+                    if _decorator_name(dec) not in SAFE_CLASS_DECORATORS:
+                        self.visit(dec)
+                for base in node.bases:
+                    self.visit(base)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+                class_depth[0] += 1
+                try:
+                    for stmt in node.body:
+                        self.visit(stmt)
+                finally:
+                    class_depth[0] -= 1
+                for line, reason in self.outer.index.class_definition_effects(node):
+                    self.outer.dynamic_class_definitions.append({
+                        "caller_id": caller_id,
+                        "line": line,
+                        "class_name": node.name,
+                        "loop_depth": len(loop_stack),
+                        "reason": reason,
+                    })
 
             def visit_Lambda(self, node: ast.Lambda):
                 # Defaults run when the lambda is created; the body only when
@@ -262,9 +298,9 @@ class CallGraph:
 
             def visit_AnnAssign(self, node: ast.AnnAssign):
                 self.visit(node.target)
-                # Local variable annotations never run; module-level ones run
-                # unless annotations are postponed.
-                if caller_id == "<module>" and self.outer.index.eager_annotations:
+                # Local variable annotations never run; module- and class-level
+                # ones run unless annotations are postponed.
+                if (caller_id == "<module>" or class_depth[0]) and self.outer.index.eager_annotations:
                     self.visit(node.annotation)
                 if node.value is not None:
                     self.visit(node.value)
