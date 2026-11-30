@@ -133,7 +133,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               events,
               assignee: opMeta.assignee,
               operationMetadata: opMeta,
-              maxCorrelationSkewMs: 120000
+              maxCorrelationSkewMs: 120000,
+              allowedActors: [TRUSTED_BOT_LOGIN, opMeta.assignee]
             });
 
             if (!provenance.verified) {
@@ -294,7 +295,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         events,
         assignee: currentAssignee,
         metadataList: assignmentRecords,
-        maxCorrelationSkewMs: 120000
+        maxCorrelationSkewMs: 120000,
+        allowedActors: [TRUSTED_BOT_LOGIN, currentAssignee]
       });
 
       if (!provenance.verified) {
@@ -454,7 +456,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         events: preRemovalEvents,
         assignee: currentAssignee,
         metadataList: assignmentRecords,
-        maxCorrelationSkewMs: 120000
+        maxCorrelationSkewMs: 120000,
+        allowedActors: [TRUSTED_BOT_LOGIN, currentAssignee]
       });
 
       if (!preRemovalProvenance.verified) {

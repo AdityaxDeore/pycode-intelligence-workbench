@@ -74,6 +74,9 @@ class LoopInfo:
             max_child_class = ComplexityClass.dominant_of(max_child_class, ch_class)
 
         first_child = self.children[0]
+        if base_class.category in ("unknown", "unsupported"):
+            return base_class
+
         if first_child.is_dependent_on_outer:
             if first_child.dependent_degree == 2.0:
                 return ComplexityClass.polynomial(3.0)
@@ -108,31 +111,100 @@ class LoopAnalyzer:
         skip_nested_functions: bool = False,
     ):
         for child in ast.iter_child_nodes(node):
-            if skip_nested_functions and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                continue
+            self._process_node(child, current_parent, current_depth, outer_vars, skip_nested_functions)
 
-            if isinstance(child, ast.For):
-                loop_info = self._analyze_for_loop(child, current_parent, current_depth, outer_vars)
-                if current_parent is not None:
-                    current_parent.children.append(loop_info)
-                else:
-                    self.loops.append(loop_info)
+    def _process_node(
+        self,
+        node: ast.AST,
+        current_parent: Optional[LoopInfo],
+        current_depth: int,
+        outer_vars: List[str],
+        skip_nested_functions: bool = False,
+    ):
+        if skip_nested_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
 
-                new_outer = list(outer_vars)
-                if loop_info.variable:
-                    new_outer.append(loop_info.variable)
-
-                self._traverse(child, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
-
-            elif isinstance(child, ast.While):
-                loop_info = self._analyze_while_loop(child, current_parent, current_depth)
-                if current_parent is not None:
-                    current_parent.children.append(loop_info)
-                else:
-                    self.loops.append(loop_info)
-                self._traverse(child, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+        if isinstance(node, ast.For):
+            loop_info = self._analyze_for_loop(node, current_parent, current_depth, outer_vars)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
             else:
-                self._traverse(child, current_parent, current_depth, outer_vars, skip_nested_functions=skip_nested_functions)
+                self.loops.append(loop_info)
+
+            new_outer = list(outer_vars)
+            if loop_info.variable:
+                new_outer.append(loop_info.variable)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        elif isinstance(node, ast.AsyncFor):
+            loop_info = self._analyze_async_for_loop(node, current_parent, current_depth, outer_vars)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
+            else:
+                self.loops.append(loop_info)
+
+            new_outer = list(outer_vars)
+            if loop_info.variable:
+                new_outer.append(loop_info.variable)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=new_outer, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        elif isinstance(node, ast.While):
+            loop_info = self._analyze_while_loop(node, current_parent, current_depth)
+            if current_parent is not None:
+                current_parent.children.append(loop_info)
+            else:
+                self.loops.append(loop_info)
+
+            for stmt in node.body:
+                self._process_node(stmt, current_parent=loop_info, current_depth=current_depth + 1, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+            for stmt in node.orelse:
+                self._process_node(stmt, current_parent=current_parent, current_depth=current_depth, outer_vars=outer_vars, skip_nested_functions=skip_nested_functions)
+
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._process_node(child, current_parent, current_depth, outer_vars, skip_nested_functions)
+
+    def _analyze_async_for_loop(
+        self,
+        node: ast.AsyncFor,
+        parent: Optional[LoopInfo],
+        depth: int,
+        outer_vars: List[str]
+    ) -> LoopInfo:
+        loop_id = self._get_next_id()
+        lineno = getattr(node, "lineno", 0)
+        var_name = self._get_target_name(node.target)
+        iterable_str = ast.unparse(node.iter) if hasattr(ast, "unparse") else "iterable"
+
+        has_break = any(isinstance(c, ast.Break) for c in ast.walk(node))
+
+        bound_symbol = "unknown"
+        complexity_class = "Unknown"
+        reasoning = f"Asynchronous iteration over '{iterable_str}' with statically unbounded cardinality."
+
+        return LoopInfo(
+            loop_id=loop_id,
+            loop_type="async_for",
+            lineno=lineno,
+            depth=depth,
+            parent_id=parent.loop_id if parent else None,
+            variable=var_name,
+            iterable_str=iterable_str,
+            bound_symbol=bound_symbol,
+            complexity_class=complexity_class,
+            reasoning=reasoning,
+            is_dependent_on_outer=False,
+            dependent_degree=1.0,
+            has_break=has_break,
+        )
 
     def _analyze_for_loop(
         self,

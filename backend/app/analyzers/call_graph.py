@@ -31,6 +31,7 @@ class CallSite:
         is_awaited: bool = False,
         is_consumed_generator: bool = False,
         is_builtin: bool = False,
+        is_in_async_loop: bool = False,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -48,6 +49,7 @@ class CallSite:
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
         self.is_builtin = is_builtin
+        self.is_in_async_loop = is_in_async_loop
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -65,6 +67,7 @@ class CallSite:
             "is_awaited": self.is_awaited,
             "is_consumed_generator": self.is_consumed_generator,
             "is_builtin": self.is_builtin,
+            "is_in_async_loop": self.is_in_async_loop,
         }
 
 
@@ -146,14 +149,33 @@ class CallGraph:
                     parent_stack.pop()
 
             def visit_For(self, node: ast.For):
+                self.visit(node.iter)
+                self.visit(node.target)
                 loop_stack.append(node)
-                self.generic_visit(node)
+                for stmt in node.body:
+                    self.visit(stmt)
                 loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
+
+            def visit_AsyncFor(self, node: ast.AsyncFor):
+                self.visit(node.iter)
+                self.visit(node.target)
+                loop_stack.append(node)
+                for stmt in node.body:
+                    self.visit(stmt)
+                loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
 
             def visit_While(self, node: ast.While):
                 loop_stack.append(node)
-                self.generic_visit(node)
+                self.visit(node.test)
+                for stmt in node.body:
+                    self.visit(stmt)
                 loop_stack.pop()
+                for stmt in node.orelse:
+                    self.visit(stmt)
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
                 pushed = 0
@@ -286,13 +308,18 @@ class CallGraph:
                 is_in_iter_header = False
                 if loop_stack:
                     innermost = loop_stack[-1]
-                    if isinstance(innermost, (ast.For, ast.comprehension)):
+                    if isinstance(innermost, (ast.For, ast.AsyncFor, ast.comprehension)):
                         if innermost.iter is node or any(n is node for n in ast.walk(innermost.iter)):
                             is_in_iter_header = True
 
                 effective_loop_stack = loop_stack[:-1] if is_in_iter_header else loop_stack
                 is_in_loop = len(effective_loop_stack) > 0
                 loop_depth = len(effective_loop_stack)
+                is_in_async_loop = any(
+                    isinstance(l, ast.AsyncFor)
+                    or (isinstance(l, ast.comprehension) and getattr(l, "is_async", 0) == 1)
+                    for l in effective_loop_stack
+                )
                 enclosing_loop_id = (
                     f"loop@{getattr(effective_loop_stack[-1], 'lineno', node.lineno)}"
                     if effective_loop_stack
@@ -303,7 +330,7 @@ class CallGraph:
                 active_loop_vars: Set[str] = set()
                 enclosing_loop_bound_vars: Set[str] = set()
                 for loop in effective_loop_stack:
-                    if isinstance(loop, (ast.For, ast.comprehension)):
+                    if isinstance(loop, (ast.For, ast.AsyncFor, ast.comprehension)):
                         if isinstance(loop.target, ast.Name):
                             active_loop_vars.add(loop.target.id)
                         elif isinstance(loop.target, ast.Tuple):
@@ -332,7 +359,7 @@ class CallGraph:
                 is_consumed = False
                 if len(parent_stack) >= 2:
                     direct_p = parent_stack[-2]
-                    if isinstance(direct_p, ast.For) and direct_p.iter is node:
+                    if isinstance(direct_p, (ast.For, ast.AsyncFor)) and direct_p.iter is node:
                         is_consumed = True
                     elif isinstance(direct_p, ast.Call) and isinstance(direct_p.func, ast.Name):
                         if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "sorted", "enumerate", "zip"):
@@ -368,6 +395,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=is_consumed,
                         is_builtin=False,
+                        is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     self.outer.adj_list.setdefault(caller_id, set()).add(callee_id)
@@ -391,6 +419,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=is_consumed,
                         is_builtin=is_builtin,
+                        is_in_async_loop=is_in_async_loop,
                     )
                     self.outer.call_sites.append(site)
                     # Only register true unresolved external calls without cost models
