@@ -3,8 +3,8 @@ from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 from app.analyzers.function_index import (
     FunctionIndex,
     FunctionInfo,
-    SAFE_CLASS_DECORATORS,
-    _decorator_name,
+    TRUSTED_CLASS_DECORATORS,
+    TRUSTED_FUNCTION_DECORATORS,
     _function_annotations,
     _immediately_invoked_lambdas,
 )
@@ -220,19 +220,11 @@ class CallGraph:
 
             # Decorator expressions and default argument expressions evaluate at definition time in the enclosing scope
             def visit_FunctionDef(self, node: ast.FunctionDef):
+                # A trusted decorator's application is understood; its
+                # arguments still run. Other decorators run as written.
                 for dec in node.decorator_list:
-                    dec_name = ""
-                    if isinstance(dec, ast.Name):
-                        dec_name = dec.id
-                    elif isinstance(dec, ast.Attribute):
-                        dec_name = dec.attr
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            dec_name = dec.func.id
-                        elif isinstance(dec.func, ast.Attribute):
-                            dec_name = dec.func.attr
-                    if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
-                        self.visit(dec)
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_FUNCTION_DECORATORS):
+                        self.visit(part)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
                 if self.outer.index.eager_annotations:
@@ -241,19 +233,11 @@ class CallGraph:
                 # Function body is deferred, so do not visit node.body here
 
             def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+                # A trusted decorator's application is understood; its
+                # arguments still run. Other decorators run as written.
                 for dec in node.decorator_list:
-                    dec_name = ""
-                    if isinstance(dec, ast.Name):
-                        dec_name = dec.id
-                    elif isinstance(dec, ast.Attribute):
-                        dec_name = dec.attr
-                    elif isinstance(dec, ast.Call):
-                        if isinstance(dec.func, ast.Name):
-                            dec_name = dec.func.id
-                        elif isinstance(dec.func, ast.Attribute):
-                            dec_name = dec.func.attr
-                    if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
-                        self.visit(dec)
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_FUNCTION_DECORATORS):
+                        self.visit(part)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
                 if self.outer.index.eager_annotations:
@@ -266,8 +250,8 @@ class CallGraph:
             # body are handled by visit_FunctionDef (definition-time parts only).
             def visit_ClassDef(self, node: ast.ClassDef):
                 for dec in node.decorator_list:
-                    if _decorator_name(dec) not in SAFE_CLASS_DECORATORS:
-                        self.visit(dec)
+                    for part in self.outer.index.decorator_executable_parts(dec, TRUSTED_CLASS_DECORATORS):
+                        self.visit(part)
                 for base in node.bases:
                     self.visit(base)
                 for kw in node.keywords:

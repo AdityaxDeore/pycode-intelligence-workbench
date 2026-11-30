@@ -259,6 +259,8 @@ def test_nested_class_method_is_still_deferred():
 @pytest.mark.parametrize("decorator", ["staticmethod", "classmethod", "property", "lru_cache(maxsize=None)"])
 def test_known_method_decorators_are_not_module_work(decorator):
     source = f"""
+        from functools import lru_cache
+
         class Registry:
             @{decorator}
             def value(cls):
@@ -442,3 +444,152 @@ def test_dynamic_class_inside_function_is_disclosed_for_the_function():
     analyses = {fa["name"]: fa for fa in _analyze(source).function_analyses}
     assert analyses["outer"]["analysis_status"] == "PARTIAL"
     assert any(u["context"] == "dynamic_class_definition" for u in analyses["outer"]["unresolved_costs"])
+
+
+# ------------------------------------------------------------------------------
+# Trusted decorators: arguments still run, trust needs a proven origin
+# ------------------------------------------------------------------------------
+
+def test_trusted_class_decorator_arguments_are_analysed():
+    source = """
+        from dataclasses import dataclass
+
+        def build_schema():
+            return 1
+
+        @dataclass(schema=build_schema())
+        class Registry:
+            pass
+    """
+    index = FunctionIndex.from_ast(_tree(source))
+    assert index.has_executable_module_code is True
+    assert ("build_schema", False) in _edges(source)
+    result, dynamic = _dynamic(source)
+    assert result.analysis_scope == "module"
+    assert dynamic == []  # applying the real dataclass decorator stays O(1)
+
+
+def test_trusted_method_decorator_arguments_are_analysed():
+    source = """
+        from functools import lru_cache
+
+        def size():
+            return 128
+
+        class Registry:
+            @lru_cache(maxsize=size())
+            def value(self):
+                return 1
+    """
+    assert FunctionIndex.from_ast(_tree(source)).has_executable_module_code is True
+    assert ("size", False) in _edges(source)
+
+
+def test_trusted_function_decorator_arguments_are_analysed_at_module_level():
+    source = """
+        from functools import lru_cache
+
+        def size():
+            return 128
+
+        @lru_cache(maxsize=size())
+        def value():
+            return 1
+    """
+    assert FunctionIndex.from_ast(_tree(source)).has_executable_module_code is True
+    assert ("size", False) in _edges(source)
+    assert "lru_cache" not in {name for name, _ in _edges(source)}
+
+
+@pytest.mark.parametrize("binding", [
+    # a user-defined function named like the standard-library decorator
+    "def dataclass(cls):\n    for i in range(10):\n        pass\n    return cls\n",
+    # imported from somewhere else
+    "from mylib import dataclass\n",
+    # imported, then rebound
+    "from dataclasses import dataclass\ndataclass = print\n",
+    # never imported: the origin cannot be verified
+    "",
+])
+def test_class_decorator_named_like_a_trusted_one_is_not_trusted(binding):
+    source = binding + "\n@dataclass\nclass Registry:\n    pass\n"
+    index = FunctionIndex.from_ast(_tree(source))
+    assert index.has_executable_module_code is True
+    result, dynamic = _dynamic(source)
+    assert result.analysis_status == "PARTIAL"
+    assert len(dynamic) == 1
+    assert "class decorator 'dataclass' on class 'Registry' could not be verified" in dynamic[0]["reason"]
+
+
+def test_user_defined_decorator_call_named_like_a_trusted_one_is_resolved():
+    source = """
+        def lru_cache(maxsize):
+            return lambda f: f
+
+        class Registry:
+            @lru_cache(maxsize=10)
+            def value(self):
+                return 1
+    """
+    graph = _graph(source)
+    module_calls = [s.callee_id for s in graph.call_sites if s.caller_id == "<module>"]
+    assert module_calls == ["lru_cache@2"]
+    value = next(f for f in graph.index.functions.values() if f.name == "value")
+    assert value.has_unknown_decorator is True
+
+
+def test_user_defined_property_is_an_unknown_method_decorator():
+    source = """
+        def property(f):
+            return f
+
+        class Registry:
+            @property
+            def value(self):
+                return 1
+    """
+    index = FunctionIndex.from_ast(_tree(source))
+    value = next(f for f in index.functions.values() if f.name == "value")
+    assert value.has_unknown_decorator is True
+
+
+@pytest.mark.parametrize("header,decorator", [
+    ("from dataclasses import dataclass as dc", "dc"),
+    ("import dataclasses as dc", "dc.dataclass(frozen=True)"),
+    ("import typing", "typing.final"),
+    ("from enum import Enum, unique", "unique"),
+])
+def test_aliased_standard_library_class_decorators_are_trusted(header, decorator):
+    _, dynamic = _dynamic(f"{header}\n\n@{decorator}\nclass Registry:\n    pass\n")
+    assert dynamic == []
+
+
+def test_user_defined_metaclass_named_like_a_known_one_is_disclosed():
+    _, dynamic = _dynamic("""
+        class ABCMeta(type):
+            def __new__(mcs, name, bases, ns):
+                return super().__new__(mcs, name, bases, ns)
+
+        class Registry(metaclass=ABCMeta):
+            pass
+    """)
+    assert len(dynamic) == 1
+    assert "metaclass 'ABCMeta'" in dynamic[0]["reason"]
+
+
+def test_init_subclass_hooks_are_indexed_once():
+    index = FunctionIndex.from_ast(_tree("""
+        class Plugin:
+            def __init_subclass__(cls, **kwargs):
+                pass
+
+        class Other:
+            def __init__(self):
+                pass
+
+        class A(Plugin):
+            pass
+    """))
+    assert {owner: [f.qualified_name for f in hooks] for owner, hooks in index.init_subclass_hooks.items()} == {
+        "Plugin": ["Plugin.__init_subclass__"],
+    }
