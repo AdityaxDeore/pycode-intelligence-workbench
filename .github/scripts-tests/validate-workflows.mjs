@@ -114,19 +114,33 @@ export function validateWorkflowContent(file, content, filePath = path.join(WORK
     }
   }
 
-  // 1f. Check PR intake workflow triggers, permissions, and isolation
+  // 1f. Check PR intake workflow triggers, trusted permissions (issues/pull-requests: write), and isolation
   if (file === 'pull-request-intake.yml') {
     const hasOpened = /\-\s*opened\b/.test(content);
     const hasReopened = /\-\s*reopened\b/.test(content);
     const hasDispatch = content.includes('workflow_dispatch:');
-    const hasIssuesWrite = /issues:\s*write/.test(content);
-    const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+    const hasContentsRead = /\bcontents:\s*read\b/.test(content);
+    const hasIssuesWrite = /\bissues:\s*write\b/.test(content);
+    const hasPullRequestsWrite = /\bpull-requests:\s*write\b/.test(content);
+    const hasPermissionDowngradeOrExcess =
+      /\bpull-requests:\s*read\b/.test(content) ||
+      /\bissues:\s*read\b/.test(content) ||
+      /\bcontents:\s*write\b/.test(content);
     const runsIntakeScript = content.includes('node .github/scripts/pr-intake.mjs');
 
-    if (hasOpened && hasReopened && hasDispatch && hasIssuesWrite && hasPullRequestsRead && runsIntakeScript) {
-      logs.push(`  ✔ Independent PR intake workflow (opened/reopened/dispatch, pr-intake.mjs) verified`);
+    if (
+      hasOpened &&
+      hasReopened &&
+      hasDispatch &&
+      hasContentsRead &&
+      hasIssuesWrite &&
+      hasPullRequestsWrite &&
+      !hasPermissionDowngradeOrExcess &&
+      runsIntakeScript
+    ) {
+      logs.push(`  ✔ Independent PR intake workflow (opened/reopened/dispatch, contents: read, issues: write, pull-requests: write, pr-intake.mjs) verified`);
     } else {
-      errors.push(`  ❌ pull-request-intake.yml must trigger on opened/reopened/workflow_dispatch, declare issues: write & pull-requests: read, and execute pr-intake.mjs!`);
+      errors.push(`  ❌ pull-request-intake.yml must trigger on opened/reopened/workflow_dispatch, declare contents: read, issues: write & pull-requests: write (never read-only), and execute pr-intake.mjs!`);
     }
   }
 

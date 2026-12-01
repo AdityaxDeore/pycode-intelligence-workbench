@@ -18,7 +18,7 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.match(content, /-\s*reopened\b/);
     assert.match(content, /workflow_dispatch:/);
     assert.match(content, /issues:\s*write/);
-    assert.match(content, /pull-requests:\s*read/);
+    assert.match(content, /pull-requests:\s*write/);
     assert.match(content, /contents:\s*read/);
     assert.match(content, /ref:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*github\.event\.repository\.default_branch\s*\}\}/);
     assert.match(content, /node \.github\/scripts\/pr-intake\.mjs/);
@@ -133,6 +133,36 @@ describe('Workflow Integration & Security Contract Tests', () => {
       '$1issues: write'
     );
     assert.equal(validateWorkflowContent('pull-request-policy.yml', elevatedValidator).valid, false);
+
+    // Caller (label-pr) and reusable labeler (pull-request-labeler.yml) must have matching permission scopes
+    const extractPermissionEntries = (block) =>
+      [...block.matchAll(/^\s+(contents|issues|pull-requests|actions):\s*(read|write)\b/gm)]
+        .map(m => `${m[1]}:${m[2]}`)
+        .sort();
+    const labelPrBlock = policy.match(/label-pr:[\s\S]*?uses:/)[0];
+    assert.deepEqual(extractPermissionEntries(labelPrBlock), extractPermissionEntries(labeler));
+
+    // Using write-all in any workflow must fail validation
+    const writeAllWorkflow = labeler.replace(/permissions:[\s\S]*?pull-requests:\s*write/, 'permissions: write-all');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', writeAllWorkflow).valid, false);
+  });
+
+  test('pull-request-intake.yml enforces contents: read, issues: write, and pull-requests: write and fails validation if downgraded', () => {
+    const intake = readWorkflow('pull-request-intake.yml');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', intake).valid, true);
+    assert.match(intake, /permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write/);
+
+    const downgradedPrRead = intake.replace('pull-requests: write', 'pull-requests: read');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', downgradedPrRead).valid, false);
+
+    const downgradedIssuesRead = intake.replace('issues: write', 'issues: read');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', downgradedIssuesRead).valid, false);
+
+    const excessContentsWrite = intake.replace('contents: read', 'contents: write');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', excessContentsWrite).valid, false);
+
+    const intakeWriteAll = intake.replace(/permissions:[\s\S]*?pull-requests:\s*write/, 'permissions: write-all');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', intakeWriteAll).valid, false);
   });
 
   test('createGitHubClient retries transient 5xx/429 errors, never retries 403/404, and paginates files & labels', async () => {
