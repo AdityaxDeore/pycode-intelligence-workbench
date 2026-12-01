@@ -9,6 +9,7 @@ import { ProjectCorrelationSection } from "@/components/metrics/ProjectCorrelati
 import { ScopeMetricsTable } from "@/components/metrics/ScopeMetricsTable";
 import { ComplexityChart } from "@/components/ComplexityChart";
 import { StructureFlow } from "@/components/StructureFlow";
+import { CallGraphExplorer } from "@/components/CallGraphExplorer";
 import { ReasoningPanel } from "@/components/ReasoningPanel";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { ReportModal } from "@/components/ReportModal";
@@ -21,12 +22,14 @@ import {
   Code2,
   TrendingUp,
   Network,
+  GitFork,
   Sparkles,
 } from "lucide-react";
 
 export default function Home() {
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
-  const [activeTab, setActiveTab] = useState<"chart" | "structure">("chart");
+  const [activeTab, setActiveTab] = useState<"chart" | "structure" | "call_graph">("chart");
+  const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
   // The exact pair from one analysis: the response, the source it was
@@ -284,13 +287,19 @@ export default function Home() {
                 hasProjectMetrics={Boolean(analysisResult.project_metrics)}
                 scopes={analysisResult.scope_metrics}
               />
-              <ScopeMetricsTable scopes={analysisResult.scope_metrics} />
+              <div id="scope-metrics-section">
+                <ScopeMetricsTable
+                  scopes={analysisResult.scope_metrics}
+                  selectedScopeId={selectedScopeId}
+                  onSelectScope={(scope) => setSelectedScopeId(scope?.scope_id ?? null)}
+                />
+              </div>
 
-              {/* 4. Deep Dive Visualizations (Chart vs React Flow Graph) */}
+              {/* 4. Deep Dive Visualizations (Chart vs React Flow Graph vs Call Graph) */}
               <div className="bg-zinc-900/40 border border-zinc-800 rounded-xl overflow-hidden">
                 {/* Visualizer Tabs Header */}
-                <div className="flex items-center justify-between px-4 py-2 bg-zinc-900/90 border-b border-zinc-800">
-                  <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 bg-zinc-900/90 border-b border-zinc-800">
+                  <div className="flex flex-wrap items-center gap-1">
                     <button
                       onClick={() => setActiveTab("chart")}
                       className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
@@ -313,6 +322,23 @@ export default function Home() {
                       <Network className="w-3.5 h-3.5" />
                       <span>Code Structure (React Flow)</span>
                     </button>
+                    <button
+                      onClick={() => setActiveTab("call_graph")}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                        activeTab === "call_graph"
+                          ? "bg-zinc-800 text-emerald-400 border border-zinc-700 shadow-xs"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      <GitFork className="w-3.5 h-3.5" />
+                      <span>Call Graph</span>
+                      {analysisResult.unresolved_calls &&
+                        analysisResult.unresolved_calls.length > 0 && (
+                          <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                            {analysisResult.unresolved_calls.length}
+                          </span>
+                        )}
+                    </button>
                   </div>
 
                   <span className="text-[10px] font-mono text-zinc-500">
@@ -324,8 +350,23 @@ export default function Home() {
                 <div className="p-3">
                   {activeTab === "chart" ? (
                     <ComplexityChart graphData={analysisResult.graph} />
-                  ) : (
+                  ) : activeTab === "structure" ? (
                     <StructureFlow structure={analysisResult.structure} />
+                  ) : (
+                    <CallGraphExplorer
+                      rawCallGraph={analysisResult.call_graph}
+                      analysisStatus={analysisResult.analysis_status}
+                      functionAnalyses={analysisResult.function_analyses}
+                      scopeMetrics={analysisResult.scope_metrics}
+                      onInspectScope={(scopeId) => {
+                        setSelectedScopeId(scopeId);
+                        if (typeof document !== "undefined") {
+                          document
+                            .getElementById("scope-metrics-section")
+                            ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                        }
+                      }}
+                    />
                   )}
                 </div>
               </div>
