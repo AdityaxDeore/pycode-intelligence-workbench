@@ -231,6 +231,27 @@ class CostComposer:
                 "known complexity is a lower bound",
             )
 
+        # Class statements executed in this scope may run class-creation code
+        # (custom metaclass, class decorator, __init_subclass__) that is not
+        # modelled: disclose it instead of treating class definition as free.
+        for effect in self.call_graph.dynamic_class_definitions:
+            if effect["caller_id"] != func_id:
+                continue
+            reason = f"dynamic_class_definition: {effect['reason']}; its cost is not included"
+            cost.unresolved_costs.append({
+                "operation": "class_definition",
+                "line": effect["line"],
+                "context": "dynamic_class_definition",
+                "loop_depth": effect["loop_depth"],
+                "reason": reason,
+            })
+            cost.limitations.append(reason)
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+
         # 2. Check if this function is recursive (self-recursion)
         recurrence_rel: Optional[RecurrenceRelation] = None
         module_node = self.index.module_func.node if self.index.module_func else None
