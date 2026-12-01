@@ -130,7 +130,13 @@ class LoopAnalyzer:
         outer_vars: List[str],
         skip_nested_functions: bool = False,
     ):
-        if skip_nested_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if skip_nested_functions and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if skip_nested_functions and isinstance(node, ast.ClassDef):
+            # The class body runs when the class statement executes, at the
+            # current loop depth; methods inside it are skipped above.
+            for stmt in node.body:
+                self._process_node(stmt, current_parent, current_depth, outer_vars, skip_nested_functions)
             return
 
         if isinstance(node, ast.For):
