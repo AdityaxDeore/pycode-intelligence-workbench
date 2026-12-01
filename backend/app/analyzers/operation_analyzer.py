@@ -195,6 +195,55 @@ def _is_constant_sized_iter(node: ast.AST) -> bool:
     return False
 
 
+def _constant_int_value(node: Optional[ast.AST]) -> Optional[int]:
+    """Return the integer value when ``node`` is an integer literal.
+
+    A leading unary minus or plus is unwrapped (``-3`` is a UnaryOp in
+    the AST, not a Constant). Booleans are not integers here, matching
+    :func:`_is_constant_int`.
+    """
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        value = _constant_int_value(node.operand)
+        if value is None:
+            return None
+        return -value if isinstance(node.op, ast.USub) else value
+    return None
+
+
+def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
+    """Return True when a slice copies at most a constant number of elements.
+
+    The size of ``seq[lower:upper:step]`` is bounded by a constant
+    independent of the sequence length when a constant bound pins the
+    slice's extent: ``row[:10]`` and ``row[2:5]`` end at a fixed index,
+    ``row[-3:]`` and ``row[-10:-3]`` start (and end) at fixed offsets
+    from the end. In contrast ``row[:n]``, ``row[:]``, ``row[::2]`` and
+    ``row[:-3]`` all grow with the row. A non-constant step makes the
+    direction unknown, so the slice is not provably bounded. A negative
+    step mirrors the rule: the slice runs downward, so a fixed offset
+    from the end (``row[:-3:-1]``) or a fixed starting index
+    (``row[10::-1]``) bounds it instead.
+    """
+    lower = _constant_int_value(slice_node.lower)
+    upper = _constant_int_value(slice_node.upper)
+    step = _constant_int_value(slice_node.step)
+    if slice_node.step is not None and step is None:
+        # A variable step may reverse the slice, so the direction — and
+        # therefore the size — cannot be bounded from the bounds alone.
+        return False
+    if step is not None and step < 0:
+        # Downward slice: bounded when it stops at a fixed offset from
+        # the end, or starts at a fixed index.
+        return (upper is not None and upper < 0) or (lower is not None and lower >= 0)
+    # Upward slice (or no step): bounded when it ends at a fixed index,
+    # or starts at a fixed offset from the end.
+    return (upper is not None and upper >= 0) or (lower is not None and lower < 0)
+
+
 def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
     """Return True when evaluating ``elt`` once per outer iteration allocates
     non-constant, input-sized space.
@@ -204,8 +253,10 @@ def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
     input, so the whole comprehension allocates O(n²). Scalar values,
     constant-sized collections and calls with an unknown return type are
     not dynamic here (a call is conservatively O(n) for the outer
-    comprehension, never a matrix). No ``ast.walk`` is used and the check
-    never descends into Call arguments, Attribute or Name nodes.
+    comprehension, never a matrix). A slice is dynamic only when its size
+    can grow with the input; a constant-bounded slice such as ``row[:10]``
+    is not. No ``ast.walk`` is used and the check never descends into Call
+    arguments, Attribute or Name nodes.
     """
     # Walrus: the allocated value is the wrapped expression.
     if isinstance(elt, ast.NamedExpr):
@@ -236,9 +287,13 @@ def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
             if _is_nonempty_collection_operand(collection) and not _is_constant_int(other):
                 return True
         return False
-    # A slice is a variable-sized copy.
+    # A slice copies the sliced value, so it is dynamic when the slice
+    # itself is input-dependent or when the value being sliced allocates
+    # dynamically (e.g. row[:n][2:4] still copies the whole row first).
+    # A constant-bounded slice (row[:10], row[2:5], row[-3:]) copies at
+    # most a fixed number of elements per iteration.
     if isinstance(elt, ast.Subscript) and isinstance(elt.slice, ast.Slice):
-        return True
+        return not _is_constant_bounded_slice(elt.slice) or _has_dynamic_inner_allocation(elt.value)
     # Calls, names, attributes, constants, scalar BinOps and generator
     # expressions allocate at most O(1) per iteration (a generator is a lazy
     # frame), so they are not a matrix.
