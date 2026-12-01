@@ -664,3 +664,27 @@ def c(): pass"""
         for s in scopes:
             assert s.scope_id in result
             assert isinstance(result[s.scope_id], ScopeStructuralMetrics)
+
+
+def test_issue_42_all_parameter_kinds_parameter_count():
+    """Guard (issue #42): structural metrics count all five parameter kinds.
+
+    The structural analyzer already counted every category; this pins the
+    count so it stays consistent with FunctionIndex.parameters after #42.
+    """
+    code = """
+def process(x, y, /, z, *args, k, **kwargs):
+    return x
+"""
+    analyzer = StructuralMetricsAnalyzer()
+    tree = ast.parse(code)
+    metrics = analyzer.analyze(get_scope_by_id(discover_scopes(tree), "process@2"))
+    assert metrics.parameter_count == 6
+    plain = code.replace(
+        "def process(x, y, /, z, *args, k, **kwargs):",
+        "def process(x, y, z, args, k, kwargs):",
+    )
+    plain_metrics = analyzer.analyze(
+        get_scope_by_id(discover_scopes(ast.parse(plain)), "process@2")
+    )
+    assert plain_metrics.parameter_count == 6

@@ -51,6 +51,44 @@ def iter_scope_nodes(statements: List[ast.stmt]) -> Iterator[ast.AST]:
         stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
+# Decorators whose application is understood, by their fully qualified origin
+# (see FunctionIndex.resolve_origin). A decorator is trusted only when its
+# name provably refers to one of these, never because of the name alone.
+TRUSTED_FUNCTION_DECORATORS = frozenset({
+    "builtins.staticmethod", "builtins.classmethod", "builtins.property",
+    "functools.cache", "functools.lru_cache",
+})
+# Standard-library class decorators whose class-definition work is bounded by
+# the class's own (constant-size) body; applying them is treated as O(1).
+TRUSTED_CLASS_DECORATORS = frozenset({
+    "dataclasses.dataclass", "functools.total_ordering", "enum.unique",
+    "typing.final", "typing.runtime_checkable",
+    "typing_extensions.final", "typing_extensions.runtime_checkable",
+})
+# Metaclasses whose class creation does not run user code.
+KNOWN_METACLASSES = frozenset({"builtins.type", "abc.ABCMeta"})
+# Built-in names that may be used without an import.
+_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type"})
+_SOURCE_BINDING = "<source>"
+
+
+def _decorator_name(dec: ast.AST) -> str:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if isinstance(target, ast.Name):
+        return target.id
+    if isinstance(target, ast.Attribute):
+        return target.attr
+    return ""
+
+
+def _base_name(expr: ast.AST) -> str:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return ""
+
+
 # Built-ins / list methods that call a ``key=`` callback while they run.
 IMMEDIATE_KEY_CALLBACK_FUNCTIONS = frozenset({"sorted", "min", "max"})
 IMMEDIATE_KEY_CALLBACK_METHODS = frozenset({"sort"})
@@ -171,6 +209,75 @@ def iter_execution_nodes(
             queue.extend((child, kind) for child in ast.iter_child_nodes(node))
 
 
+def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
+    """Extract all five parameter categories from an ast.arguments node.
+
+    Categories are preserved instead of being flattened into one plain
+    name list, so callers can tell how each parameter may be supplied:
+    ``parameters`` holds every name in declaration order (posonlyargs +
+    args + vararg + kwonlyargs + kwarg); ``parameter_kinds`` maps each
+    name to one of "positional_only", "positional_or_keyword",
+    "var_positional", "keyword_only" or "var_keyword" (mirroring
+    inspect.Parameter.kind names); ``positional_parameters`` holds
+    posonlyargs + args, in order, for positional index mapping;
+    ``param_annotations`` holds annotation strings for annotated
+    parameters in any category; ``parameter_defaults`` maps each name
+    to its default expression (ast.unparse) or None. ``defaults`` align
+    to the tail of posonlyargs + args, while ``kw_defaults`` align
+    one-to-one with kwonlyargs, with None where a keyword-only
+    parameter has no default. *args/**kwargs never have defaults.
+    """
+    posonlyargs = list(args.posonlyargs)
+    plain_args = list(args.args)
+    kwonlyargs = list(args.kwonlyargs)
+    vararg = args.vararg
+    kwarg = args.kwarg
+    parameters = [arg.arg for arg in posonlyargs + plain_args]
+    if vararg is not None:
+        parameters.append(vararg.arg)
+    parameters += [arg.arg for arg in kwonlyargs]
+    if kwarg is not None:
+        parameters.append(kwarg.arg)
+    parameter_kinds = {}
+    for arg in posonlyargs:
+        parameter_kinds[arg.arg] = "positional_only"
+    for arg in plain_args:
+        parameter_kinds[arg.arg] = "positional_or_keyword"
+    if vararg is not None:
+        parameter_kinds[vararg.arg] = "var_positional"
+    for arg in kwonlyargs:
+        parameter_kinds[arg.arg] = "keyword_only"
+    if kwarg is not None:
+        parameter_kinds[kwarg.arg] = "var_keyword"
+    positional_parameters = [arg.arg for arg in posonlyargs + plain_args]
+    annotated_args = posonlyargs + plain_args + kwonlyargs
+    if vararg is not None:
+        annotated_args.append(vararg)
+    if kwarg is not None:
+        annotated_args.append(kwarg)
+    param_annotations = {}
+    for arg in annotated_args:
+        if arg.annotation and hasattr(ast, "unparse"):
+            param_annotations[arg.arg] = ast.unparse(arg.annotation)
+    parameter_defaults = {name: None for name in parameters}
+    if hasattr(ast, "unparse"):
+        positional = posonlyargs + plain_args
+        for arg, default in zip(
+            positional[len(positional) - len(args.defaults):], args.defaults
+        ):
+            parameter_defaults[arg.arg] = ast.unparse(default)
+        for arg, default in zip(kwonlyargs, args.kw_defaults):
+            if default is not None:
+                parameter_defaults[arg.arg] = ast.unparse(default)
+    return {
+        "parameters": parameters,
+        "parameter_kinds": parameter_kinds,
+        "positional_parameters": positional_parameters,
+        "param_annotations": param_annotations,
+        "parameter_defaults": parameter_defaults,
+    }
+
+
 class FunctionInfo:
     """Represents a statically indexed Python function, method, or module entrypoint."""
 
@@ -188,6 +295,9 @@ class FunctionInfo:
         scope_type: str = "module",  # "module", "class", "function"
         parameters: Optional[List[str]] = None,
         param_annotations: Optional[Dict[str, str]] = None,
+        parameter_kinds: Optional[Dict[str, str]] = None,
+        positional_parameters: Optional[List[str]] = None,
+        parameter_defaults: Optional[Dict[str, Optional[str]]] = None,
         decorators: Optional[List[str]] = None,
         is_generator: bool = False,
         is_async: bool = False,
@@ -207,6 +317,9 @@ class FunctionInfo:
         self.scope_type = scope_type
         self.parameters = parameters or []
         self.param_annotations = param_annotations or {}
+        self.parameter_kinds = parameter_kinds or {}
+        self.positional_parameters = positional_parameters or []
+        self.parameter_defaults = parameter_defaults or {}
         self.decorators = decorators or []
         self.is_generator = is_generator
         self.is_async = is_async
@@ -230,6 +343,9 @@ class FunctionInfo:
             "end_lineno": self.end_lineno,
             "parent_scope_id": self.parent_scope_id,
             "parameters": self.parameters,
+            "parameter_kinds": self.parameter_kinds,
+            "positional_parameters": self.positional_parameters,
+            "parameter_defaults": self.parameter_defaults,
             "decorators": self.decorators,
             "is_generator": self.is_generator,
             "is_async": self.is_async,
@@ -251,6 +367,16 @@ class FunctionIndex:
         self.module_func: Optional[FunctionInfo] = None
         # Whether annotations run at definition time (see annotations_evaluated_eagerly).
         self.eager_annotations: bool = True
+        # Every name bound in the source -> where it can come from: a
+        # "module" / "module.attr" import origin, or "<source>" for a binding
+        # made by the analysed code itself (def, class, assignment, ...).
+        self.name_origins: Dict[str, Set[str]] = {}
+        # Class short name -> __init_subclass__ hooks defined on that class.
+        self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
+        # Qualified origins the source rebinds through attribute assignment,
+        # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
+        # The origin and everything under it is no longer trusted.
+        self.reassigned_origins: Set[str] = set()
 
     @classmethod
     def from_ast(cls, tree: ast.AST) -> "FunctionIndex":
@@ -263,6 +389,8 @@ class FunctionIndex:
             return
 
         self.eager_annotations = annotations_evaluated_eagerly(tree)
+        self.name_origins = self._collect_name_origins(tree)
+        self.reassigned_origins = self._collect_reassigned_origins(tree)
 
         # 1. Create top-level module pseudo-function
         module_id = "<module>"
@@ -289,12 +417,12 @@ class FunctionIndex:
                         self.has_executable_module_code = True
                         executable_stmts.append(ast.Expr(value=d))
                 for dec in stmt.decorator_list:
-                    if isinstance(dec, ast.Call):
-                        dec_func = dec.func
-                        dec_name = dec_func.id if isinstance(dec_func, ast.Name) else (dec_func.attr if isinstance(dec_func, ast.Attribute) else "")
-                        if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
+                    # A trusted decorator's application is understood, but its
+                    # arguments still run; anything else runs as written.
+                    for part in self.decorator_executable_parts(dec, TRUSTED_FUNCTION_DECORATORS):
+                        if any(isinstance(n, ast.Call) for n in ast.walk(part)):
                             self.has_executable_module_code = True
-                            executable_stmts.append(ast.Expr(value=dec))
+                            executable_stmts.append(ast.Expr(value=part))
                 # Parameter and return annotations also run when the def
                 # executes, unless annotations are postponed (PEP 563/649).
                 if self.eager_annotations:
@@ -304,6 +432,11 @@ class FunctionIndex:
                             executable_stmts.append(ast.Expr(value=ann))
                 continue
             if isinstance(stmt, ast.ClassDef):
+                # The class statement runs its decorators, bases, keywords and
+                # body when the module executes it (method bodies stay
+                # deferred); whether that is meaningful work is decided once
+                # the callables are indexed (step 3b).
+                executable_stmts.append(stmt)
                 continue
             executable_stmts.append(stmt)
             # Check if this statement is meaningful execution (loops, calls, expressions)
@@ -328,6 +461,186 @@ class FunctionIndex:
 
         # 5. Detect local variables and shadowed function names
         self._detect_locals_and_shadowing()
+
+        for func in self.functions.values():
+            parent = func.parent_scope_id or ""
+            if func.name == "__init_subclass__" and parent.startswith("class:"):
+                owner = parent[len("class:"):].split("@")[0].rsplit(".", 1)[-1]
+                self.init_subclass_hooks.setdefault(owner, []).append(func)
+
+        # 6. A class statement is module execution when defining the class
+        #    does work beyond binding names (calls, loops, comprehensions or
+        #    class-creation hooks).
+        for stmt in self.module_statements:
+            if isinstance(stmt, ast.ClassDef) and self.class_definition_has_work(stmt):
+                self.has_executable_module_code = True
+
+    @staticmethod
+    def _collect_name_origins(tree: ast.AST) -> Dict[str, Set[str]]:
+        origins: Dict[str, Set[str]] = {}
+
+        def bind(name: str, origin: str):
+            origins.setdefault(name, set()).add(origin)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        bind(alias.asname, alias.name)
+                    else:  # "import a.b" binds "a"
+                        bind(alias.name.split(".")[0], alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                module = node.module if node.level == 0 and node.module else _SOURCE_BINDING
+                for alias in node.names:
+                    origin = f"{module}.{alias.name}" if module != _SOURCE_BINDING else _SOURCE_BINDING
+                    bind(alias.asname or alias.name, origin)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bind(node.name, _SOURCE_BINDING)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bind(node.id, _SOURCE_BINDING)
+            elif isinstance(node, ast.arg):
+                bind(node.arg, _SOURCE_BINDING)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bind(node.name, _SOURCE_BINDING)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                bind(node.name, _SOURCE_BINDING)
+        return origins
+
+    def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
+        """Origins rebound by the source through a module attribute.
+
+        Covers ``mod.attr = ...`` (also augmented, annotated, tuple and
+        ``for`` targets), ``del mod.attr`` and ``setattr(mod, "attr", ...)``.
+        A ``setattr``/``delattr`` with a non-constant name marks the whole
+        object as rebound.
+        """
+        reassigned: Set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                origin = self._resolve_raw(node)
+                if origin:
+                    reassigned.add(origin)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id in ("setattr", "delattr") and node.args):
+                owner = self._resolve_raw(node.args[0])
+                if not owner:
+                    continue
+                name = node.args[1] if len(node.args) > 1 else None
+                if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                    reassigned.add(f"{owner}.{name.value}")
+                else:
+                    reassigned.add(owner)
+        return reassigned
+
+    def _resolve_raw(self, expr: ast.AST) -> Optional[str]:
+        if isinstance(expr, ast.Name):
+            origins = self.name_origins.get(expr.id, set())
+            if not origins:
+                return f"builtins.{expr.id}" if expr.id in _BUILTIN_ORIGINS else None
+            if len(origins) == 1 and _SOURCE_BINDING not in origins:
+                return next(iter(origins))
+            return None
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
+            base = self._resolve_raw(expr.value)
+            return f"{base}.{expr.attr}" if base and not base.startswith("builtins.") else None
+        return None
+
+    def _is_reassigned(self, origin: str) -> bool:
+        return any(origin == r or origin.startswith(r + ".") for r in self.reassigned_origins)
+
+    def resolve_origin(self, expr: ast.AST) -> Optional[str]:
+        """Fully qualified origin of a name or ``module.attr`` expression.
+
+        Returns e.g. ``"dataclasses.dataclass"`` for ``dataclass`` imported
+        with ``from dataclasses import dataclass`` (or ``dataclasses.dataclass``
+        after ``import dataclasses``), ``"builtins.property"`` for an unbound
+        built-in, and ``None`` when the name is defined or rebound by the
+        analysed source, bound in more than one way, or not bound at all, or
+        when the source reassigns that origin (or an enclosing module
+        attribute), e.g. ``dataclasses.dataclass = custom``.
+        """
+        origin = self._resolve_raw(expr)
+        if origin is None or self._is_reassigned(origin):
+            return None
+        return origin
+
+    def is_trusted_decorator(self, dec: ast.AST, trusted: frozenset) -> bool:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        return self.resolve_origin(target) in trusted
+
+    def decorator_executable_parts(self, dec: ast.AST, trusted: frozenset) -> List[ast.AST]:
+        """Expressions of ``dec`` whose evaluation must be analysed.
+
+        For a trusted decorator only its call arguments (e.g. ``build()`` in
+        ``@dataclass(schema=build())``); for any other decorator the whole
+        expression.
+        """
+        if not self.is_trusted_decorator(dec, trusted):
+            return [dec]
+        if isinstance(dec, ast.Call):
+            return list(dec.args) + [kw.value for kw in dec.keywords]
+        return []
+
+    def class_definition_effects(self, cls: ast.ClassDef) -> List[Tuple[int, str]]:
+        """Class-creation behaviour that runs code whose cost is not modelled.
+
+        Returns ``(line, description)`` pairs for: any decorator that is not
+        provably a known standard-library one (the decorator is called with
+        the class), a ``metaclass=`` other than ``type``/``abc.ABCMeta``, and
+        an ``__init_subclass__`` defined in this source on a directly named
+        base class.
+        """
+        effects: List[Tuple[int, str]] = []
+        trusted_names = {name.rsplit(".", 1)[-1] for name in TRUSTED_CLASS_DECORATORS}
+        for dec in cls.decorator_list:
+            if self.is_trusted_decorator(dec, TRUSTED_CLASS_DECORATORS):
+                continue
+            name = _decorator_name(dec)
+            label = name or ast.unparse(dec)
+            if name in trusted_names:
+                reason = (f"class decorator '{label}' on class '{cls.name}' could not be verified as the "
+                          "standard-library decorator, so applying it is not modelled")
+            else:
+                reason = f"class decorator '{label}' is applied to class '{cls.name}' when it is defined"
+            effects.append((dec.lineno, reason))
+        for kw in cls.keywords:
+            if kw.arg == "metaclass" and self.resolve_origin(kw.value) not in KNOWN_METACLASSES:
+                effects.append((
+                    kw.value.lineno,
+                    f"metaclass '{ast.unparse(kw.value)}' of class '{cls.name}' runs custom class-creation code",
+                ))
+        for base in cls.bases:
+            owner = _base_name(base)
+            if owner in self.init_subclass_hooks:
+                effects.append((cls.lineno, f"'{owner}.__init_subclass__' runs when subclass '{cls.name}' is defined"))
+        return effects
+
+    def class_definition_has_work(self, cls: ast.ClassDef) -> bool:
+        """Whether executing ``class`` does more than bind names.
+
+        Applying a trusted decorator (``@staticmethod``, ``@dataclass``, ...)
+        does not count, but calls in its arguments do. Method bodies are
+        deferred and never count.
+        """
+        ignored: Set[int] = set()
+        for node in iter_execution_nodes([cls], scope="module", eager_annotations=self.eager_annotations):
+            if id(node) in ignored:
+                continue
+            if isinstance(node, ast.ClassDef) and self.class_definition_effects(node):
+                return True  # also nested classes, which run with this body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                trusted = TRUSTED_CLASS_DECORATORS if isinstance(node, ast.ClassDef) else TRUSTED_FUNCTION_DECORATORS
+                for dec in node.decorator_list:
+                    if self.is_trusted_decorator(dec, trusted):
+                        # The application itself is O(1); the arguments are
+                        # still walked.
+                        ignored.add(id(dec))
+                        if isinstance(dec, ast.Call):
+                            ignored.update(id(n) for n in ast.walk(dec.func))
+            elif isinstance(node, (ast.Call, ast.For, ast.AsyncFor, ast.While,
+                                   ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                return True
+        return False
 
     def _is_meaningful_execution(self, stmt: ast.stmt) -> bool:
         """Determines whether a module-level statement represents actual execution vs trivial docstrings/imports."""
@@ -373,8 +686,6 @@ class FunctionIndex:
         parent_scope_type: str,
         conditional: bool = False,
     ):
-        SAFE_DECORATORS = {"staticmethod", "classmethod", "property", "cache", "lru_cache"}
-
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 func_name = stmt.name
@@ -413,7 +724,9 @@ class FunctionIndex:
                         elif isinstance(dec.func, ast.Attribute):
                             decorators.append(dec.func.attr)
 
-                has_unknown_dec = bool(any(d not in SAFE_DECORATORS for d in decorators))
+                has_unknown_dec = any(
+                    not self.is_trusted_decorator(dec, TRUSTED_FUNCTION_DECORATORS) for dec in stmt.decorator_list
+                )
 
                 if parent_scope_type == "class":
                     if "staticmethod" in decorators:
@@ -425,11 +738,13 @@ class FunctionIndex:
                     elif not (is_generator or is_async or is_async_generator):
                         func_type = "method"
 
-                params = [arg.arg for arg in stmt.args.args]
-                param_annotations: Dict[str, str] = {}
-                for arg in stmt.args.args:
-                    if arg.annotation and hasattr(ast, "unparse"):
-                        param_annotations[arg.arg] = ast.unparse(arg.annotation)
+                # All five parameter categories (issue #42): posonlyargs, args,
+                # vararg, kwonlyargs and kwarg. Reading stmt.args.args only dropped
+                # every other kind, so those names were later misclassified as
+                # non-parameter aliases by the call graph.
+                extracted = _extract_parameters(stmt.args)
+                params = extracted["parameters"]
+                param_annotations = extracted["param_annotations"]
 
                 func_info = FunctionInfo(
                     func_id=func_id,
@@ -444,6 +759,9 @@ class FunctionIndex:
                     scope_type="function",
                     parameters=params,
                     param_annotations=param_annotations,
+                    parameter_kinds=extracted["parameter_kinds"],
+                    positional_parameters=extracted["positional_parameters"],
+                    parameter_defaults=extracted["parameter_defaults"],
                     decorators=decorators,
                     is_generator=is_generator,
                     is_async=is_async,
