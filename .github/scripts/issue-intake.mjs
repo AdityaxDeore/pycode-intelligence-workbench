@@ -5,6 +5,8 @@
  */
 
 import { MARKERS, welcomeIssue } from './lib/response-templates.mjs';
+import { isTrustedBotComment } from './lib/constants.mjs';
+import { createCommentWithMarkerReconciliation } from './lib/retry.mjs';
 
 /**
  * Handles newly opened issue event.
@@ -33,30 +35,31 @@ export async function handleIssueOpened({ client, event }) {
 
   const issueNumber = issue.number;
 
-  // Check for existing comments to prevent duplicates
-  const baseUrl = `https://api.github.com/repos/${client.owner}/${client.repo}/issues/${issueNumber}/comments`;
-  const commentsRes = await fetch(baseUrl, {
-    headers: {
-      'Accept': 'application/vnd.github+json',
-      'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'pycode-maintainer-automation'
-    }
-  });
-
-  if (commentsRes.ok) {
-    const comments = await commentsRes.json();
-    if (Array.isArray(comments)) {
-      const alreadyWelcomed = comments.some(c => c.body && c.body.includes(MARKERS.ISSUE_INTAKE));
-      if (alreadyWelcomed) {
-        return { handled: false, reason: 'Welcome message already posted' };
-      }
-    }
+  // Check for existing trusted bot welcome comments across all pages to prevent duplicates
+  const comments = await client.listIssueComments(issueNumber);
+  if (!Array.isArray(comments)) {
+    throw new Error(`Failed to check existing comments on issue #${issueNumber}: malformed comments payload`);
+  }
+  const alreadyWelcomed = comments.some(
+    c => isTrustedBotComment(c) && c.body && c.body.includes(MARKERS.ISSUE_INTAKE)
+  );
+  if (alreadyWelcomed) {
+    return { handled: false, reason: 'Welcome message already posted' };
   }
 
-  // Post welcome comment
+  // Post welcome comment with marker-reconciliation recovery on ambiguous failures
   const welcomeBody = welcomeIssue(author.login, client.owner, client.repo);
-  await client.createComment(issueNumber, welcomeBody);
+  const writeResult = await createCommentWithMarkerReconciliation({
+    client,
+    issueNumber,
+    body: welcomeBody,
+    marker: MARKERS.ISSUE_INTAKE,
+    isTrustedComment: isTrustedBotComment
+  });
+
+  if (writeResult.reconciled) {
+    return { handled: true, action: 'welcome_posted', reconciled: true };
+  }
 
   return { handled: true, action: 'welcome_posted' };
 }

@@ -8,25 +8,52 @@ on:
       - reopened
       - edited
       - ready_for_review
+      - labeled
+      - unlabeled
   workflow_dispatch:
     inputs:
       pr_number:
         description: "Pull request number to evaluate"
         required: true
         type: number
+      run_labeler:
+        description: "Run automatic PR labeling before policy validation"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   pull-requests: read
-  issues: read
+  issues: write
 
 concurrency:
   group: pr-policy-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  label-pr:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       github.event.action != 'labeled' &&
+       github.event.action != 'unlabeled') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_labeler)
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    uses: ./.github/workflows/pull-request-labeler.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
+
   validate-policy:
     name: Validate Contribution & WOCS Policy
+    needs: [label-pr]
+    if: ${{ !cancelled() && (needs.label-pr.result == 'success' || needs.label-pr.result == 'skipped') }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
