@@ -1,5 +1,5 @@
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
 
@@ -17,7 +17,10 @@ router = APIRouter(prefix="/history", tags=["History"])
 
 
 @router.get("", response_model=List[HistoryItemResponse], summary="Retrieve analysis history")
-def get_history(limit: int = 20, db: Session = Depends(get_db)):
+def get_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
     results = (
         db.query(AnalysisResult)
         .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
