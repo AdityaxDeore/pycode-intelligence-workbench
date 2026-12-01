@@ -276,7 +276,7 @@ function normalizeCorrelationReport(value: ProjectCorrelationReport | null | und
   }
   return {
     eligible_scope_count: value.eligible_scope_count ?? null,
-    dimensions,
+    dimensions: value.dimensions == null ? null : dimensions,
     disclaimer: value.disclaimer ?? null,
   };
 }
@@ -309,7 +309,7 @@ function normalizeProjectMetrics(value: ProjectMetricsSummary | null | undefined
 function normalizeStructure(value: CodeStructureData | null | undefined): SnapshotStructure | null {
   if (value === null || value === undefined) return null;
   return {
-    nodes: (value.nodes ?? []).map((node: CodeStructureNode) => ({
+    nodes: value.nodes == null ? null : value.nodes.map((node: CodeStructureNode) => ({
       id: node.id ?? null,
       label: node.label ?? null,
       node_type: node.node_type ?? null,
@@ -317,7 +317,7 @@ function normalizeStructure(value: CodeStructureData | null | undefined): Snapsh
       complexity: node.complexity ?? null,
       details: node.details ?? null,
     })),
-    edges: (value.edges ?? []).map((edge: CodeStructureEdge) => ({
+    edges: value.edges == null ? null : value.edges.map((edge: CodeStructureEdge) => ({
       id: edge.id ?? null,
       source: edge.source ?? null,
       target: edge.target ?? null,

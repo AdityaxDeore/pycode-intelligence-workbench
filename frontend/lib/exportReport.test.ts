@@ -346,4 +346,44 @@ test("nested optional metrics normalize to null at any depth", () => {
   assert.equal(outCost.operation, "unknown op");
   assert.equal(outCost.line, null);
   assert.equal(outCost.reason, null);
-});
+  });
+  test("null structure nodes and edges stay null instead of becoming empty arrays", () => {
+    const analysis = completeAnalysis();
+    (analysis.structure as unknown as Record<string, unknown>).nodes = null;
+    (analysis.structure as unknown as Record<string, unknown>).edges = null;
+    const { parsed } = parseSnapshot(analysis);
+    const outAnalysis = parsed.analysis as Record<string, unknown>;
+    const outStructure = outAnalysis.structure as Record<string, unknown>;
+    assert.equal(outStructure.nodes, null);
+    assert.equal(outStructure.edges, null);
+  });
+  test("absent structure nodes and edges become null instead of empty arrays", () => {
+    const analysis = completeAnalysis();
+    delete (analysis.structure as unknown as Record<string, unknown>).nodes;
+    delete (analysis.structure as unknown as Record<string, unknown>).edges;
+    const { parsed } = parseSnapshot(analysis);
+    const outAnalysis = parsed.analysis as Record<string, unknown>;
+    const outStructure = outAnalysis.structure as Record<string, unknown>;
+    assert.equal(outStructure.nodes, null);
+    assert.equal(outStructure.edges, null);
+  });
+  test("null correlation dimensions stay null instead of becoming an empty object", () => {
+    const analysis = completeAnalysis();
+    (analysis.project_metrics!.correlation as unknown as Record<string, unknown>).dimensions = null;
+    const { parsed } = parseSnapshot(analysis);
+    const outAnalysis = parsed.analysis as Record<string, unknown>;
+    const outMetrics = outAnalysis.project_metrics as Record<string, unknown>;
+    const outCorrelation = outMetrics.correlation as Record<string, unknown>;
+    assert.equal(outCorrelation.dimensions, null);
+    assert.equal(outCorrelation.eligible_scope_count, 1);
+  });
+  test("absent correlation dimensions become null instead of an empty object", () => {
+    const analysis = completeAnalysis();
+    delete (analysis.project_metrics!.correlation as unknown as Record<string, unknown>).dimensions;
+    const { parsed } = parseSnapshot(analysis);
+    const outAnalysis = parsed.analysis as Record<string, unknown>;
+    const outMetrics = outAnalysis.project_metrics as Record<string, unknown>;
+    const outCorrelation = outMetrics.correlation as Record<string, unknown>;
+    assert.equal(outCorrelation.dimensions, null);
+    assert.equal(outCorrelation.eligible_scope_count, 1);
+  });
