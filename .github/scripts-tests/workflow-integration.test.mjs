@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createGitHubClient } from '../scripts/issue-command.mjs';
 import { fetchWithRetry } from '../scripts/lib/retry.mjs';
-import { ALLOWED_PULL_REQUEST_TARGET_WORKFLOWS } from './validate-workflows.mjs';
+import { ALLOWED_PULL_REQUEST_TARGET_WORKFLOWS, validateWorkflowContent } from './validate-workflows.mjs';
 
 function readWorkflow(name) {
   return fs.readFileSync(`.github/workflows/${name}`, 'utf8');
@@ -18,7 +18,7 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.match(content, /-\s*reopened\b/);
     assert.match(content, /workflow_dispatch:/);
     assert.match(content, /issues:\s*write/);
-    assert.match(content, /pull-requests:\s*read/);
+    assert.match(content, /pull-requests:\s*write/);
     assert.match(content, /contents:\s*read/);
     assert.match(content, /ref:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*github\.event\.repository\.default_branch\s*\}\}/);
     assert.match(content, /node \.github\/scripts\/pr-intake\.mjs/);
@@ -91,6 +91,78 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'success' }), 'run_policy_validator');
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'skipped' }), 'run_policy_validator');
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: true, labelPrResult: 'failure' }), 'cancelled');
+  });
+
+  test('pull-request-policy.yml and pull-request-labeler.yml enforce exact least-privilege write/read permissions and fail validation when downgraded', () => {
+    const policy = readWorkflow('pull-request-policy.yml');
+    const labeler = readWorkflow('pull-request-labeler.yml');
+
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', policy).valid, true);
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', labeler).valid, true);
+
+    // Reusable workflow grants contents: read, issues: write, pull-requests: write
+    assert.match(labeler, /permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write/);
+
+    // Calling label-pr job grants matching permissions while validate-policy stays strictly read-only
+    assert.match(policy, /label-pr:[\s\S]*?permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write\r?\n\s+uses:/);
+    assert.match(policy, /validate-policy:[\s\S]*?permissions:\r?\n\s+contents:\s*read\r?\n\s+pull-requests:\s*read\r?\n\s+issues:\s*read\r?\n\s+runs-on:/);
+
+    // Reducing labeler permissions to read-only must fail validation
+    const downgradedLabelerPrRead = labeler.replace('pull-requests: write', 'pull-requests: read');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', downgradedLabelerPrRead).valid, false);
+
+    const downgradedLabelerIssuesRead = labeler.replace('issues: write', 'issues: read');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', downgradedLabelerIssuesRead).valid, false);
+
+    // Reducing caller label-pr job permissions to read-only must fail validation
+    const downgradedCallerPrRead = policy.replace(
+      /label-pr:([\s\S]*?)pull-requests:\s*write/,
+      'label-pr:$1pull-requests: read'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', downgradedCallerPrRead).valid, false);
+
+    const downgradedCallerIssuesRead = policy.replace(
+      /label-pr:([\s\S]*?)issues:\s*write/,
+      'label-pr:$1issues: read'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', downgradedCallerIssuesRead).valid, false);
+
+    // Elevating validate-policy to write must fail validation
+    const elevatedValidator = policy.replace(
+      /(validate-policy:[\s\S]*?)issues:\s*read/,
+      '$1issues: write'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', elevatedValidator).valid, false);
+
+    // Caller (label-pr) and reusable labeler (pull-request-labeler.yml) must have matching permission scopes
+    const extractPermissionEntries = (block) =>
+      [...block.matchAll(/^\s+(contents|issues|pull-requests|actions):\s*(read|write)\b/gm)]
+        .map(m => `${m[1]}:${m[2]}`)
+        .sort();
+    const labelPrBlock = policy.match(/label-pr:[\s\S]*?uses:/)[0];
+    assert.deepEqual(extractPermissionEntries(labelPrBlock), extractPermissionEntries(labeler));
+
+    // Using write-all in any workflow must fail validation
+    const writeAllWorkflow = labeler.replace(/permissions:[\s\S]*?pull-requests:\s*write/, 'permissions: write-all');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', writeAllWorkflow).valid, false);
+  });
+
+  test('pull-request-intake.yml enforces contents: read, issues: write, and pull-requests: write and fails validation if downgraded', () => {
+    const intake = readWorkflow('pull-request-intake.yml');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', intake).valid, true);
+    assert.match(intake, /permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write/);
+
+    const downgradedPrRead = intake.replace('pull-requests: write', 'pull-requests: read');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', downgradedPrRead).valid, false);
+
+    const downgradedIssuesRead = intake.replace('issues: write', 'issues: read');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', downgradedIssuesRead).valid, false);
+
+    const excessContentsWrite = intake.replace('contents: read', 'contents: write');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', excessContentsWrite).valid, false);
+
+    const intakeWriteAll = intake.replace(/permissions:[\s\S]*?pull-requests:\s*write/, 'permissions: write-all');
+    assert.equal(validateWorkflowContent('pull-request-intake.yml', intakeWriteAll).valid, false);
   });
 
   test('createGitHubClient retries transient 5xx/429 errors, never retries 403/404, and paginates files & labels', async () => {
