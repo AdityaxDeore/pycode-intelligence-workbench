@@ -374,20 +374,34 @@ Thank you for your interest, and we encourage you to explore other open issues i
 
 /**
  * Welcome response for newly opened pull requests.
+ * Avoids falsely claiming CI has completed; directs contributors to CI checks, guidelines, and WhatsApp coordination.
  * @param {string} username - PR author login
  * @param {number} prNumber - Pull request number
+ * @param {string} [owner='KartikeyG-world'] - Repository owner
+ * @param {string} [repo='pycode-intelligence-workbench'] - Repository name
  * @returns {string} Markdown formatted comment body
  */
-export function welcomePullRequest(username, prNumber) {
+export function welcomePullRequest(
+  username,
+  prNumber,
+  owner = 'KartikeyG-world',
+  repo = 'pycode-intelligence-workbench'
+) {
+  const contributingUrl = `https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md`;
+
   return `${MARKERS.PR_INTAKE}
 Hi @${username},
 
 Thank you for submitting PR #${prNumber} to the **Python Code Intelligence & Performance Workbench**!
 
-We have received your contribution. Initial automated CI checks have completed (see the CI summary above), and a maintainer or mentor will review your pull request, verify WOCS requirements, and assign the appropriate difficulty level.
+### 🔄 Automated Checks & Next Contribution Steps
+- **Independent CI & Policy Checks:** Automated CI tests (\`Pull Request CI\`) and contribution policy checks (\`Validate Contribution & WOCS Policy\`) run independently on your pull request. Once CI finishes, a status summary will be posted separately.
+- **Checklist Verification:** Please ensure your PR description links your assigned issue (e.g., \`Closes #<issue-number>\`), confirms assignment, includes exact verification commands/outcomes, and completes the AI assistance disclosure.
+- **Maintainer Review & Scoring:** A maintainer or mentor will review your changes, verify WOCS eligibility, and apply the appropriate difficulty level (\`/level 1\`, \`/level 2\`, or \`/level 3\`) when applicable.
+- **Contribution Guidelines:** Please review [CONTRIBUTING.md](${contributingUrl}) for branch, testing, and static-analysis boundary requirements.
 
 ### 📲 Important — Contributor Coordination
-Joining our official WhatsApp group is important for the further contribution steps and project coordination.
+Joining our official WhatsApp group is important for further contribution steps and project coordination.
 
 Please join the group immediately:
 👉 [Join the Official WhatsApp Group](${WHATSAPP_GROUP_URL})

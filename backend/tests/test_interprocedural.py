@@ -1,6 +1,9 @@
+import ast
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
+from app.analyzers.call_graph import CallGraph
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.function_index import FunctionIndex
 
 
 @pytest.fixture
@@ -575,3 +578,239 @@ def process_dynamic(values):
     assert err is None
     res = analyzer.analyze(tree)
     assert not any("string concatenation" in hint.lower() for hint in res.optimization_suggestions)
+
+
+# ======================================================================
+# TEST GROUP: ISSUE #42 - ALL PYTHON PARAMETER KINDS
+# ======================================================================
+# FunctionIndex._index_scope() used to build function parameters from
+# stmt.args.args only, so positional-only (posonlyargs), keyword-only
+# (kwonlyargs), *args (vararg) and **kwargs (kwarg) were dropped and then
+# misclassified as non-parameter aliases by the call graph, corrupting
+# input-size propagation. These tests fail before the fix and pass after.
+
+
+def _build_index_and_graph(code):
+    """Parse code and return the (FunctionIndex, CallGraph) pair for it."""
+    index = FunctionIndex.from_ast(ast.parse(code))
+    return index, CallGraph(index)
+
+
+def _function_info(index, name):
+    """Return the single FunctionInfo with the given name, or fail."""
+    matches = [info for info in index.functions.values() if info.name == name]
+    assert len(matches) == 1, f"expected exactly one function named {name!r}"
+    return matches[0]
+
+
+def _call_site_categories(graph, caller_name, callee_name):
+    """Map call-site argument detail -> category for one caller/callee pair."""
+    caller_id = next(
+        fid for fid, info in graph.index.functions.items() if info.name == caller_name
+    )
+    callee_id = next(
+        fid for fid, info in graph.index.functions.items() if info.name == callee_name
+    )
+    categories = {}
+    for site in graph.call_sites:
+        if site.caller_id == caller_id and site.callee_id == callee_id:
+            for classification in site.arg_classifications:
+                categories[classification["detail"]] = classification["category"]
+    return categories
+
+
+def test_issue_42_all_parameter_kinds_are_indexed_with_category():
+    """Repro (issue #42): every parameter kind is indexed, with its kind."""
+    code = """
+def process(x, y, /, z, *args, k, **kwargs):
+    return x
+"""
+    index, _graph = _build_index_and_graph(code)
+    info = _function_info(index, "process")
+    # Declaration order, with all five categories preserved (not flattened).
+    assert info.parameters == ["x", "y", "z", "args", "k", "kwargs"]
+    assert info.parameter_kinds == {
+        "x": "positional_only",
+        "y": "positional_only",
+        "z": "positional_or_keyword",
+        "args": "var_positional",
+        "k": "keyword_only",
+        "kwargs": "var_keyword",
+    }
+    # Positional index mapping: posonlyargs + args, in order.
+    assert info.positional_parameters == ["x", "y", "z"]
+    assert {"x", "y", "z", "args", "k", "kwargs"} <= info.local_variables
+    assert info.param_annotations == {}
+    assert info.parameter_defaults == {name: None for name in info.parameters}
+    serialized = info.to_dict()
+    assert serialized["parameter_kinds"] == info.parameter_kinds
+    assert serialized["positional_parameters"] == ["x", "y", "z"]
+    assert serialized["parameter_defaults"] == info.parameter_defaults
+
+
+def test_issue_42_all_parameter_kinds_propagate_input_size():
+    """Repro (issue #42): each parameter kind propagates input size to callees."""
+    code = """
+def helper(v):
+    return v
+
+def process(x, y, /, z, *args, k, **kwargs):
+    helper(x)
+    helper(y)
+    helper(z)
+    helper(k)
+    helper(*args)
+    helper(**kwargs)
+    helper(1)
+"""
+    index, graph = _build_index_and_graph(code)
+    assert _function_info(index, "process").parameters == [
+        "x", "y", "z", "args", "k", "kwargs",
+    ]
+    # No parameter may be misclassified as a non-parameter alias (or unknown).
+    assert _call_site_categories(graph, "process", "helper") == {
+        "x": "SAME_INPUT_SIZE",
+        "y": "SAME_INPUT_SIZE",
+        "z": "SAME_INPUT_SIZE",
+        "k": "SAME_INPUT_SIZE",
+        "args": "SAME_INPUT_SIZE",
+        "kwargs": "SAME_INPUT_SIZE",
+        "1": "CONSTANT",
+    }
+
+
+def test_issue_42_parameter_kind_markers_are_cost_neutral(analyzer, parser):
+    """Metamorphic: '/' and '*' markers must not change edges or costs."""
+    plain = """
+def helper(arr):
+    total = 0
+    for item in arr:
+        total += item
+    return total
+
+def fn(a, b, c):
+    helper(a)
+    helper(b)
+    helper(c)
+"""
+    marked = plain.replace("def fn(a, b, c):", "def fn(a, /, b, *, c):")
+    plain_index, plain_graph = _build_index_and_graph(plain)
+    marked_index, marked_graph = _build_index_and_graph(marked)
+    plain_fn = _function_info(plain_index, "fn")
+    marked_fn = _function_info(marked_index, "fn")
+    assert plain_fn.parameters == marked_fn.parameters == ["a", "b", "c"]
+    # 'c' stops being positional once it is keyword-only; that is the point
+    # of the marker, so only the edge classifications and costs must match.
+    assert plain_fn.positional_parameters == ["a", "b", "c"]
+    assert marked_fn.positional_parameters == ["a", "b"]
+    # ... while the category of each name still differs, i.e. kinds are kept.
+    assert plain_fn.parameter_kinds["a"] != marked_fn.parameter_kinds["a"]
+    assert plain_fn.parameter_kinds["c"] != marked_fn.parameter_kinds["c"]
+
+    def _edges(graph):
+        return sorted(
+            (
+                site.caller_id,
+                site.callee_id,
+                tuple(c["category"] for c in site.arg_classifications),
+            )
+            for site in graph.call_sites
+        )
+
+    assert _edges(plain_graph) == _edges(marked_graph)
+    plain_tree, plain_err = parser.parse_code(plain)
+    assert plain_err is None
+    plain_res = analyzer.analyze(plain_tree)
+    marked_tree, marked_err = parser.parse_code(marked)
+    assert marked_err is None
+    marked_res = analyzer.analyze(marked_tree)
+    assert plain_res.time_complexity == marked_res.time_complexity == "O(n)"
+
+
+def test_issue_42_parameter_kind_edge_cases():
+    """Edge cases: bare '*', self/cls as positional-only, async def, defaults."""
+    bare_star = """
+def fn(a, *, b):
+    return a
+"""
+    index, _graph = _build_index_and_graph(bare_star)
+    info = _function_info(index, "fn")
+    assert info.parameters == ["a", "b"]
+    assert info.parameter_kinds == {
+        "a": "positional_or_keyword",
+        "b": "keyword_only",
+    }
+    assert info.positional_parameters == ["a"]
+
+    methods = """
+class Worker:
+    def method(self, /, x):
+        return x
+
+    @classmethod
+    def create(cls, /, name):
+        return cls(name)
+"""
+    index, _graph = _build_index_and_graph(methods)
+    method = _function_info(index, "method")
+    assert method.parameters == ["self", "x"]
+    assert method.parameter_kinds == {
+        "self": "positional_only",
+        "x": "positional_or_keyword",
+    }
+    assert method.func_type == "method"
+    create = _function_info(index, "create")
+    assert create.parameters == ["cls", "name"]
+    assert create.parameter_kinds["cls"] == "positional_only"
+
+    async_and_defaults = """
+async def fetch(url, *args, timeout=5, **kwargs):
+    return url
+
+def with_defaults(a, b=1, /, c=2, *args, d=3, e, **kwargs):
+    return a
+"""
+    index, _graph = _build_index_and_graph(async_and_defaults)
+    fetch = _function_info(index, "fetch")
+    assert fetch.is_async is True
+    assert fetch.parameters == ["url", "args", "timeout", "kwargs"]
+    assert fetch.parameter_kinds == {
+        "url": "positional_or_keyword",
+        "args": "var_positional",
+        "timeout": "keyword_only",
+        "kwargs": "var_keyword",
+    }
+    assert fetch.parameter_defaults == {
+        "url": None,
+        "args": None,
+        "timeout": "5",
+        "kwargs": None,
+    }
+    # defaults align to the tail of posonlyargs + args; kw_defaults align
+    # one-to-one with kwonlyargs, with None where a keyword-only arg has
+    # no default (e has none, even though it follows defaulted d).
+    with_defaults = _function_info(index, "with_defaults")
+    assert with_defaults.parameters == ["a", "b", "c", "args", "d", "e", "kwargs"]
+    assert with_defaults.parameter_defaults == {
+        "a": None,
+        "b": "1",
+        "c": "2",
+        "args": None,
+        "d": "3",
+        "e": None,
+        "kwargs": None,
+    }
+
+    annotated = """
+def fn(x: int, /, *args: str, k: float, **kwargs: bool) -> None:
+    return None
+"""
+    index, _graph = _build_index_and_graph(annotated)
+    info = _function_info(index, "fn")
+    assert info.parameters == ["x", "args", "k", "kwargs"]
+    assert info.param_annotations == {
+        "x": "int",
+        "args": "str",
+        "k": "float",
+        "kwargs": "bool",
+    }

@@ -11,6 +11,9 @@
  */
 
 import { MARKERS } from './lib/response-templates.mjs';
+import { isTrustedBotComment } from './lib/constants.mjs';
+import { fetchWithRetry, isTransientHttpStatus, isAmbiguousOrTransientWriteError } from './lib/retry.mjs';
+import { resolvePullRequestFromWorkflowRun } from './lib/workflow-run-pr.mjs';
 
 export const EXPECTED_JOBS = [
   'Backend Validation (Python 3.11)',
@@ -129,13 +132,15 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
     return { handled: false, reason: 'No workflow_run found in event' };
   }
 
-  // 1. Identify related pull request using trusted metadata
-  const pullRequests = run.pull_requests;
-  if (!pullRequests || !Array.isArray(pullRequests) || pullRequests.length === 0) {
-    return { handled: false, reason: 'No associated pull request found in workflow_run metadata' };
+  // 1. Identify and SHA-verify related pull request (supports both same-repo and fork PRs)
+  const resolution = await resolvePullRequestFromWorkflowRun({ client, run, fetchFn });
+  if (!resolution.verified || !resolution.prNumber) {
+    const reason = resolution.reason || 'No associated pull request found in workflow_run metadata';
+    console.warn(`Skipping PR CI summary: ${reason}`);
+    return { handled: false, reason };
   }
 
-  const prNumber = pullRequests[0].number;
+  const prNumber = resolution.prNumber;
   const runId = run.id;
   const runUrl = run.html_url || '';
   const overallConclusion = run.conclusion || 'unknown';
@@ -143,16 +148,20 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
   let jobs = [];
   let errorMessage = null;
 
-  // 2. Query trusted GitHub API for jobs list
+  // 2. Query trusted GitHub API for jobs list (bounded retry on transient 408/429/5xx)
   try {
-    const jobsRes = await fetchFn(`https://api.github.com/repos/${client.owner}/${client.repo}/actions/runs/${runId}/jobs`, {
-      headers: {
-        'Accept': 'application/vnd.github+json',
-        'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'pycode-maintainer-automation'
+    const jobsRes = await fetchWithRetry(
+      fetchFn,
+      `https://api.github.com/repos/${client.owner}/${client.repo}/actions/runs/${runId}/jobs`,
+      {
+        headers: {
+          'Accept': 'application/vnd.github+json',
+          'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'pycode-maintainer-automation'
+        }
       }
-    });
+    );
 
     if (!jobsRes.ok) {
       errorMessage = `GitHub API error fetching jobs (HTTP ${jobsRes.status})`;
@@ -179,107 +188,167 @@ export async function handleWorkflowRunCompleted({ client, event, fetchFn = glob
     errorMessage
   });
 
-  // 3. Search for existing bot-managed comment across all pages with reliable pagination
-  let existingCommentId = null;
-  let page = 1;
-  const perPage = 100;
+  const authHeaders = {
+    'Accept': 'application/vnd.github+json',
+    'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'pycode-maintainer-automation'
+  };
 
-  while (true) {
-    let commentsRes;
-    try {
-      commentsRes = await fetchFn(
-        `https://api.github.com/repos/${client.owner}/${client.repo}/issues/${prNumber}/comments?per_page=${perPage}&page=${page}`,
-        {
-          headers: {
-            'Accept': 'application/vnd.github+json',
-            'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
-            'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'pycode-maintainer-automation'
-          }
-        }
+  // 3. Search for existing trusted bot-managed comment across all pages with reliable pagination
+  async function findExistingSummaryCommentId() {
+    let page = 1;
+    const perPage = 100;
+
+    while (true) {
+      let commentsRes;
+      try {
+        commentsRes = await fetchWithRetry(
+          fetchFn,
+          `https://api.github.com/repos/${client.owner}/${client.repo}/issues/${prNumber}/comments?per_page=${perPage}&page=${page}`,
+          { headers: authHeaders }
+        );
+      } catch (err) {
+        throw new Error(`Failed to query issue comments for PR #${prNumber} on page ${page}: ${err.message}`);
+      }
+
+      if (!commentsRes || !commentsRes.ok) {
+        const status = commentsRes?.status || 'unknown';
+        throw new Error(`Failed to list comments for PR #${prNumber} (HTTP ${status}): cannot safely determine existing summary status`);
+      }
+
+      let comments;
+      try {
+        comments = await commentsRes.json();
+      } catch (err) {
+        throw new Error(`Failed to parse comments JSON for PR #${prNumber} on page ${page}: ${err.message}`);
+      }
+
+      if (!Array.isArray(comments)) {
+        throw new Error(`Malformed comments payload for PR #${prNumber} on page ${page}`);
+      }
+
+      const existing = comments.find(
+        c => isTrustedBotComment(c) && c.body && c.body.includes(MARKERS.PR_CI_SUMMARY)
       );
-    } catch (err) {
-      throw new Error(`Failed to query issue comments for PR #${prNumber} on page ${page}: ${err.message}`);
-    }
+      if (existing) {
+        return existing.id;
+      }
 
-    if (!commentsRes || !commentsRes.ok) {
-      const status = commentsRes?.status || 'unknown';
-      throw new Error(`Failed to list comments for PR #${prNumber} (HTTP ${status}): cannot safely determine existing summary status`);
+      if (comments.length < perPage) {
+        return null;
+      }
+      page++;
     }
-
-    let comments;
-    try {
-      comments = await commentsRes.json();
-    } catch (err) {
-      throw new Error(`Failed to parse comments JSON for PR #${prNumber} on page ${page}: ${err.message}`);
-    }
-
-    if (!Array.isArray(comments)) {
-      throw new Error(`Malformed comments payload for PR #${prNumber} on page ${page}`);
-    }
-
-    const existing = comments.find(c => c.body && c.body.includes(MARKERS.PR_CI_SUMMARY));
-    if (existing) {
-      existingCommentId = existing.id;
-      break;
-    }
-
-    if (comments.length < perPage) {
-      break;
-    }
-    page++;
   }
 
-  if (existingCommentId) {
-    // Update existing comment
+  // Deterministic full-body overwrite of a known comment ID is explicitly idempotent.
+  async function patchSummaryComment(commentId) {
     let updateRes;
     try {
-      updateRes = await fetchFn(`https://api.github.com/repos/${client.owner}/${client.repo}/issues/comments/${existingCommentId}`, {
-        method: 'PATCH',
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
-          'Content-Type': 'application/json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'pycode-maintainer-automation'
+      updateRes = await fetchWithRetry(
+        fetchFn,
+        `https://api.github.com/repos/${client.owner}/${client.repo}/issues/comments/${commentId}`,
+        {
+          method: 'PATCH',
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: commentBody })
         },
-        body: JSON.stringify({ body: commentBody })
-      });
+        { idempotent: true }
+      );
     } catch (err) {
-      throw new Error(`Failed to update PR summary comment #${existingCommentId}: ${err.message}`);
+      throw new Error(`Failed to update PR summary comment #${commentId}: ${err.message}`);
     }
 
     if (!updateRes || !updateRes.ok) {
       const status = updateRes?.status || 'unknown';
-      throw new Error(`Failed to update PR summary comment #${existingCommentId}: HTTP ${status}`);
+      throw new Error(`Failed to update PR summary comment #${commentId}: HTTP ${status}`);
     }
-    return { handled: true, action: 'comment_updated', prNumber, commentId: existingCommentId };
-  } else {
-    // Create new comment if none exists
+    return { handled: true, action: 'comment_updated', prNumber, commentId };
+  }
+
+  // Non-idempotent POST creation: never blindly retried by fetchWithRetry.
+  async function postSummaryCommentOnce() {
     let createRes;
     try {
-      createRes = await fetchFn(`https://api.github.com/repos/${client.owner}/${client.repo}/issues/${prNumber}/comments`, {
-        method: 'POST',
-        headers: {
-          'Accept': 'application/vnd.github+json',
-          'Authorization': `Bearer ${process.env.GITHUB_TOKEN}`,
-          'Content-Type': 'application/json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'pycode-maintainer-automation'
-        },
-        body: JSON.stringify({ body: commentBody })
-      });
+      createRes = await fetchWithRetry(
+        fetchFn,
+        `https://api.github.com/repos/${client.owner}/${client.repo}/issues/${prNumber}/comments`,
+        {
+          method: 'POST',
+          headers: { ...authHeaders, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ body: commentBody })
+        }
+      );
     } catch (err) {
-      throw new Error(`Failed to create PR summary comment on #${prNumber}: ${err.message}`);
+      return { res: null, err };
     }
+    return { res: createRes, err: null };
+  }
 
-    if (!createRes || !createRes.ok) {
-      const status = createRes?.status || 'unknown';
-      throw new Error(`Failed to create PR summary comment on #${prNumber}: HTTP ${status}`);
-    }
-    const createdData = await createRes.json().catch(() => ({}));
+  const existingCommentId = await findExistingSummaryCommentId();
+
+  if (existingCommentId) {
+    return patchSummaryComment(existingCommentId);
+  }
+
+  const firstAttempt = await postSummaryCommentOnce();
+  if (firstAttempt.res && firstAttempt.res.ok) {
+    const createdData = await firstAttempt.res.json().catch(() => ({}));
     return { handled: true, action: 'comment_created', prNumber, commentId: createdData?.id };
   }
+
+  const isAmbiguousOrTransient = firstAttempt.err
+    ? isAmbiguousOrTransientWriteError(firstAttempt.err)
+    : (!firstAttempt.res || isTransientHttpStatus(firstAttempt.res.status));
+
+  if (!isAmbiguousOrTransient) {
+    if (firstAttempt.err) {
+      throw new Error(`Failed to create PR summary comment on #${prNumber}: ${firstAttempt.err.message}`);
+    }
+    const status = firstAttempt.res?.status || 'unknown';
+    throw new Error(`Failed to create PR summary comment on #${prNumber}: HTTP ${status}`);
+  }
+
+  // Ambiguous network/transient failure on initial POST: reconcile complete paginated history first.
+  const reconciledCommentId = await findExistingSummaryCommentId();
+  if (reconciledCommentId) {
+    const updated = await patchSummaryComment(reconciledCommentId);
+    return { ...updated, reconciled: true };
+  }
+
+  // Confirmed absent -> issue at most one recovery POST.
+  const secondAttempt = await postSummaryCommentOnce();
+  if (secondAttempt.res && secondAttempt.res.ok) {
+    const createdData = await secondAttempt.res.json().catch(() => ({}));
+    return { handled: true, action: 'comment_created', prNumber, commentId: createdData?.id, reconciled: true };
+  }
+
+  const secondIsAmbiguousOrTransient = secondAttempt.err
+    ? isAmbiguousOrTransientWriteError(secondAttempt.err)
+    : (!secondAttempt.res || isTransientHttpStatus(secondAttempt.res.status));
+
+  if (!secondIsAmbiguousOrTransient) {
+    if (secondAttempt.err) {
+      throw new Error(`Failed to create PR summary comment on #${prNumber}: ${secondAttempt.err.message}`);
+    }
+    const status = secondAttempt.res?.status || 'unknown';
+    throw new Error(`Failed to create PR summary comment on #${prNumber}: HTTP ${status}`);
+  }
+
+  // Ambiguous recovery POST: perform reconciliation only, never issue a third POST.
+  const finalReconciledId = await findExistingSummaryCommentId();
+  if (finalReconciledId) {
+    const updated = await patchSummaryComment(finalReconciledId);
+    return { ...updated, reconciled: true };
+  }
+
+  const recoveryReason = secondAttempt.err
+    ? secondAttempt.err.message
+    : `HTTP ${secondAttempt.res?.status || 'unknown'}`;
+  throw new Error(
+    `Failed to create PR summary comment on #${prNumber} after recovery POST (${recoveryReason}); final reconciliation confirmed marker absent`
+  );
 }
 
 // CLI runner

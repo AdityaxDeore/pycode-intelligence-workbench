@@ -8,28 +8,63 @@ on:
       - reopened
       - edited
       - ready_for_review
+      - labeled
+      - unlabeled
   workflow_dispatch:
     inputs:
       pr_number:
         description: "Pull request number to evaluate"
         required: true
         type: number
+      run_labeler:
+        description: "Run automatic PR labeling before policy validation"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   pull-requests: read
-  issues: read
+  issues: write
 
 concurrency:
   group: pr-policy-${{ github.event.pull_request.number || github.event.inputs.pr_number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  label-pr:
+    if: >-
+      (github.event_name == 'pull_request_target' &&
+       github.event.action != 'labeled' &&
+       github.event.action != 'unlabeled') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_labeler)
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    uses: ./.github/workflows/pull-request-labeler.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number || inputs.pr_number }}
+
   validate-policy:
     name: Validate Contribution & WOCS Policy
+    needs: [label-pr]
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Verify Automatic Labeler Dependency
+        if: ${{ needs.label-pr.result != 'success' && needs.label-pr.result != 'skipped' }}
+        env:
+          LABEL_PR_RESULT: ${{ needs.label-pr.result }}
+        run: |
+          echo "::error::Cannot run PR policy validation because automatic labeling (label-pr) did not succeed (result: ${LABEL_PR_RESULT})."
+          exit 1
+
       - name: Check out repository (trusted base branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
