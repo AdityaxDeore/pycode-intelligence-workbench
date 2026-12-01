@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createGitHubClient } from '../scripts/issue-command.mjs';
 import { fetchWithRetry } from '../scripts/lib/retry.mjs';
-import { ALLOWED_PULL_REQUEST_TARGET_WORKFLOWS } from './validate-workflows.mjs';
+import { ALLOWED_PULL_REQUEST_TARGET_WORKFLOWS, validateWorkflowContent } from './validate-workflows.mjs';
 
 function readWorkflow(name) {
   return fs.readFileSync(`.github/workflows/${name}`, 'utf8');
@@ -91,6 +91,48 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'success' }), 'run_policy_validator');
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'skipped' }), 'run_policy_validator');
     assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: true, labelPrResult: 'failure' }), 'cancelled');
+  });
+
+  test('pull-request-policy.yml and pull-request-labeler.yml enforce exact least-privilege write/read permissions and fail validation when downgraded', () => {
+    const policy = readWorkflow('pull-request-policy.yml');
+    const labeler = readWorkflow('pull-request-labeler.yml');
+
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', policy).valid, true);
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', labeler).valid, true);
+
+    // Reusable workflow grants contents: read, issues: write, pull-requests: write
+    assert.match(labeler, /permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write/);
+
+    // Calling label-pr job grants matching permissions while validate-policy stays strictly read-only
+    assert.match(policy, /label-pr:[\s\S]*?permissions:\r?\n\s+contents:\s*read\r?\n\s+issues:\s*write\r?\n\s+pull-requests:\s*write\r?\n\s+uses:/);
+    assert.match(policy, /validate-policy:[\s\S]*?permissions:\r?\n\s+contents:\s*read\r?\n\s+pull-requests:\s*read\r?\n\s+issues:\s*read\r?\n\s+runs-on:/);
+
+    // Reducing labeler permissions to read-only must fail validation
+    const downgradedLabelerPrRead = labeler.replace('pull-requests: write', 'pull-requests: read');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', downgradedLabelerPrRead).valid, false);
+
+    const downgradedLabelerIssuesRead = labeler.replace('issues: write', 'issues: read');
+    assert.equal(validateWorkflowContent('pull-request-labeler.yml', downgradedLabelerIssuesRead).valid, false);
+
+    // Reducing caller label-pr job permissions to read-only must fail validation
+    const downgradedCallerPrRead = policy.replace(
+      /label-pr:([\s\S]*?)pull-requests:\s*write/,
+      'label-pr:$1pull-requests: read'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', downgradedCallerPrRead).valid, false);
+
+    const downgradedCallerIssuesRead = policy.replace(
+      /label-pr:([\s\S]*?)issues:\s*write/,
+      'label-pr:$1issues: read'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', downgradedCallerIssuesRead).valid, false);
+
+    // Elevating validate-policy to write must fail validation
+    const elevatedValidator = policy.replace(
+      /(validate-policy:[\s\S]*?)issues:\s*read/,
+      '$1issues: write'
+    );
+    assert.equal(validateWorkflowContent('pull-request-policy.yml', elevatedValidator).valid, false);
   });
 
   test('createGitHubClient retries transient 5xx/429 errors, never retries 403/404, and paginates files & labels', async () => {
