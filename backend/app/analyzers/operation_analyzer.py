@@ -216,7 +216,11 @@ def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
     # A nested comprehension is dynamic unless every generator iterates a
     # provably constant-sized collection (e.g. range(<int_const>)).
     if isinstance(elt, (ast.ListComp, ast.SetComp, ast.DictComp)):
-        return not all(_is_constant_sized_iter(gen.iter) for gen in elt.generators)
+        if not all(_is_constant_sized_iter(gen.iter) for gen in elt.generators):
+            return True
+        if isinstance(elt, ast.DictComp):
+            return _has_dynamic_inner_allocation(elt.key) or _has_dynamic_inner_allocation(elt.value)
+        return _has_dynamic_inner_allocation(elt.elt)
     # A collection literal is dynamic only when one of its elements is.
     if isinstance(elt, (ast.List, ast.Tuple, ast.Set)):
         return any(_has_dynamic_inner_allocation(element) for element in elt.elts)

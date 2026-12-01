@@ -2499,3 +2499,20 @@ def scale_b(values):
     res_b = analyzer.analyze(ast.parse(code_b))
     assert res_a.space_complexity == res_b.space_complexity == "O(n)"
     assert res_a.time_complexity == res_b.time_complexity == "O(n)"
+
+
+def test_139_nested_comprehension_with_constant_sized_inner_iteration_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 139: Issue #36 - A nested comprehension whose inner comprehension
+    iterates a constant number of times is still quadratic when each inner
+    iteration allocates a variable-sized collection: [[[0] * n for _ in
+    range(10)] for _ in range(n)] allocates O(n^2) in total, so the
+    constant-sized inner iteration must not hide the allocation inside it.
+    """
+    code = """
+def make_nested(n):
+    return [[[0] * n for _ in range(10)] for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
