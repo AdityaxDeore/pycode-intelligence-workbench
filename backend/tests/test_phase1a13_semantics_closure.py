@@ -2,6 +2,7 @@ import ast
 import sys
 import pytest
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.operation_analyzer import OperationAnalyzer
 from app.analyzers.ast_parser import SafeASTParser
 from app.schemas.analysis import AnalyzeResponse
 from app.analyzers.complexity_classes import ComplexityClass
@@ -14,6 +15,22 @@ _requires_pep695 = pytest.mark.skipif(
 @pytest.fixture
 def analyzer() -> ComplexityAnalyzer:
     return ComplexityAnalyzer()
+
+
+def _allocation_kinds(code: str, func_name: str):
+    """(type, complexity) pairs the OperationAnalyzer records for one function.
+
+    This is the focused classification assertion: it checks what the outer
+    comprehension itself was recorded as, rather than only the aggregate
+    time/space complexity of the whole function.
+    """
+    tree = ast.parse(code)
+    func = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == func_name
+    )
+    report = OperationAnalyzer().analyze(func)
+    return [(a["type"], a["complexity"]) for a in report.detected_allocations]
 
 
 # ==============================================================================
@@ -2293,3 +2310,502 @@ def test_126_factorial_and_exponential_with_independent_poly_multiplier_pareto()
     assert dom_fwd.big_o in expected
     assert dom_rev.big_o in expected
     assert dom_fwd.big_o == dom_rev.big_o
+
+
+# ======================================================================
+# 18. SCALAR MULTIPLICATION IN COMPREHENSIONS VS MATRIX ALLOCATION (Tests 127 - 138)
+# ======================================================================
+
+
+def test_127_scalar_multiplication_in_comprehension_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 127: Issue #36 - Scalar multiplication in a comprehension allocates a
+    1-D list: [value * 2 for value in values] is O(n) space and O(n) time, not a matrix.
+    """
+    code = """
+def scale_values(values):
+    return [value * 2 for value in values]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_128_matrix_comprehension_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 128: Issue #36 - [[0] * n for _ in range(n)] allocates a 2-D matrix:
+    O(n²) space and O(n²) time.
+    """
+    code = """
+def make_matrix(n):
+    return [[0] * n for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_129_nested_comprehension_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 129: Issue #36 - [[0 for _ in range(n)] for _ in range(n)] allocates a
+    2-D matrix: O(n²) space and O(n²) time.
+    """
+    code = """
+def nested_comp(n):
+    return [[0 for _ in range(n)] for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_130_scaled_matrix_rows_are_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 130: Issue #36 - [[v * 2 for v in row] for row in matrix] allocates a
+    new matrix: O(n²) space and O(n²) time.
+    """
+    code = """
+def scaled_rows(matrix):
+    return [[v * 2 for v in row] for row in matrix]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_131_constant_sized_inner_collection_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 131: Issue #36 - A constant-sized inner collection allocates O(n)
+    total: [[x] for x in values] and [[0] * 3 for _ in range(n)] are O(n) space
+    and O(n) time.
+    """
+    code = """
+def const_inner(values):
+    return [[x] for x in values]
+
+
+def const_mult_inner(n):
+    return [[0] * 3 for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["const_inner"]["space_complexity"] == "O(n)"
+    assert fa["const_mult_inner"]["space_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_132_list_multiplication_by_variable_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 132: Issue #36 - [0] * n allocates a 1-D array: O(n) space and O(n) time.
+    """
+    code = """
+def list_mult_n(n):
+    return [0] * n
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_133_scalar_arithmetic_variants_are_linear(analyzer: ComplexityAnalyzer):
+    """Test 133: Issue #36 - Scalar arithmetic in a comprehension is 1-D: [v + 1 ...],
+    [v - 1 ...], [v / 2 ...] and [(y := v * 2) ...] are O(n) space and O(n) time.
+    """
+    code = """
+def add_one(values):
+    return [v + 1 for v in values]
+
+
+def sub_one(values):
+    return [v - 1 for v in values]
+
+
+def halve(values):
+    return [v / 2 for v in values]
+
+
+def walrus(values):
+    return [(y := v * 2) for v in values]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_134_set_and_dict_comprehensions_are_linear(analyzer: ComplexityAnalyzer):
+    """Test 134: Issue #36 - Set and dict comprehensions with scalar elements are
+    1-D: {v * 2 for v in values} and {i: v * 2 for i, v in enumerate(values)} are
+    O(n) space and O(n) time, not matrices.
+    """
+    code = """
+def set_comp(values):
+    return {v * 2 for v in values}
+
+
+def dict_comp(values):
+    return {i: v * 2 for i, v in enumerate(values)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+
+
+def test_135_dict_comprehension_with_variable_sized_value_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 135: Issue #36 - A dict comprehension whose value is a variable-sized
+    collection allocates a 2-D structure: {i: [0] * n ...} is O(n²) space and O(n²) time.
+    """
+    code = """
+def dict_of_rows(matrix, n):
+    return {i: [0] * n for i, row in enumerate(matrix)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_136_generator_expression_is_lazy(analyzer: ComplexityAnalyzer):
+    """Test 136: Issue #36 - A generator expression is a lazy frame, not an eager
+    list: (x * 2 for x in values) is O(1) space and O(1) time, not a matrix.
+    """
+    code = """
+def genexp(values):
+    return (x * 2 for x in values)
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(1)"
+    assert res.time_complexity == "O(1)"
+
+
+def test_137_unknown_call_result_is_not_assumed_matrix(analyzer: ComplexityAnalyzer):
+    """Test 137: Issue #36 - A call result is of unknown type, so [make_row(r) ...]
+    is conservatively O(n) space; the analyzer does not assume a matrix. The time
+    is honestly Unknown because the call target is unresolved.
+    """
+    code = """
+def call_rows(rows):
+    return [make_row(r) for r in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    # The call target is unresolved, so the analyzer reports the time as
+    # Unknown instead of inventing a cost; what matters here is that no
+    # O(n²) matrix promotion happens.
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_138_scalar_multiplication_commutes(analyzer: ComplexityAnalyzer):
+    """Test 138: Issue #36 - Metamorphic: swapping the operands of a scalar
+    multiplication does not change the classification: [v * 2 ...] and [2 * v ...]
+    are both O(n) space and O(n) time.
+    """
+    code_a = """
+def scale_a(values):
+    return [v * 2 for v in values]
+    """
+    code_b = """
+def scale_b(values):
+    return [2 * v for v in values]
+    """
+    res_a = analyzer.analyze(ast.parse(code_a))
+    res_b = analyzer.analyze(ast.parse(code_b))
+    assert res_a.space_complexity == res_b.space_complexity == "O(n)"
+    assert res_a.time_complexity == res_b.time_complexity == "O(n)"
+
+
+def test_139_nested_comprehension_with_constant_sized_inner_iteration_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 139: Issue #36 - A nested comprehension whose inner comprehension
+    iterates a constant number of times is still quadratic when each inner
+    iteration allocates a variable-sized collection: [[[0] * n for _ in
+    range(10)] for _ in range(n)] allocates O(n^2) in total, so the
+    constant-sized inner iteration must not hide the allocation inside it.
+    """
+    code = """
+def make_nested(n):
+    return [[[0] * n for _ in range(10)] for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+
+
+def test_140_scalar_multiplication_in_comprehension_records_1d_allocation(analyzer: ComplexityAnalyzer):
+    """Test 140: Issue #36 - Focused classification for scalar multiplication:
+    [value * 2 for value in values] is recorded as a 1-D list comprehension,
+    not a matrix. The aggregate O(n) alone does not prove which allocation
+    the outer comprehension was recorded as.
+    """
+    code = """
+def scale_values(values):
+    return [value * 2 for value in values]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+    assert _allocation_kinds(code, "scale_values") == [("1D List Comprehension", "O(n)")]
+
+
+def test_141_genuine_nested_matrix_allocations_record_matrix(analyzer: ComplexityAnalyzer):
+    """Test 141: Issue #36 - Focused classification for genuine nested matrix
+    allocations: [[0] * n for _ in range(n)] and [[0 for _ in range(n)] for _
+    in range(n)] are both recorded as a 2-D matrix, O(n²) space and O(n²) time.
+    """
+    code = """
+def make_matrix(n):
+    return [[0] * n for _ in range(n)]
+
+
+def nested_comp(n):
+    return [[0 for _ in range(n)] for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    assert _allocation_kinds(code, "make_matrix") == [("2D Matrix / Grid", "O(n²)")]
+    assert _allocation_kinds(code, "nested_comp") == [("2D Matrix / Grid", "O(n²)")]
+
+
+def test_142_constant_sized_inner_collections_record_1d_allocation(analyzer: ComplexityAnalyzer):
+    """Test 142: Issue #36 - Focused classification for constant-sized inner
+    collections: [[x] for x in values] and [[0] * 3 for _ in range(n)] are
+    recorded as 1-D list comprehensions, O(n) space and O(n) time.
+    """
+    code = """
+def const_inner(values):
+    return [[x] for x in values]
+
+
+def const_mult_inner(n):
+    return [[0] * 3 for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["const_inner"]["space_complexity"] == "O(n)"
+    assert fa["const_mult_inner"]["space_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+    assert _allocation_kinds(code, "const_inner") == [("1D List Comprehension", "O(n)")]
+    assert _allocation_kinds(code, "const_mult_inner") == [("1D List Comprehension", "O(n)")]
+
+
+def test_143_constant_bounded_slicing_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 143: Issue #36, review round 2 - A slice bounded by a constant
+    allocates a fixed number of elements per iteration: [row[:10] for row in
+    rows], [row[2:5] for row in rows] and [row[-3:] for row in rows] are O(n)
+    space and O(n) time, not matrices. Each outer comprehension is recorded
+    as a 1-D list comprehension.
+    """
+    code = """
+def get_prefixes(rows):
+    return [row[:10] for row in rows]
+
+
+def get_windows(rows):
+    return [row[2:5] for row in rows]
+
+
+def get_tails(rows):
+    return [row[-3:] for row in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["get_prefixes"]["space_complexity"] == "O(n)"
+    assert fa["get_windows"]["space_complexity"] == "O(n)"
+    assert fa["get_tails"]["space_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n)"
+    assert res.time_complexity == "O(n)"
+    assert _allocation_kinds(code, "get_prefixes") == [("1D List Comprehension", "O(n)")]
+    assert _allocation_kinds(code, "get_windows") == [("1D List Comprehension", "O(n)")]
+    assert _allocation_kinds(code, "get_tails") == [("1D List Comprehension", "O(n)")]
+
+
+def test_144_input_dependent_slicing_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 144: Issue #36, review round 2 - A slice whose size grows with the
+    input allocates a variable-sized collection per iteration: [row[:n] for
+    row in rows], [row[:] for row in rows] and [row[::2] for row in rows] are
+    O(n²) space and O(n²) time, and each outer comprehension is recorded as
+    a matrix allocation.
+    """
+    code = """
+def get_variable_prefixes(rows, n):
+    return [row[:n] for row in rows]
+
+
+def get_full_copies(rows):
+    return [row[:] for row in rows]
+
+
+def get_strided_copies(rows):
+    return [row[::2] for row in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["get_variable_prefixes"]["space_complexity"] == "O(n²)"
+    assert fa["get_full_copies"]["space_complexity"] == "O(n²)"
+    assert fa["get_strided_copies"]["space_complexity"] == "O(n²)"
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    assert _allocation_kinds(code, "get_variable_prefixes") == [("2D Matrix / Grid", "O(n²)")]
+    assert _allocation_kinds(code, "get_full_copies") == [("2D Matrix / Grid", "O(n²)")]
+    assert _allocation_kinds(code, "get_strided_copies") == [("2D Matrix / Grid", "O(n²)")]
+
+
+def test_145_slice_boundary_cases(analyzer: ComplexityAnalyzer):
+    """Test 145: Issue #36, review round 2 - The boundary of the
+    constant-bounded slice rule. Constant-bounded: a fixed step
+    (row[:10:2]), a fixed window from the end (row[-10:-3]), a downward
+    slice from a fixed index (row[10::-1]), a downward slice to a fixed
+    offset from the end (row[:-3:-1]), and a constant slice of a constant
+    slice (row[:10][2:4]). Input-dependent: an open-ended slice
+    (row[5:]), all but the last few (row[:-3]), a call bound
+    (row[:len(x)]), a mixed constant/variable pair (row[2:n]), a variable
+    step (row[:10:n]), and a constant slice of an input-dependent slice
+    (row[:n][2:4], which still copies the whole row first).
+    """
+    code = """
+def get_stepped_prefixes(rows):
+    return [row[:10:2] for row in rows]
+
+
+def get_end_windows(rows):
+    return [row[-10:-3] for row in rows]
+
+
+def get_reversed_heads(rows):
+    return [row[10::-1] for row in rows]
+
+
+def get_reversed_tails(rows):
+    return [row[:-3:-1] for row in rows]
+
+
+def get_chained_prefixes(rows):
+    return [row[:10][2:4] for row in rows]
+
+
+def get_open_ends(rows):
+    return [row[5:] for row in rows]
+
+
+def get_all_but_tail(rows):
+    return [row[:-3] for row in rows]
+
+
+def get_call_bound_prefixes(rows, x):
+    return [row[:len(x)] for row in rows]
+
+
+def get_mixed_prefixes(rows, n):
+    return [row[2:n] for row in rows]
+
+
+def get_variable_step_prefixes(rows, n):
+    return [row[:10:n] for row in rows]
+
+
+def get_chained_variable_prefixes(rows, n):
+    return [row[:n][2:4] for row in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    constant = (
+        "get_stepped_prefixes",
+        "get_end_windows",
+        "get_reversed_heads",
+        "get_reversed_tails",
+        "get_chained_prefixes",
+    )
+    dynamic = (
+        "get_open_ends",
+        "get_all_but_tail",
+        "get_call_bound_prefixes",
+        "get_mixed_prefixes",
+        "get_variable_step_prefixes",
+        "get_chained_variable_prefixes",
+    )
+    for name in constant:
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"] == "O(n)", name
+        assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+    for name in dynamic:
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+
+def test_146_fixed_count_comprehension_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 146: Issue #36, review round 3 - A comprehension that runs a
+    fixed number of times cannot build a matrix: [[0] * n for _ in
+    range(10)] allocates O(n) space and O(n) time, while [[0] * n for _
+    in range(n)] stays O(n²) space and O(n²) time. The outer iteration
+    bound, not just the element, decides the classification, and each
+    case is recorded with its exact allocation kind.
+    """
+    code = """
+def fixed_number_of_rows(n):
+    return [[0] * n for _ in range(10)]
+
+
+def variable_number_of_rows(n):
+    return [[0] * n for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["fixed_number_of_rows"]["space_complexity"] == "O(n)"
+    assert fa["fixed_number_of_rows"]["time_complexity"] == "O(n)"
+    assert fa["variable_number_of_rows"]["space_complexity"] == "O(n²)"
+    assert fa["variable_number_of_rows"]["time_complexity"] == "O(n²)"
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    # The [0] * n inside the element is also recorded as its own linear
+    # array allocation; the point is the comprehension itself is 1-D, not a matrix.
+    assert _allocation_kinds(code, "fixed_number_of_rows") == [
+        ("1D List Comprehension", "O(n)"),
+        ("Linear Array Allocation", "O(n)"),
+    ]
+    assert _allocation_kinds(code, "variable_number_of_rows") == [("2D Matrix / Grid", "O(n²)")]
+
+
+def test_147_fixed_count_bound_needs_every_generator_constant(analyzer: ComplexityAnalyzer):
+    """Test 147: Issue #36, review round 3 - The fixed-count cap applies
+    only when every generator iterates a constant-sized collection:
+    [[0] * n for _ in range(10) for _ in range(n)] still builds a
+    matrix because the second generator iterates n times. The same rule
+    applies to dict comprehensions: {i: [0] * n for i in range(10)} is
+    O(n) space and O(n) time, recorded as a 1-D dict comprehension.
+    """
+    code = """
+def mixed_bounds(n):
+    return [[0] * n for _ in range(10) for _ in range(n)]
+
+
+def fixed_dict_rows(n):
+    return {i: [0] * n for i in range(10)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["mixed_bounds"]["space_complexity"] == "O(n²)"
+    assert fa["mixed_bounds"]["time_complexity"] == "O(n²)"
+    assert fa["fixed_dict_rows"]["space_complexity"] == "O(n)"
+    assert fa["fixed_dict_rows"]["time_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    assert _allocation_kinds(code, "mixed_bounds") == [("2D Matrix / Grid", "O(n²)")]
+    assert _allocation_kinds(code, "fixed_dict_rows") == [
+        ("1D Dict Comprehension", "O(n)"),
+        ("Linear Array Allocation", "O(n)"),
+    ]
