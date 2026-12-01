@@ -365,9 +365,14 @@ class CallGraph:
                             if isinstance(n, ast.Name):
                                 enclosing_loop_bound_vars.add(n.id)
 
-                arg_descs = [self.outer._describe_argument(a) for a in node.args]
+                # Keyword arguments are call arguments too: a keyword-only
+                # parameter can only be supplied by keyword, so classifying
+                # node.args alone could never propagate it (issue #42). The
+                # **kwargs unpacking (a keyword with arg=None) is included as well.
+                call_args = list(node.args) + [kw.value for kw in node.keywords]
+                arg_descs = [self.outer._describe_argument(a) for a in call_args]
                 arg_classifications = self.outer._classify_call_arguments(
-                    node.args, caller_params, active_loop_vars, enclosing_loop_bound_vars
+                    call_args, caller_params, active_loop_vars, enclosing_loop_bound_vars
                 )
 
                 # Check if call is directly awaited
@@ -463,6 +468,10 @@ class CallGraph:
         enclosing_loop_bound_vars = enclosing_loop_bound_vars or set()
         classifications: List[Dict[str, Any]] = []
         for a in args:
+            # Unpack *args so the wrapped name is classified like a plain
+            # argument (issue #42); a Starred node alone fell through to UNKNOWN.
+            if isinstance(a, ast.Starred):
+                a = a.value
             if isinstance(a, ast.Constant):
                 classifications.append({"category": "CONSTANT", "detail": str(a.value)})
             elif isinstance(a, ast.Name):

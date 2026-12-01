@@ -209,6 +209,75 @@ def iter_execution_nodes(
             queue.extend((child, kind) for child in ast.iter_child_nodes(node))
 
 
+def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
+    """Extract all five parameter categories from an ast.arguments node.
+
+    Categories are preserved instead of being flattened into one plain
+    name list, so callers can tell how each parameter may be supplied:
+    ``parameters`` holds every name in declaration order (posonlyargs +
+    args + vararg + kwonlyargs + kwarg); ``parameter_kinds`` maps each
+    name to one of "positional_only", "positional_or_keyword",
+    "var_positional", "keyword_only" or "var_keyword" (mirroring
+    inspect.Parameter.kind names); ``positional_parameters`` holds
+    posonlyargs + args, in order, for positional index mapping;
+    ``param_annotations`` holds annotation strings for annotated
+    parameters in any category; ``parameter_defaults`` maps each name
+    to its default expression (ast.unparse) or None. ``defaults`` align
+    to the tail of posonlyargs + args, while ``kw_defaults`` align
+    one-to-one with kwonlyargs, with None where a keyword-only
+    parameter has no default. *args/**kwargs never have defaults.
+    """
+    posonlyargs = list(args.posonlyargs)
+    plain_args = list(args.args)
+    kwonlyargs = list(args.kwonlyargs)
+    vararg = args.vararg
+    kwarg = args.kwarg
+    parameters = [arg.arg for arg in posonlyargs + plain_args]
+    if vararg is not None:
+        parameters.append(vararg.arg)
+    parameters += [arg.arg for arg in kwonlyargs]
+    if kwarg is not None:
+        parameters.append(kwarg.arg)
+    parameter_kinds = {}
+    for arg in posonlyargs:
+        parameter_kinds[arg.arg] = "positional_only"
+    for arg in plain_args:
+        parameter_kinds[arg.arg] = "positional_or_keyword"
+    if vararg is not None:
+        parameter_kinds[vararg.arg] = "var_positional"
+    for arg in kwonlyargs:
+        parameter_kinds[arg.arg] = "keyword_only"
+    if kwarg is not None:
+        parameter_kinds[kwarg.arg] = "var_keyword"
+    positional_parameters = [arg.arg for arg in posonlyargs + plain_args]
+    annotated_args = posonlyargs + plain_args + kwonlyargs
+    if vararg is not None:
+        annotated_args.append(vararg)
+    if kwarg is not None:
+        annotated_args.append(kwarg)
+    param_annotations = {}
+    for arg in annotated_args:
+        if arg.annotation and hasattr(ast, "unparse"):
+            param_annotations[arg.arg] = ast.unparse(arg.annotation)
+    parameter_defaults = {name: None for name in parameters}
+    if hasattr(ast, "unparse"):
+        positional = posonlyargs + plain_args
+        for arg, default in zip(
+            positional[len(positional) - len(args.defaults):], args.defaults
+        ):
+            parameter_defaults[arg.arg] = ast.unparse(default)
+        for arg, default in zip(kwonlyargs, args.kw_defaults):
+            if default is not None:
+                parameter_defaults[arg.arg] = ast.unparse(default)
+    return {
+        "parameters": parameters,
+        "parameter_kinds": parameter_kinds,
+        "positional_parameters": positional_parameters,
+        "param_annotations": param_annotations,
+        "parameter_defaults": parameter_defaults,
+    }
+
+
 class FunctionInfo:
     """Represents a statically indexed Python function, method, or module entrypoint."""
 
@@ -226,6 +295,9 @@ class FunctionInfo:
         scope_type: str = "module",  # "module", "class", "function"
         parameters: Optional[List[str]] = None,
         param_annotations: Optional[Dict[str, str]] = None,
+        parameter_kinds: Optional[Dict[str, str]] = None,
+        positional_parameters: Optional[List[str]] = None,
+        parameter_defaults: Optional[Dict[str, Optional[str]]] = None,
         decorators: Optional[List[str]] = None,
         is_generator: bool = False,
         is_async: bool = False,
@@ -245,6 +317,9 @@ class FunctionInfo:
         self.scope_type = scope_type
         self.parameters = parameters or []
         self.param_annotations = param_annotations or {}
+        self.parameter_kinds = parameter_kinds or {}
+        self.positional_parameters = positional_parameters or []
+        self.parameter_defaults = parameter_defaults or {}
         self.decorators = decorators or []
         self.is_generator = is_generator
         self.is_async = is_async
@@ -268,6 +343,9 @@ class FunctionInfo:
             "end_lineno": self.end_lineno,
             "parent_scope_id": self.parent_scope_id,
             "parameters": self.parameters,
+            "parameter_kinds": self.parameter_kinds,
+            "positional_parameters": self.positional_parameters,
+            "parameter_defaults": self.parameter_defaults,
             "decorators": self.decorators,
             "is_generator": self.is_generator,
             "is_async": self.is_async,
@@ -660,11 +738,13 @@ class FunctionIndex:
                     elif not (is_generator or is_async or is_async_generator):
                         func_type = "method"
 
-                params = [arg.arg for arg in stmt.args.args]
-                param_annotations: Dict[str, str] = {}
-                for arg in stmt.args.args:
-                    if arg.annotation and hasattr(ast, "unparse"):
-                        param_annotations[arg.arg] = ast.unparse(arg.annotation)
+                # All five parameter categories (issue #42): posonlyargs, args,
+                # vararg, kwonlyargs and kwarg. Reading stmt.args.args only dropped
+                # every other kind, so those names were later misclassified as
+                # non-parameter aliases by the call graph.
+                extracted = _extract_parameters(stmt.args)
+                params = extracted["parameters"]
+                param_annotations = extracted["param_annotations"]
 
                 func_info = FunctionInfo(
                     func_id=func_id,
@@ -679,6 +759,9 @@ class FunctionIndex:
                     scope_type="function",
                     parameters=params,
                     param_annotations=param_annotations,
+                    parameter_kinds=extracted["parameter_kinds"],
+                    positional_parameters=extracted["positional_parameters"],
+                    parameter_defaults=extracted["parameter_defaults"],
                     decorators=decorators,
                     is_generator=is_generator,
                     is_async=is_async,
