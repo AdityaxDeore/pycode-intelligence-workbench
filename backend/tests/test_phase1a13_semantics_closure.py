@@ -2770,7 +2770,12 @@ def variable_number_of_rows(n):
     assert fa["variable_number_of_rows"]["time_complexity"] == "O(n²)"
     assert res.space_complexity == "O(n²)"
     assert res.time_complexity == "O(n²)"
-    assert _allocation_kinds(code, "fixed_number_of_rows") == [("1D List Comprehension", "O(n)")]
+    # The [0] * n inside the element is also recorded as its own linear
+    # array allocation; the point is the comprehension itself is 1-D, not a matrix.
+    assert _allocation_kinds(code, "fixed_number_of_rows") == [
+        ("1D List Comprehension", "O(n)"),
+        ("Linear Array Allocation", "O(n)"),
+    ]
     assert _allocation_kinds(code, "variable_number_of_rows") == [("2D Matrix / Grid", "O(n²)")]
 
 
@@ -2800,4 +2805,7 @@ def fixed_dict_rows(n):
     assert res.space_complexity == "O(n²)"
     assert res.time_complexity == "O(n²)"
     assert _allocation_kinds(code, "mixed_bounds") == [("2D Matrix / Grid", "O(n²)")]
-    assert _allocation_kinds(code, "fixed_dict_rows") == [("1D Dict Comprehension", "O(n)")]
+    assert _allocation_kinds(code, "fixed_dict_rows") == [
+        ("1D Dict Comprehension", "O(n)"),
+        ("Linear Array Allocation", "O(n)"),
+    ]
