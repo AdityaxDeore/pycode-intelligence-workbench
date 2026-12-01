@@ -79,6 +79,93 @@ export interface UnresolvedCostInfo {
   reason?: string;
 }
 
+export interface CallArgClassification {
+  category: string;
+  detail: string;
+}
+
+export interface CallGraphFunction {
+  func_id: string;
+  name: string;
+  qualified_name: string;
+  func_type: string;
+  lineno: number;
+  end_lineno?: number | null;
+  parent_scope_id?: string | null;
+  parameters: string[];
+  parameter_kinds?: Record<string, string>;
+  positional_parameters?: string[];
+  parameter_defaults?: Record<string, unknown>;
+  decorators?: string[];
+  is_generator: boolean;
+  is_async: boolean;
+  is_async_generator: boolean;
+  has_unknown_decorator: boolean;
+  is_conditional: boolean;
+  is_recursive: boolean;
+}
+
+export interface CallSiteInfo {
+  caller_id: string;
+  callee_id: string | null;
+  callee_name: string;
+  lineno: number;
+  col_offset: number;
+  is_in_loop: boolean;
+  loop_depth: number;
+  is_resolved: boolean;
+  unresolved_reason?: string | null;
+  args: string[];
+  arg_classifications: CallArgClassification[];
+  is_awaited: boolean;
+  is_consumed_generator: boolean;
+  is_builtin: boolean;
+  is_in_async_loop: boolean;
+}
+
+export interface RecursionComponentInfo {
+  component_id: number;
+  functions: string[];
+  is_mutual: boolean;
+  is_solvable: boolean;
+  solved_complexity?: string | null;
+  explanation: string;
+}
+
+export interface CallGraphData {
+  functions: CallGraphFunction[];
+  call_sites: CallSiteInfo[];
+  unresolved_calls: CallSiteInfo[];
+  recursion_components: RecursionComponentInfo[];
+  scc_count: number;
+  mermaid: string;
+  [key: string]: unknown;
+}
+
+export interface FunctionAnalysisSummary {
+  func_id: string;
+  name: string;
+  func_type?: string;
+  time_complexity?: string;
+  tight_bound?: string | null;
+  known_time_complexity?: string | null;
+  known_space_complexity?: string | null;
+  space_complexity?: string;
+  confidence?: string;
+  is_recursive?: boolean;
+  reasoning?: string;
+  patterns?: string[];
+  unresolved_costs?: UnresolvedCostInfo[];
+  unresolved_calls?: CallSiteInfo[];
+  limitations?: string[];
+  loops_count?: number;
+  call_graph_complete?: boolean;
+  cost_model_complete?: boolean;
+  analysis_complete?: boolean;
+  analysis_status?: string;
+  [key: string]: unknown;
+}
+
 export interface AnalyzeResponse {
   success: boolean;
   time_complexity: string;
@@ -99,7 +186,7 @@ export interface AnalyzeResponse {
   recursion: Record<string, unknown>;
   analysis_scope?: "module" | "function" | "function_collection" | "legacy_unknown" | null;
   analysis_target?: string | null;
-  function_analyses?: Record<string, unknown>[];
+  function_analyses?: (FunctionAnalysisSummary | Record<string, unknown>)[];
   call_graph_complete?: boolean | null;
   cost_model_complete?: boolean | null;
   analysis_complete?: boolean | null;
@@ -111,7 +198,7 @@ export interface AnalyzeResponse {
   unresolved_calls?: UnresolvedCallInfo[];
   unsupported_patterns?: string[];
   limitations?: string[];
-  call_graph?: Record<string, unknown>;
+  call_graph?: CallGraphData | Record<string, unknown> | null;
   error?: SyntaxErrorInfo;
   submission_id?: string;
   persistence_status?: "saved" | "failed" | "skipped" | null;
