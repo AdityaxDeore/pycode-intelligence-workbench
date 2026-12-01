@@ -49,7 +49,7 @@ jobs:
   validate-policy:
     name: Validate Contribution & WOCS Policy
     needs: [label-pr]
-    if: ${{ !cancelled() && (needs.label-pr.result == 'success' || needs.label-pr.result == 'skipped') }}
+    if: ${{ !cancelled() }}
     permissions:
       contents: read
       pull-requests: read
@@ -57,6 +57,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Verify Automatic Labeler Dependency
+        if: ${{ needs.label-pr.result != 'success' && needs.label-pr.result != 'skipped' }}
+        env:
+          LABEL_PR_RESULT: ${{ needs.label-pr.result }}
+        run: |
+          echo "::error::Cannot run PR policy validation because automatic labeling (label-pr) did not succeed (result: ${LABEL_PR_RESULT})."
+          exit 1
+
       - name: Check out repository (trusted base branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

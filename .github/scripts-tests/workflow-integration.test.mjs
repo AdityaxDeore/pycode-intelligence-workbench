@@ -52,8 +52,45 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.match(policy, /uses:\s*\.\/\.github\/workflows\/pull-request-labeler\.yml/);
     assert.match(policy, /needs:\s*\[?\s*label-pr\b/);
     assert.match(policy, /cancel-in-progress:\s*false/);
-    assert.match(policy, /name:\s*Validate Contribution & WOCS Policy/);
-    assert.match(policy, /node \.github\/scripts\/pr-policy\.mjs/);
+    assert.match(policy, /validate-policy:[\s\S]*?if:\s*\$\{\{\s*!cancelled\(\)\s*\}\}/);
+    assert.doesNotMatch(policy, /validate-policy:[\s\S]*?needs\.label-pr\.result\s*==\s*['"]skipped['"][^\n]*\n\s*permissions:/);
+    assert.match(policy, /Verify Automatic Labeler Dependency[\s\S]*?needs\.label-pr\.result\s*!=\s*['"]success['"]\s*&&\s*needs\.label-pr\.result\s*!=\s*['"]skipped['"]/);
+    assert.match(policy, /exit 1[\s\S]*?name:\s*Run Policy Validator[\s\S]*?node \.github\/scripts\/pr-policy\.mjs/);
+  });
+
+  test('pull-request-policy.yml workflow_dispatch and dependency contracts handle run_labeler and label-pr failure explicitly', () => {
+    const policy = readWorkflow('pull-request-policy.yml');
+
+    // Manual dispatch supports boolean run_labeler defaulting to false
+    assert.match(policy, /run_labeler:[\s\S]*?default:\s*false[\s\S]*?type:\s*boolean/);
+    // label-pr runs when opened/synchronize/reopened/edited/ready_for_review OR workflow_dispatch with run_labeler
+    assert.match(policy, /github\.event_name\s*==\s*'pull_request_target'\s*&&[\s\S]*?github\.event\.action\s*!=\s*'labeled'\s*&&[\s\S]*?github\.event\.action\s*!=\s*'unlabeled'/);
+    assert.match(policy, /github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*inputs\.run_labeler/);
+
+    // Helper mirroring the exact YAML condition semantics in pull-request-policy.yml
+    const shouldRunLabeler = ({ eventName, action, runLabeler = false }) =>
+      (eventName === 'pull_request_target' && action !== 'labeled' && action !== 'unlabeled') ||
+      (eventName === 'workflow_dispatch' && Boolean(runLabeler));
+
+    const evaluateValidatePolicyOutcome = ({ workflowCancelled, labelPrResult }) => {
+      if (workflowCancelled) return 'cancelled';
+      if (labelPrResult !== 'success' && labelPrResult !== 'skipped') {
+        return 'failed_dependency_gate';
+      }
+      return 'run_policy_validator';
+    };
+
+    assert.equal(shouldRunLabeler({ eventName: 'pull_request_target', action: 'opened' }), true);
+    assert.equal(shouldRunLabeler({ eventName: 'pull_request_target', action: 'labeled' }), false);
+    assert.equal(shouldRunLabeler({ eventName: 'pull_request_target', action: 'unlabeled' }), false);
+    assert.equal(shouldRunLabeler({ eventName: 'workflow_dispatch', runLabeler: false }), false);
+    assert.equal(shouldRunLabeler({ eventName: 'workflow_dispatch', runLabeler: true }), true);
+
+    assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'failure' }), 'failed_dependency_gate');
+    assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'cancelled' }), 'failed_dependency_gate');
+    assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'success' }), 'run_policy_validator');
+    assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: false, labelPrResult: 'skipped' }), 'run_policy_validator');
+    assert.equal(evaluateValidatePolicyOutcome({ workflowCancelled: true, labelPrResult: 'failure' }), 'cancelled');
   });
 
   test('createGitHubClient retries transient 5xx/429 errors, never retries 403/404, and paginates files & labels', async () => {
@@ -387,5 +424,111 @@ describe('Workflow Integration & Security Contract Tests', () => {
     );
     assert.equal(streamRes.status, 503);
     assert.equal(streamCalls, 1, 'Non-reusable stream body must execute once');
+  });
+
+  test('createGitHubClient fails closed on malformed JSON, non-array payloads, and incomplete page-2 responses while preserving HTTP 204', async () => {
+    // 1. HTTP 200 with malformed JSON fails visibly with status/path context (never returns null)
+    const malformedJsonClient = createGitHubClient('token', 'owner/repo', async () => ({
+      ok: true,
+      status: 200,
+      json: async () => { throw new SyntaxError('Unexpected token < in JSON'); }
+    }), { baseDelayMs: 0 });
+    await assert.rejects(
+      () => malformedJsonClient.getPullRequest(55),
+      /Failed to parse JSON response from \/repos\/owner\/repo\/pulls\/55 \(HTTP 200\)/
+    );
+
+    // 2. Preserves normal HTTP 204 null handling (dispatchWorkflow)
+    const noContentClient = createGitHubClient('token', 'owner/repo', async () => ({
+      ok: true,
+      status: 204
+    }), { baseDelayMs: 0 });
+    assert.equal(await noContentClient.dispatchWorkflow('pull-request-policy.yml', 'main', { pr_number: 55 }), null);
+
+    // 3. Non-array successful response fails visibly across every paginated method (never silently treats as empty)
+    const paginatedOps = [
+      c => c.listIssueComments(10),
+      c => c.listPullRequestFiles(10),
+      c => c.listRepositoryLabels(),
+      c => c.listPullRequests({ state: 'all' }),
+      c => c.listIssueEvents(10),
+      c => c.listOpenWocsIssuesForAssignee('alice'),
+      c => c.listOpenWocsIssues()
+    ];
+    for (const invokeOp of paginatedOps) {
+      let fetchCalls = 0;
+      const nonArrayClient = createGitHubClient('token', 'owner/repo', async () => {
+        fetchCalls++;
+        return { ok: true, status: 200, json: async () => ({ unexpected: 'object' }) };
+      }, { baseDelayMs: 0 });
+      await assert.rejects(() => invokeOp(nonArrayClient), /expected array/);
+      assert.equal(fetchCalls, 1);
+    }
+
+    // 4. Empty array terminates pagination cleanly on page 1
+    let emptyPageCalls = 0;
+    const emptyClient = createGitHubClient('token', 'owner/repo', async () => {
+      emptyPageCalls++;
+      return { ok: true, status: 200, json: async () => [] };
+    }, { baseDelayMs: 0 });
+    assert.deepEqual(await emptyClient.listIssueComments(10), []);
+    assert.equal(emptyPageCalls, 1);
+
+    // 5. Valid page 1 (100 items) followed by malformed page 2 (non-array or invalid JSON) rejects loudly without returning partial items
+    for (const page2Mode of ['non_array', 'invalid_json']) {
+      let calls = 0;
+      const page2BadClient = createGitHubClient('token', 'owner/repo', async (url) => {
+        calls++;
+        const page = new URL(url).searchParams.get('page');
+        if (page === '1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => Array.from({ length: 100 }, (_, i) => ({ id: i + 1 }))
+          };
+        }
+        if (page2Mode === 'invalid_json') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => { throw new SyntaxError('Truncated JSON on page 2'); }
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ bad: true }) };
+      }, { baseDelayMs: 0 });
+      await assert.rejects(() => page2BadClient.listIssueComments(77), /page 2/);
+      assert.equal(calls, 2);
+    }
+
+    // 6. Valid page 1 followed by failed page 2 (HTTP 500) rejects loudly after bounded GET retries without returning page 1 partial results
+    let failPage2Calls = 0;
+    const page2FailClient = createGitHubClient('token', 'owner/repo', async (url) => {
+      failPage2Calls++;
+      const page = new URL(url).searchParams.get('page');
+      if (page === '1') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => Array.from({ length: 100 }, (_, i) => ({ id: i + 1 }))
+        };
+      }
+      return { ok: false, status: 500, json: async () => ({ message: 'Server Error' }) };
+    }, { baseDelayMs: 0 });
+    await assert.rejects(() => page2FailClient.listPullRequests({ state: 'all' }), /page 2.*GitHub API error 500/);
+    assert.equal(failPage2Calls, 4, '1 call for page 1 + 3 bounded retry attempts for page 2');
+
+    // 7. Full multi-page pagination collects all items cleanly across all paginated endpoints
+    let validMultiCalls = 0;
+    const validMultiClient = createGitHubClient('token', 'owner/repo', async (url) => {
+      validMultiCalls++;
+      const page = new URL(url).searchParams.get('page');
+      if (page === '1') {
+        return { ok: true, status: 200, json: async () => Array.from({ length: 100 }, (_, i) => ({ event: 'assigned', id: i + 1 })) };
+      }
+      return { ok: true, status: 200, json: async () => Array.from({ length: 15 }, (_, i) => ({ event: 'assigned', id: 101 + i })) };
+    }, { baseDelayMs: 0 });
+    const allEvents = await validMultiClient.listIssueEvents(77);
+    assert.equal(allEvents.length, 115);
+    assert.equal(validMultiCalls, 2);
   });
 });

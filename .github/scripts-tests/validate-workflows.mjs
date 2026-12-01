@@ -139,7 +139,7 @@ function validateWorkflows() {
       }
     }
 
-    // 1h. Check PR policy workflow deterministic sequencing and label triggers
+    // 1h. Check PR policy workflow deterministic sequencing, label triggers, and fail-closed dependency handling
     if (file === 'pull-request-policy.yml') {
       const hasLabeled = /\-\s*labeled\b/.test(content);
       const hasUnlabeled = /\-\s*unlabeled\b/.test(content);
@@ -147,11 +147,26 @@ function validateWorkflows() {
       const hasPolicyNeeds = /needs:\s*\[?\s*label-pr\b/.test(content);
       const runsPolicyScript = content.includes('node .github/scripts/pr-policy.mjs');
       const hasCancelFalse = content.includes('cancel-in-progress: false');
+      const jobSkipsOnDependencyFailure = /needs\.label-pr\.result\s*==\s*['"]skipped['"]\s*\)\s*\}\}/.test(
+        content.split('\n').find(l => /^\s*if:/.test(l) && l.includes('needs.label-pr.result')) || ''
+      );
+      const hasNotCancelledJobIf = /validate-policy:[\s\S]*?\bif:\s*\$\{\{\s*!cancelled\(\)\s*\}\}/.test(content);
+      const hasDependencyGateStep = /needs\.label-pr\.result\s*!=\s*['"]success['"]\s*&&\s*needs\.label-pr\.result\s*!=\s*['"]skipped['"]/.test(content);
 
-      if (hasLabeled && hasUnlabeled && usesLabeler && hasPolicyNeeds && runsPolicyScript && hasCancelFalse) {
-        console.log(`  ✔ Sequenced labeler -> policy validation architecture, labeled/unlabeled triggers, and non-cancelling concurrency verified`);
+      if (
+        hasLabeled &&
+        hasUnlabeled &&
+        usesLabeler &&
+        hasPolicyNeeds &&
+        runsPolicyScript &&
+        hasCancelFalse &&
+        !jobSkipsOnDependencyFailure &&
+        hasNotCancelledJobIf &&
+        hasDependencyGateStep
+      ) {
+        console.log(`  ✔ Sequenced labeler -> fail-closed policy validation architecture, labeled/unlabeled triggers, and non-cancelling concurrency verified`);
       } else {
-        console.error(`  ❌ pull-request-policy.yml must subscribe to labeled/unlabeled, preserve cancel-in-progress: false, and sequence label-pr before validate-policy via needs: [label-pr]!`);
+        console.error(`  ❌ pull-request-policy.yml must subscribe to labeled/unlabeled, preserve cancel-in-progress: false, use if: \${{ !cancelled() }} with an explicit dependency failure gate on validate-policy, and sequence label-pr before validate-policy!`);
         hasErrors = true;
       }
     }

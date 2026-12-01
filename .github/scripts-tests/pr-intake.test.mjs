@@ -2,6 +2,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { handlePullRequestIntake } from '../scripts/pr-intake.mjs';
+import { createGitHubClient } from '../scripts/issue-command.mjs';
 import { handleWorkflowRunCompleted } from '../scripts/pr-summary.mjs';
 import { WHATSAPP_GROUP_URL, MARKERS } from '../scripts/lib/constants.mjs';
 
@@ -625,5 +626,47 @@ describe('Phase 6.E — Pull Request Intake & Contributor Onboarding Tests', () 
       /aborting without additional POST/
     );
     assert.equal(failedRecoveryPosts, 2, 'Must abort after final reconciliation without a third POST');
+  });
+
+  test('22. real createGitHubClient partial page-2 comments (malformed/failed) during reconciliation never concludes marker absent or issues recovery POST', async () => {
+    let postCalls = 0;
+    let commentListPhase = 0;
+
+    const client = createGitHubClient('token', 'KartikeyG-world/pycode-intelligence-workbench', async (url, opts = {}) => {
+      if (url.includes('/pulls/94') && (!opts.method || opts.method === 'GET')) {
+        return { ok: true, status: 200, json: async () => ({ number: 94, user: { login: 'alice', type: 'User' } }) };
+      }
+      if (url.includes('/issues/94/comments') && (!opts.method || opts.method === 'GET')) {
+        const page = new URL(url).searchParams.get('page');
+        if (commentListPhase === 0) {
+          // Initial check: empty comments -> proceed to initial POST
+          return { ok: true, status: 200, json: async () => [] };
+        }
+        // Reconciliation check: page 1 returns 100 unrelated comments, page 2 returns non-array payload
+        if (page === '1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => Array.from({ length: 100 }, (_, i) => ({ id: i + 1, user: { login: 'u', type: 'User' }, body: 'hi' }))
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ malformed: 'not-an-array' }) };
+      }
+      if (url.includes('/issues/94/comments') && opts.method === 'POST') {
+        postCalls++;
+        commentListPhase = 1;
+        throw new Error('ETIMEDOUT');
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    }, { baseDelayMs: 0 });
+
+    await assert.rejects(
+      () => handlePullRequestIntake({
+        client,
+        event: { action: 'opened', pull_request: { number: 94, user: { login: 'alice', type: 'User' } } }
+      }),
+      /reconciliation lookup failed.*page 2.*expected array/
+    );
+    assert.equal(postCalls, 1, 'Incomplete/malformed page 2 during reconciliation must NEVER trigger recovery POST');
   });
 });

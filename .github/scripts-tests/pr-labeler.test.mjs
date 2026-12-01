@@ -625,4 +625,72 @@ describe('Phase 4 & Phase 8 — Automatic PR Labeling Tests (All 20 Scenarios)',
     assert.deepEqual(partialRes.missingRepositoryLabels, ['frontend']);
     assert.ok(partialRes.warnings.some(w => w.includes("'frontend'")));
   });
+
+  test('21. Partial/malformed page-2 PR files or repository labels fail closed and never apply labels or create partial taxonomy', async () => {
+    // 21a. Page 2 of listPullRequestFiles returns malformed non-array -> rejects loudly and never calls addLabels
+    let addLabelsCalledFilesCase = false;
+    const partialFilesFetch = async (url, opts = {}) => {
+      if (url.includes('/pulls/301/files')) {
+        const page = new URL(url).searchParams.get('page');
+        if (page === '1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => Array.from({ length: 100 }, (_, i) => ({ filename: `backend/file_${i}.py` }))
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ unexpected: true }) };
+      }
+      if (url.includes('/pulls/301')) {
+        return { ok: true, status: 200, json: async () => ({ number: 301, body: '', labels: [] }) };
+      }
+      if (url.includes('/issues/301/labels') && opts.method === 'POST') {
+        addLabelsCalledFilesCase = true;
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const partialFilesClient = createGitHubClient('token', 'KartikeyG-world/pycode-intelligence-workbench', partialFilesFetch, { baseDelayMs: 0 });
+    await assert.rejects(
+      () => handlePullRequestLabeling({ client: partialFilesClient, dispatchPrNumber: 301, rules }),
+      /Failed to list changed files for PR #301.*page 2.*expected array/
+    );
+    assert.equal(addLabelsCalledFilesCase, false, 'Must NEVER apply partial changed-file classification');
+
+    // 21b. Page 2 of listRepositoryLabels fails/returns invalid JSON -> rejects loudly and never creates or adds labels
+    let createLabelCalledRepoCase = false;
+    let addLabelsCalledRepoCase = false;
+    const partialLabelsFetch = async (url, opts = {}) => {
+      if (url.includes('/pulls/302/files')) {
+        return { ok: true, status: 200, json: async () => [{ filename: 'frontend/app/page.tsx' }] };
+      }
+      if (url.includes('/pulls/302')) {
+        return { ok: true, status: 200, json: async () => ({ number: 302, body: '', labels: [] }) };
+      }
+      if (url.includes('/repos/KartikeyG-world/pycode-intelligence-workbench/labels') && (!opts.method || opts.method === 'GET')) {
+        const page = new URL(url).searchParams.get('page');
+        if (page === '1') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => Array.from({ length: 100 }, (_, i) => ({ name: `existing_${i}` }))
+          };
+        }
+        return { ok: false, status: 500, json: async () => ({ message: 'API error' }) };
+      }
+      if (url.includes('/repos/KartikeyG-world/pycode-intelligence-workbench/labels') && opts.method === 'POST') {
+        createLabelCalledRepoCase = true;
+      }
+      if (url.includes('/issues/302/labels') && opts.method === 'POST') {
+        addLabelsCalledRepoCase = true;
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+    const partialLabelsClient = createGitHubClient('token', 'KartikeyG-world/pycode-intelligence-workbench', partialLabelsFetch, { baseDelayMs: 0 });
+    await assert.rejects(
+      () => handlePullRequestLabeling({ client: partialLabelsClient, dispatchPrNumber: 302, rules }),
+      /Failed to query repository labels for taxonomy verification.*page 2/
+    );
+    assert.equal(createLabelCalledRepoCase, false, 'Must NEVER bootstrap labels on incomplete taxonomy lookup');
+    assert.equal(addLabelsCalledRepoCase, false, 'Must NEVER apply labels on incomplete taxonomy lookup');
+  });
 });

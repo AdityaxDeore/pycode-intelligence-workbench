@@ -160,24 +160,29 @@ export async function resolvePullRequestFromWorkflowRun({
       data = res.data;
     }
 
-    if (Array.isArray(data)) {
-      const exactMatches = data.filter(pr => matchesWorkflowRunSha(pr, run));
-      if (exactMatches.length === 1) {
-        return { verified: true, prNumber: exactMatches[0].number, pr: exactMatches[0] };
-      }
-      if (exactMatches.length > 1) {
-        return {
-          verified: false,
-          reason: `Ambiguous pull request association: ${exactMatches.length} open PRs matched head ${headParam} at SHA ${headSha}`
-        };
-      }
+    if (!Array.isArray(data)) {
+      throw new Error(`Malformed pull requests payload for head ${headParam}: expected array`);
+    }
+
+    const exactMatches = data.filter(pr => matchesWorkflowRunSha(pr, run));
+    if (exactMatches.length === 1) {
+      return { verified: true, prNumber: exactMatches[0].number, pr: exactMatches[0] };
+    }
+    if (exactMatches.length > 1) {
+      return {
+        verified: false,
+        reason: `Ambiguous pull request association: ${exactMatches.length} open PRs matched head ${headParam} at SHA ${headSha}`
+      };
     }
   }
 
   // 2b. Paginated search through open PRs (and recently closed PRs if not open) for exact SHA match
   if (typeof client?.listPullRequests === 'function') {
     const allPrs = await client.listPullRequests({ state: 'all' });
-    const exactMatches = (allPrs || []).filter(pr => matchesWorkflowRunSha(pr, run));
+    if (!Array.isArray(allPrs)) {
+      throw new Error('Malformed pull requests payload returned by listPullRequests: expected array');
+    }
+    const exactMatches = allPrs.filter(pr => matchesWorkflowRunSha(pr, run));
     if (exactMatches.length === 1) {
       return { verified: true, prNumber: exactMatches[0].number, pr: exactMatches[0] };
     }
@@ -203,7 +208,10 @@ export async function resolvePullRequestFromWorkflowRun({
       while (page <= maxPages) {
         const url = `https://api.github.com/repos/${owner}/${repo}/pulls?state=${state}&per_page=${perPage}&page=${page}`;
         const { data } = await githubGetJson(fetchFn, url, token);
-        if (!Array.isArray(data) || data.length === 0) {
+        if (!Array.isArray(data)) {
+          throw new Error(`Malformed pull requests payload on page ${page} (state=${state}): expected array`);
+        }
+        if (data.length === 0) {
           break;
         }
         for (const pr of data) {

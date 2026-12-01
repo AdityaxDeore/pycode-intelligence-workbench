@@ -67,7 +67,7 @@ Welcome Comment                     Run Matrix CI    Welcome + WhatsApp       Up
 
 ### Deterministic Labeler -> Policy Synchronization
 - Inside `pull-request-policy.yml`, the `label-pr` job invokes `.github/workflows/pull-request-labeler.yml` (`workflow_call`) on `opened`, `synchronize`, `reopened`, `edited`, and `ready_for_review`.
-- `validate-policy` declares `needs: [label-pr]`, guaranteeing policy validation executes strictly **after** automatic labeling completes—eliminating race conditions and avoiding arbitrary `sleep` delays.
+- `validate-policy` declares `needs: [label-pr]` with `if: ${{ !cancelled() }}` and a preliminary dependency gate (`Verify Automatic Labeler Dependency`). When `label-pr` succeeds or is intentionally skipped (`labeled`/`unlabeled` or `workflow_dispatch` with `run_labeler: false`), `Validate Contribution & WOCS Policy` proceeds normally; if `label-pr` fails, `Validate Contribution & WOCS Policy` explicitly fails rather than being silently skipped.
 - Subscribing `pull-request-policy.yml` to `labeled` and `unlabeled` (where `label-pr` is skipped) ensures manual label edits in the GitHub UI immediately re-evaluate policy without re-triggering category labeling.
 - Maintainer `/level 1|2|3` commands continue to dispatch `pull-request-policy.yml` directly via `workflow_dispatch` (where `run_labeler` defaults to `false`).
 
