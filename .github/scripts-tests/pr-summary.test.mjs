@@ -282,7 +282,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
       if (url.includes('/issues/99/comments') && !opts.method) {
         return {
           ok: true,
-          json: async () => [{ id: 456, body: MARKERS.PR_CI_SUMMARY }]
+          json: async () => [{ id: 456, user: { login: 'github-actions[bot]', type: 'Bot' }, body: MARKERS.PR_CI_SUMMARY }]
         };
       }
       if (opts.method === 'PATCH') {
@@ -366,7 +366,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
           return {
             ok: true,
             json: async () => [
-              { id: 777, body: `${MARKERS.PR_CI_SUMMARY}\nOld status on page 2` }
+              { id: 777, user: { login: 'github-actions[bot]', type: 'Bot' }, body: `${MARKERS.PR_CI_SUMMARY}\nOld status on page 2` }
             ]
           };
         }
@@ -434,5 +434,347 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     assert.match(comment, /No Job Execution Records Available/);
     assert.match(comment, /Checks unverified/);
     assert.ok(!comment.includes('All automated CI checks passed!'));
+  });
+
+  // 18. Fork PR discovery when workflow_run.pull_requests is empty
+  test('18. resolves fork PR safely via head_sha when workflow_run.pull_requests is empty', async () => {
+    const client = { owner: 'KartikeyG-world', repo: 'pycode-intelligence-workbench' };
+    const headSha = '1f1612762964ed8a7bd98c1360c84b44529766f4';
+    const event = {
+      workflow_run: {
+        id: 46581806350,
+        html_url: 'https://github.com/KartikeyG-world/pycode-intelligence-workbench/actions/runs/46581806350',
+        conclusion: 'success',
+        head_sha: headSha,
+        head_branch: 'feat/53-json-export',
+        head_repository: { full_name: 'AdityaxDeore/pycode-intelligence-workbench' },
+        pull_requests: []
+      }
+    };
+
+    let postedPr = null;
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/pulls?state=open&head=AdityaxDeore%3Afeat%2F53-json-export')) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              number: 70,
+              head: {
+                sha: headSha,
+                ref: 'feat/53-json-export',
+                repo: { full_name: 'AdityaxDeore/pycode-intelligence-workbench' }
+              }
+            }
+          ]
+        };
+      }
+      if (url.includes('/actions/runs/46581806350/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/70/comments') && !opts.method) {
+        return { ok: true, json: async () => [] };
+      }
+      if (url.includes('/issues/70/comments') && opts.method === 'POST') {
+        postedPr = 70;
+        return { ok: true, json: async () => ({ id: 901 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const result = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'comment_created');
+    assert.equal(result.prNumber, 70);
+    assert.equal(postedPr, 70);
+  });
+
+  // 19. Unverified SHA mismatch skips safely without guessing
+  test('19. skips safely without posting when discovered PR commit SHA mismatches workflow_run.head_sha', async () => {
+    const client = { owner: 'KartikeyG-world', repo: 'pycode-intelligence-workbench' };
+    const event = {
+      workflow_run: {
+        id: 555,
+        head_sha: 'expected-sha-111',
+        head_branch: 'fix/test',
+        head_repository: { full_name: 'forkUser/repo' },
+        pull_requests: []
+      }
+    };
+
+    let commentMutated = false;
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/pulls?')) {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              number: 80,
+              head: { sha: 'different-sha-999', ref: 'fix/test', repo: { full_name: 'forkUser/repo' } }
+            }
+          ]
+        };
+      }
+      if (opts.method === 'POST' || opts.method === 'PATCH') {
+        commentMutated = true;
+      }
+      return { ok: true, json: async () => [] };
+    };
+
+    const result = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+    assert.equal(result.handled, false);
+    assert.match(result.reason, /No pull request found matching workflow_run head_sha/);
+    assert.equal(commentMutated, false);
+  });
+
+  // 20. Spoofed user summary marker does not hijack bot comment update
+  test('20. ignores spoofed user summary marker and creates genuine bot summary comment', async () => {
+    const client = { owner: 'owner', repo: 'repo' };
+    const event = {
+      workflow_run: {
+        id: 123,
+        html_url: 'https://github.com/owner/repo/actions/runs/123',
+        conclusion: 'success',
+        pull_requests: [{ number: 99 }]
+      }
+    };
+
+    let patchAttempted = false;
+    let postAttempted = false;
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/123/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/99/comments') && !opts.method) {
+        return {
+          ok: true,
+          json: async () => [
+            { id: 321, user: { login: 'attackerUser', type: 'User' }, body: `${MARKERS.PR_CI_SUMMARY}\nFake passing summary` }
+          ]
+        };
+      }
+      if (opts.method === 'PATCH') {
+        patchAttempted = true;
+        return { ok: true, json: async () => ({ id: 321 }) };
+      }
+      if (opts.method === 'POST') {
+        postAttempted = true;
+        return { ok: true, json: async () => ({ id: 654 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const result = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'comment_created');
+    assert.equal(patchAttempted, false, 'Must never PATCH non-bot user comment');
+    assert.equal(postAttempted, true);
+  });
+
+  test('21. reconciles ambiguous POST failure by PATCHing persisted summary comment instead of duplicating', async () => {
+    process.env.GITHUB_TOKEN = 'test-token';
+    const client = { owner: 'owner', repo: 'repo' };
+    const event = { workflow_run: { id: 901, conclusion: 'success', pull_requests: [{ number: 120 }] } };
+
+    let listCalls = 0;
+    let postCalls = 0;
+    let patchCalls = 0;
+    let serverPersisted = false;
+
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/901/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/120/comments') && (!opts.method || opts.method === 'GET')) {
+        listCalls++;
+        if (!serverPersisted) {
+          return { ok: true, json: async () => [] };
+        }
+        return {
+          ok: true,
+          json: async () => [{ id: 777, user: { login: 'github-actions[bot]', type: 'Bot' }, body: MARKERS.PR_CI_SUMMARY }]
+        };
+      }
+      if (url.includes('/issues/120/comments') && opts.method === 'POST') {
+        postCalls++;
+        serverPersisted = true;
+        throw new Error('ETIMEDOUT');
+      }
+      if (url.includes('/issues/comments/777') && opts.method === 'PATCH') {
+        patchCalls++;
+        return { ok: true, json: async () => ({ id: 777 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const result = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'comment_updated');
+    assert.equal(result.reconciled, true);
+    assert.equal(result.commentId, 777);
+    assert.equal(postCalls, 1, 'Must never execute duplicate POST after reconciled persistence');
+    assert.equal(patchCalls, 1, 'Should reconcile by PATCHing existing comment');
+    assert.equal(listCalls, 2);
+  });
+
+  test('22. reconciles HTTP 502 on POST once when absent and updates existing comment reliably with idempotent PATCH retry', async () => {
+    process.env.GITHUB_TOKEN = 'test-token';
+    const client = { owner: 'owner', repo: 'repo' };
+    const event = { workflow_run: { id: 902, conclusion: 'success', pull_requests: [{ number: 121 }] } };
+
+    let postCalls = 0;
+    let listCalls = 0;
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/902/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/121/comments') && (!opts.method || opts.method === 'GET')) {
+        listCalls++;
+        return { ok: true, json: async () => [] };
+      }
+      if (url.includes('/issues/121/comments') && opts.method === 'POST') {
+        postCalls++;
+        if (postCalls === 1) {
+          return { ok: false, status: 502, headers: new Headers() };
+        }
+        return { ok: true, json: async () => ({ id: 778 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const result = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch });
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'comment_created');
+    assert.equal(result.reconciled, true);
+    assert.equal(result.commentId, 778);
+    assert.equal(listCalls, 2, 'Must re-list comments before issuing second POST after 502');
+    assert.equal(postCalls, 2);
+  });
+
+  test('23. incomplete page-2 reconciliation lookup blocks recovery POST, and spoofed bot-like comments cannot suppress recovery', async () => {
+    process.env.GITHUB_TOKEN = 'test-token';
+    const client = { owner: 'owner', repo: 'repo' };
+    const event = { workflow_run: { id: 903, conclusion: 'success', pull_requests: [{ number: 122 }] } };
+
+    // 23a. Page 1 empty on initial lookup; reconciliation page 1 has 100 comments, page 2 fails -> NEVER issues second POST
+    let postCalls = 0;
+    let reconciliationPhase = false;
+    const mockFetch = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/903/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/122/comments') && (!opts.method || opts.method === 'GET')) {
+        if (!reconciliationPhase) {
+          return { ok: true, json: async () => [] };
+        }
+        const page = new URL(url).searchParams.get('page');
+        if (page === '1') {
+          return {
+            ok: true,
+            json: async () => Array.from({ length: 100 }, (_, i) => ({ id: i + 1, user: { login: 'u', type: 'User' }, body: 'x' }))
+          };
+        }
+        return { ok: false, status: 502, headers: new Headers() };
+      }
+      if (url.includes('/issues/122/comments') && opts.method === 'POST') {
+        postCalls++;
+        reconciliationPhase = true;
+        throw new Error('ETIMEDOUT');
+      }
+      return { ok: false, status: 404 };
+    };
+
+    await assert.rejects(
+      () => handleWorkflowRunCompleted({ client, event, fetchFn: mockFetch }),
+      /Failed to list comments for PR #122 \(HTTP 502\)/
+    );
+    assert.equal(postCalls, 1, 'Incomplete page-2 reconciliation lookup must block recovery POST');
+
+    // 23b. Spoofed bot-like login ('github-actions-fake[bot]') ignored during reconciliation -> recovery POST succeeds
+    let spoofPostCalls = 0;
+    const spoofFetch = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/903/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/122/comments') && (!opts.method || opts.method === 'GET')) {
+        return {
+          ok: true,
+          json: async () => [{ id: 10, user: { login: 'github-actions-fake[bot]', type: 'Bot' }, body: MARKERS.PR_CI_SUMMARY }]
+        };
+      }
+      if (url.includes('/issues/122/comments') && opts.method === 'POST') {
+        spoofPostCalls++;
+        if (spoofPostCalls === 1) throw new Error('ECONNRESET');
+        return { ok: true, json: async () => ({ id: 779 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+    const spoofRes = await handleWorkflowRunCompleted({ client, event, fetchFn: spoofFetch });
+    assert.equal(spoofRes.handled, true);
+    assert.equal(spoofRes.commentId, 779);
+    assert.equal(spoofPostCalls, 2);
+  });
+
+  test('24. ambiguous recovery POST performs final reconciliation only and never issues a third POST', async () => {
+    process.env.GITHUB_TOKEN = 'test-token';
+    const client = { owner: 'owner', repo: 'repo' };
+    const event = { workflow_run: { id: 904, conclusion: 'success', pull_requests: [{ number: 123 }] } };
+
+    // 24a. Recovery POST persists comment before timing out -> reconciles with PATCH and total POSTs = 2
+    let postCalls = 0;
+    let patchCalls = 0;
+    let persisted = false;
+    const mockFetchPersisted = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/904/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/123/comments') && (!opts.method || opts.method === 'GET')) {
+        return {
+          ok: true,
+          json: async () => (persisted ? [{ id: 880, user: { login: 'github-actions[bot]', type: 'Bot' }, body: MARKERS.PR_CI_SUMMARY }] : [])
+        };
+      }
+      if (url.includes('/issues/123/comments') && opts.method === 'POST') {
+        postCalls++;
+        if (postCalls === 2) {
+          persisted = true;
+        }
+        throw new Error('ETIMEDOUT');
+      }
+      if (url.includes('/issues/comments/880') && opts.method === 'PATCH') {
+        patchCalls++;
+        return { ok: true, json: async () => ({ id: 880 }) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    const reconciledRes = await handleWorkflowRunCompleted({ client, event, fetchFn: mockFetchPersisted });
+    assert.equal(reconciledRes.handled, true);
+    assert.equal(reconciledRes.action, 'comment_updated');
+    assert.equal(reconciledRes.reconciled, true);
+    assert.equal(reconciledRes.commentId, 880);
+    assert.equal(postCalls, 2, 'Must never issue a third POST after ambiguous recovery POST');
+    assert.equal(patchCalls, 1);
+
+    // 24b. Recovery POST still absent after final reconciliation -> throws cleanly without third POST
+    let absentPostCalls = 0;
+    const mockFetchAbsent = async (url, opts = {}) => {
+      if (url.includes('/actions/runs/904/jobs')) {
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
+      }
+      if (url.includes('/issues/123/comments') && (!opts.method || opts.method === 'GET')) {
+        return { ok: true, json: async () => [] };
+      }
+      if (url.includes('/issues/123/comments') && opts.method === 'POST') {
+        absentPostCalls++;
+        return { ok: false, status: 503, headers: new Headers() };
+      }
+      return { ok: false, status: 404 };
+    };
+    await assert.rejects(
+      () => handleWorkflowRunCompleted({ client, event, fetchFn: mockFetchAbsent }),
+      /final reconciliation confirmed marker absent/
+    );
+    assert.equal(absentPostCalls, 2, 'Must stop at 2 POSTs total (1 initial + 1 recovery)');
   });
 });

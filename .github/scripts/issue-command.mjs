@@ -8,6 +8,7 @@
 
 import { parseCommand, extractLinkedIssueNumber } from './lib/command-parser.mjs';
 import * as templates from './lib/response-templates.mjs';
+import { fetchWithRetry } from './lib/retry.mjs';
 import {
   MAX_ACTIVE_WOCS_ISSUES,
   ASSIGNMENT_PR_WINDOW_MS,
@@ -55,7 +56,7 @@ export function isAuthorizedMaintainerRole(permission, options = {}) {
  * @param {typeof fetch} [fetchFn] - Optional fetch implementation for testing
  * @returns {object} API helper methods
  */
-export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) {
+export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch, clientOptions = {}) {
   const [owner, repo] = repoFull.split('/');
   const baseUrl = 'https://api.github.com';
   const headers = {
@@ -65,28 +66,102 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
     'User-Agent': 'pycode-maintainer-automation'
   };
 
-  async function request(path, options = {}) {
+  async function request(path, options = {}, retryOptions = {}) {
     const url = path.startsWith('http') ? path : `${baseUrl}${path}`;
-    const res = await fetchFn(url, {
+    const res = await fetchWithRetry(fetchFn, url, {
       ...options,
       headers: {
         ...headers,
         ...(options.headers || {})
       }
+    }, {
+      ...clientOptions,
+      ...retryOptions
     });
+
+    if (!res) {
+      throw new Error(`GitHub API request to ${path} returned no response object`);
+    }
 
     if (res.status === 204) {
       return null;
     }
 
-    const data = await res.json().catch(() => null);
     if (!res.ok) {
-      const error = new Error(`GitHub API error ${res.status}: ${JSON.stringify(data)}`);
+      let errData = null;
+      let errText = '';
+      if (typeof res.json === 'function') {
+        try {
+          errData = await res.json();
+        } catch {
+          if (typeof res.text === 'function') {
+            errText = await res.text().catch(() => '');
+          }
+        }
+      } else if (typeof res.text === 'function') {
+        errText = await res.text().catch(() => '');
+      }
+      const detail = errData !== null ? JSON.stringify(errData) : (errText || res.statusText || 'Unknown error');
+      const error = new Error(`GitHub API error ${res.status} on ${path}: ${detail}`);
       error.status = res.status;
-      error.data = data;
+      error.data = errData;
       throw error;
     }
-    return data;
+
+    if (typeof res.json !== 'function') {
+      throw new Error(`Invalid GitHub API response for ${path} (HTTP ${res.status ?? 'unknown'}): missing JSON body parser`);
+    }
+
+    try {
+      return await res.json();
+    } catch (parseErr) {
+      const error = new Error(
+        `Failed to parse JSON response from ${path} (HTTP ${res.status ?? 'unknown'}): ${parseErr.message}`
+      );
+      error.status = res.status;
+      error.cause = parseErr;
+      throw error;
+    }
+  }
+
+  /**
+   * Shared fail-closed pagination helper for GitHub REST array endpoints.
+   * Rejects non-array payloads, JSON parse failures, and incomplete subsequent pages.
+   */
+  async function paginateCollection({ contextLabel, buildPath, filterItem = null, perPage = 100 }) {
+    const collected = [];
+    let page = 1;
+
+    while (true) {
+      let items;
+      try {
+        items = await request(buildPath(page, perPage));
+      } catch (err) {
+        throw new Error(`Failed to query ${contextLabel} on page ${page}: ${err.message}`);
+      }
+
+      if (!Array.isArray(items)) {
+        const receivedType = items === null ? 'null' : typeof items;
+        throw new Error(`Malformed ${contextLabel} payload on page ${page}: expected array, received ${receivedType}`);
+      }
+
+      if (items.length === 0) {
+        break;
+      }
+
+      for (const item of items) {
+        if (!filterItem || filterItem(item)) {
+          collected.push(item);
+        }
+      }
+
+      if (items.length < perPage) {
+        break;
+      }
+      page++;
+    }
+
+    return collected;
   }
 
   return {
@@ -103,11 +178,12 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
       });
     },
     async updateComment(commentId, body) {
+      // Deterministic full-body replacement on an existing comment ID is safe to replay on transient failures.
       return request(`/repos/${owner}/${repo}/issues/comments/${commentId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ body })
-      });
+      }, { idempotent: true });
     },
     async addAssignees(issueNumber, assignees) {
       return request(`/repos/${owner}/${repo}/issues/${issueNumber}/assignees`, {
@@ -128,164 +204,87 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
      * Excludes pull requests and non-WOCS issues.
      */
     async listOpenWocsIssuesForAssignee(username) {
-      const allWocsIssues = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        let issues;
-        try {
-          issues = await request(`/repos/${owner}/${repo}/issues?state=open&assignee=${encodeURIComponent(username)}&per_page=${perPage}&page=${page}`);
-        } catch (err) {
-          throw new Error(`Failed to query open issues for @${username} on page ${page}: ${err.message}`);
+      return paginateCollection({
+        contextLabel: `open issues for @${username}`,
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/issues?state=open&assignee=${encodeURIComponent(username)}&per_page=${perPage}&page=${page}`,
+        filterItem: item => {
+          if (item?.pull_request) return false;
+          const labels = item?.labels || [];
+          return labels.some(l => (typeof l === 'string' ? l : l.name) === 'wocs');
         }
-
-        if (!Array.isArray(issues) || issues.length === 0) {
-          break;
-        }
-
-        for (const item of issues) {
-          if (item.pull_request) continue;
-          const labels = item.labels || [];
-          const hasWocs = labels.some(l => (typeof l === 'string' ? l : l.name) === 'wocs');
-          if (hasWocs) {
-            allWocsIssues.push(item);
-          }
-        }
-
-        if (issues.length < perPage) {
-          break;
-        }
-        page++;
-      }
-
-      return allWocsIssues;
+      });
     },
     /**
      * Lists all open issues with the 'wocs' label in the repository.
      * Excludes pull requests.
      */
     async listOpenWocsIssues() {
-      const allWocsIssues = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        let issues;
-        try {
-          issues = await request(`/repos/${owner}/${repo}/issues?state=open&labels=wocs&per_page=${perPage}&page=${page}`);
-        } catch (err) {
-          throw new Error(`Failed to query open WOCS issues on page ${page}: ${err.message}`);
-        }
-
-        if (!Array.isArray(issues) || issues.length === 0) {
-          break;
-        }
-
-        for (const item of issues) {
-          if (item.pull_request) continue;
-          allWocsIssues.push(item);
-        }
-
-        if (issues.length < perPage) {
-          break;
-        }
-        page++;
-      }
-
-      return allWocsIssues;
+      return paginateCollection({
+        contextLabel: 'open WOCS issues',
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/issues?state=open&labels=wocs&per_page=${perPage}&page=${page}`,
+        filterItem: item => !item?.pull_request
+      });
     },
     /**
      * Paginates through all comments on an issue or pull request.
      */
     async listIssueComments(issueNumber) {
-      const allComments = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        let comments;
-        try {
-          comments = await request(`/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=${perPage}&page=${page}`);
-        } catch (err) {
-          throw new Error(`Failed to query comments for issue #${issueNumber} on page ${page}: ${err.message}`);
-        }
-
-        if (!Array.isArray(comments) || comments.length === 0) {
-          break;
-        }
-
-        allComments.push(...comments);
-        if (comments.length < perPage) {
-          break;
-        }
-        page++;
-      }
-
-      return allComments;
+      return paginateCollection({
+        contextLabel: `comments for issue #${issueNumber}`,
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=${perPage}&page=${page}`
+      });
     },
     /**
      * Paginates through issue events via the REST issue-events endpoint:
      * GET /repos/{owner}/{repo}/issues/{issue_number}/events
      */
     async listIssueEvents(issueNumber) {
-      const allEvents = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        let events;
-        try {
-          events = await request(`/repos/${owner}/${repo}/issues/${issueNumber}/events?per_page=${perPage}&page=${page}`);
-        } catch (err) {
-          throw new Error(`Failed to query events for issue #${issueNumber} on page ${page}: ${err.message}`);
-        }
-
-        if (!Array.isArray(events) || events.length === 0) {
-          break;
-        }
-
-        allEvents.push(...events);
-        if (events.length < perPage) {
-          break;
-        }
-        page++;
-      }
-
-      return allEvents;
+      return paginateCollection({
+        contextLabel: `events for issue #${issueNumber}`,
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/issues/${issueNumber}/events?per_page=${perPage}&page=${page}`
+      });
     },
     /**
      * Paginates through repository pull requests.
      */
-    async listPullRequests({ state = 'all' } = {}) {
-      const allPrs = [];
-      let page = 1;
-      const perPage = 100;
-
-      while (true) {
-        let prs;
-        try {
-          prs = await request(`/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}&per_page=${perPage}&page=${page}`);
-        } catch (err) {
-          throw new Error(`Failed to query pull requests on page ${page}: ${err.message}`);
-        }
-
-        if (!Array.isArray(prs) || prs.length === 0) {
-          break;
-        }
-
-        allPrs.push(...prs);
-        if (prs.length < perPage) {
-          break;
-        }
-        page++;
-      }
-
-      return allPrs;
+    async listPullRequests({ state = 'all', head = null } = {}) {
+      const headParam = head ? `&head=${encodeURIComponent(head)}` : '';
+      return paginateCollection({
+        contextLabel: 'pull requests',
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}${headParam}&per_page=${perPage}&page=${page}`
+      });
+    },
+    /**
+     * Paginates through changed files in a pull request.
+     */
+    async listPullRequestFiles(prNumber) {
+      return paginateCollection({
+        contextLabel: `files for PR #${prNumber}`,
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=${perPage}&page=${page}`
+      });
+    },
+    /**
+     * Paginates through all configured labels in the repository.
+     */
+    async listRepositoryLabels() {
+      return paginateCollection({
+        contextLabel: 'repository labels',
+        buildPath: (page, perPage) =>
+          `/repos/${owner}/${repo}/labels?per_page=${perPage}&page=${page}`
+      });
     },
     async getCollaboratorPermission(username) {
       try {
         const data = await request(`/repos/${owner}/${repo}/collaborators/${encodeURIComponent(username)}/permission`);
+        if (!data || typeof data !== 'object') {
+          throw new Error(`Malformed collaborator permission payload for @${username}`);
+        }
         return data.permission || data.role_name || 'none';
       } catch (err) {
         if (err.status === 404) return 'none';
@@ -296,11 +295,12 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
       return request(`/repos/${owner}/${repo}/pulls/${prNumber}`);
     },
     async addLabels(issueNumber, labels) {
+      // Explicit idempotent retry policy: GitHub's POST /issues/{number}/labels endpoint is strictly additive set union.
       return request(`/repos/${owner}/${repo}/issues/${issueNumber}/labels`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ labels })
-      });
+      }, { idempotent: true });
     },
     async removeLabel(issueNumber, labelName) {
       try {
@@ -313,10 +313,21 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
       }
     },
     async dispatchWorkflow(workflowId, ref, inputs = {}) {
+      const serializedInputs = Object.fromEntries(
+        Object.entries(inputs || {}).map(([key, value]) => [key, String(value)])
+      );
       return request(`/repos/${owner}/${repo}/actions/workflows/${encodeURIComponent(workflowId)}/dispatches`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ref, inputs })
+        body: JSON.stringify({ ref, inputs: serializedInputs })
+      });
+    },
+    async createLabel({ name, color, description }) {
+      // Never blindly replay label creation; callers reconcile 422 already_exists races via listRepositoryLabels.
+      return request(`/repos/${owner}/${repo}/labels`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, color, description })
       });
     }
   };

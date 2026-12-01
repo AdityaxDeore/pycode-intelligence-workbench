@@ -1,0 +1,85 @@
+# Declarative pull request category labeling rules for PyCode Intelligence Workbench.
+# Derived from the repository directory structure and canonical label taxonomy.
+# Missing category labels are idempotently bootstrapped on demand without overwriting existing labels.
+
+frontend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "frontend/app/**"
+          - "frontend/components/**"
+          - "frontend/lib/**"
+          - "frontend/types/**"
+          - "frontend/public/**"
+          - "frontend/next.config.ts"
+          - "frontend/postcss.config.mjs"
+          - "frontend/eslint.config.mjs"
+          - "frontend/tsconfig.json"
+          - "frontend/package.json"
+          - "frontend/package-lock.json"
+
+backend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "backend/app/**"
+          - "backend/alembic/**"
+          - "backend/alembic.ini"
+          - "backend/pyproject.toml"
+          - "backend/requirements*.txt"
+          - "backend/uv.lock"
+
+analyzer:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "backend/app/analyzers/**"
+
+tests:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "backend/tests/**"
+          - "backend/conftest.py"
+          - ".github/scripts-tests/**"
+          - "frontend/**/__tests__/**"
+          - "frontend/**/*.test.*"
+          - "frontend/**/*.spec.*"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "README.md"
+          - "CONTRIBUTING.md"
+          - "backend/**/*.md"
+          - "frontend/**/*.md"
+
+automation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/**"
+          - ".github/scripts/**"
+          - ".github/ISSUE_TEMPLATE/**"
+          - ".github/pull_request_template.md"
+          - ".github/labeler.yml"
+          - ".github/actionlint.yaml"
+          - ".nvmrc"
+
+dependencies:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "backend/pyproject.toml"
+          - "backend/requirements*.txt"
+          - "backend/uv.lock"
+          - "frontend/package.json"
+          - "frontend/package-lock.json"
+          - ".nvmrc"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/workflows/pull-request-intake.yml"
+          - ".github/workflows/pull-request-policy.yml"
+          - ".github/scripts/pr-policy.mjs"
+          - ".github/scripts/issue-command.mjs"
+          - ".github/scripts/lib/constants.mjs"
+          - ".github/scripts/lib/workflow-run-pr.mjs"
+          - "backend/app/core/**"
+          - "backend/app/analyzers/ast_parser.py"

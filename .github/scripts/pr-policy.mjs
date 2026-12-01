@@ -268,14 +268,19 @@ export async function evaluatePullRequestWithApi({ client, event, dispatchPrNumb
     throw new Error(`Failed to refresh PR #${prNumber} details via GitHub API: ${err.message}. Failing closed for policy integrity.`);
   }
 
-  // Fetch linked issue if referenced
+  // Fetch linked issue if referenced (treat 404 as missing issue; fail closed on API/auth errors)
   const linkedNum = extractLinkedIssueNumber(freshPr.body);
   let linkedIssue = null;
   if (linkedNum) {
     try {
       linkedIssue = await client.getIssue(linkedNum);
-    } catch {
-      linkedIssue = null;
+    } catch (err) {
+      const isNotFound = err?.status === 404 || /\b404\b|not found/i.test(err?.message || '');
+      if (isNotFound) {
+        linkedIssue = null;
+      } else {
+        throw new Error(`Failed to retrieve linked issue #${linkedNum} via GitHub API: ${err.message}. Failing closed for policy integrity.`);
+      }
     }
   }
 
