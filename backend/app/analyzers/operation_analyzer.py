@@ -248,15 +248,20 @@ def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
     """Return True when evaluating ``elt`` once per outer iteration allocates
     non-constant, input-sized space.
 
-    This is the matrix test for a comprehension element: it is True only when
-    each outer iteration allocates a collection whose size grows with the
-    input, so the whole comprehension allocates O(n²). Scalar values,
-    constant-sized collections and calls with an unknown return type are
-    not dynamic here (a call is conservatively O(n) for the outer
-    comprehension, never a matrix). A slice is dynamic only when its size
-    can grow with the input; a constant-bounded slice such as ``row[:10]``
-    is not. No ``ast.walk`` is used and the check never descends into Call
-    arguments, Attribute or Name nodes.
+    This is the per-iteration matrix test for a comprehension element: it
+    is True only when each outer iteration allocates a collection whose
+    size grows with the input. Whether that makes the whole comprehension
+    a matrix also depends on the outer iteration bound, which the caller
+    (:meth:`OperationAnalyzer._inspect_allocations`) checks separately: a
+    fixed number of iterations caps the total at O(n), so the whole
+    comprehension allocates O(n²) only when the element is dynamic and
+    the outer comprehension itself iterates an input-sized number of
+    times. Scalar values, constant-sized collections and calls with an
+    unknown return type are not dynamic here (a call is conservatively
+    O(n) for the outer comprehension, never a matrix). A slice is
+    dynamic only when its size can grow with the input; a constant-bounded
+    slice such as ``row[:10]`` is not. No ``ast.walk`` is used and the
+    check never descends into Call arguments, Attribute or Name nodes.
     """
     # Walrus: the allocated value is the wrapped expression.
     if isinstance(elt, ast.NamedExpr):
@@ -416,6 +421,16 @@ class OperationAnalyzer:
                 # size; for list/set comprehensions it is the element.
                 elt = node.value if isinstance(node, ast.DictComp) else node.elt
                 is_matrix = _has_dynamic_inner_allocation(elt)
+                # The element test alone is not enough: a comprehension
+                # that runs a fixed number of times allocates at most a
+                # constant multiple of the per-iteration size, so
+                # [[0] * n for _ in range(10)] is O(n) space, while
+                # [[0] * n for _ in range(n)] stays O(n²). Every
+                # generator must iterate a provably constant-sized
+                # collection for the cap to apply; a single
+                # input-dependent generator keeps the matrix.
+                if is_matrix and all(_is_constant_sized_iter(gen.iter) for gen in node.generators):
+                    is_matrix = False
 
                 if is_matrix:
                     report.detected_allocations.append({

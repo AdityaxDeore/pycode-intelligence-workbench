@@ -2743,3 +2743,61 @@ def get_chained_variable_prefixes(rows, n):
         assert fa[name]["space_complexity"] == "O(n²)", name
         assert fa[name]["time_complexity"] == "O(n²)", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+
+def test_146_fixed_count_comprehension_is_linear(analyzer: ComplexityAnalyzer):
+    """Test 146: Issue #36, review round 3 - A comprehension that runs a
+    fixed number of times cannot build a matrix: [[0] * n for _ in
+    range(10)] allocates O(n) space and O(n) time, while [[0] * n for _
+    in range(n)] stays O(n²) space and O(n²) time. The outer iteration
+    bound, not just the element, decides the classification, and each
+    case is recorded with its exact allocation kind.
+    """
+    code = """
+def fixed_number_of_rows(n):
+    return [[0] * n for _ in range(10)]
+
+
+def variable_number_of_rows(n):
+    return [[0] * n for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["fixed_number_of_rows"]["space_complexity"] == "O(n)"
+    assert fa["fixed_number_of_rows"]["time_complexity"] == "O(n)"
+    assert fa["variable_number_of_rows"]["space_complexity"] == "O(n²)"
+    assert fa["variable_number_of_rows"]["time_complexity"] == "O(n²)"
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    assert _allocation_kinds(code, "fixed_number_of_rows") == [("1D List Comprehension", "O(n)")]
+    assert _allocation_kinds(code, "variable_number_of_rows") == [("2D Matrix / Grid", "O(n²)")]
+
+
+def test_147_fixed_count_bound_needs_every_generator_constant(analyzer: ComplexityAnalyzer):
+    """Test 147: Issue #36, review round 3 - The fixed-count cap applies
+    only when every generator iterates a constant-sized collection:
+    [[0] * n for _ in range(10) for _ in range(n)] still builds a
+    matrix because the second generator iterates n times. The same rule
+    applies to dict comprehensions: {i: [0] * n for i in range(10)} is
+    O(n) space and O(n) time, recorded as a 1-D dict comprehension.
+    """
+    code = """
+def mixed_bounds(n):
+    return [[0] * n for _ in range(10) for _ in range(n)]
+
+
+def fixed_dict_rows(n):
+    return {i: [0] * n for i in range(10)}
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["mixed_bounds"]["space_complexity"] == "O(n²)"
+    assert fa["mixed_bounds"]["time_complexity"] == "O(n²)"
+    assert fa["fixed_dict_rows"]["space_complexity"] == "O(n)"
+    assert fa["fixed_dict_rows"]["time_complexity"] == "O(n)"
+    assert res.space_complexity == "O(n²)"
+    assert res.time_complexity == "O(n²)"
+    assert _allocation_kinds(code, "mixed_bounds") == [("2D Matrix / Grid", "O(n²)")]
+    assert _allocation_kinds(code, "fixed_dict_rows") == [("1D Dict Comprehension", "O(n)")]
