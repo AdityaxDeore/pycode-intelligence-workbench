@@ -198,36 +198,42 @@ def test_compare_legacy_records_without_snapshot(client: TestClient, db_session:
 
 
 def test_api_history_compare_endpoints(client: TestClient, db_session: Session):
-    """Verifies both POST /api/history/compare and GET /api/history/compare HTTP endpoints."""
-    service = AnalysisService()
-    res1 = service.analyze_code(AnalyzeRequest(code="def a(): pass\n", title="First"), db=db_session)
-    res2 = service.analyze_code(AnalyzeRequest(code="def b(): pass\n", title="Second"), db=db_session)
+    """Verifies both POST /api/history/compare and GET /api/history/compare HTTP endpoints.
+
+    Records are created through the API so they carry the authenticated owner
+    required by the history authorization contract.
+    """
+    first = client.post("/api/analyze", json={"title": "First", "code": "def a(): pass\n"})
+    second = client.post("/api/analyze", json={"title": "Second", "code": "def b(): pass\n"})
+    assert first.status_code == 200 and second.status_code == 200
+    res1_id = first.json()["submission_id"]
+    res2_id = second.json()["submission_id"]
 
     # 1. POST endpoint
     payload = {
-        "base_submission_id": res1.submission_id,
-        "target_submission_id": res2.submission_id,
+        "base_submission_id": res1_id,
+        "target_submission_id": res2_id,
     }
     post_resp = client.post("/api/history/compare", json=payload)
     assert post_resp.status_code == 200
     post_data = post_resp.json()
-    assert post_data["base_id"] == res1.submission_id
-    assert post_data["target_id"] == res2.submission_id
+    assert post_data["base_id"] == res1_id
+    assert post_data["target_id"] == res2_id
     assert "headline" in post_data
     assert "statistics" in post_data
     assert "disclaimer" in post_data
 
     # 2. GET endpoint
-    get_resp = client.get(f"/api/history/compare?base_id={res1.submission_id}&target_id={res2.submission_id}")
+    get_resp = client.get(f"/api/history/compare?base_id={res1_id}&target_id={res2_id}")
     assert get_resp.status_code == 200
     get_data = get_resp.json()
-    assert get_data["base_id"] == res1.submission_id
-    assert get_data["target_id"] == res2.submission_id
+    assert get_data["base_id"] == res1_id
+    assert get_data["target_id"] == res2_id
 
     # 3. 404 for missing ID
     missing_resp = client.post(
         "/api/history/compare",
-        json={"base_submission_id": "non-existent-id-12345", "target_submission_id": res2.submission_id}
+        json={"base_submission_id": "non-existent-id-12345", "target_submission_id": res2_id}
     )
     assert missing_resp.status_code == 404
 

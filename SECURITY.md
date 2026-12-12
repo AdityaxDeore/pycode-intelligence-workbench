@@ -40,18 +40,67 @@ For deployments that accept untrusted or hostile source, use defense in depth:
 - Keep runtime execution of submitted code disabled.
 - Monitor resource exhaustion and worker restarts.
 
-## Authentication and history authorization boundaries
+## Authentication and history authorization contract
 
-The current repository architecture does not implement authentication or authorization:
+The backend enforces authentication and per-record ownership for every protected route:
 
-- **Unauthenticated History Operations:** The endpoints `GET /api/history`, `GET /api/history/{submission_id}`, and `DELETE /api/history/{submission_id}` operate without authentication (`Depends(get_current_user)` is absent).
-- **No Ownership Enforcement:** Although `User` and `Project` database models exist in `backend/app/models/models.py`, the analysis and history routes do not bind submissions to authenticated user identities, nor do they verify project or record-level ownership.
-- **Unrestricted Access:** Any client with HTTP access to the backend can retrieve all historical analysis snippets, inspect full past analysis graphs, or delete past submissions.
-- **Deployment Guidance:** Do not expose the current history API to untrusted clients or operate it as a multi-user service in its present state. An authenticating reverse proxy can provide a perimeter access gate for a controlled single-tenant deployment, but it does not establish per-user data isolation. Multi-user deployments require application-enforced authentication and authorization that propagates a trusted user identity and enforces submission and project ownership on every relevant read and delete operation.
+- `POST /api/analyze`
+- `GET /api/history`
+- `POST /api/history/compare` and `GET /api/history/compare`
+- `GET /api/history/{submission_id}`
+- `DELETE /api/history/{submission_id}`
+
+`GET /api/health` and `GET /` remain public and expose no user data.
+
+### OIDC bearer authentication
+
+Authentication is provider-agnostic. The deployment sets `AUTH_MODE=oidc` (default) plus `OIDC_ISSUER`, `OIDC_AUDIENCE`, and a trusted key source (`OIDC_JWKS_URL`, standard issuer discovery, or `OIDC_JWKS_JSON`). No identity provider is hardcoded.
+
+Every protected request presents `Authorization: Bearer <access-token>`. The single `app/core/auth.py::get_current_user` dependency then:
+
+1. Requires a bearer credential (no credential → `401`).
+2. Rejects any signing algorithm outside the configured allow-list. Only asymmetric algorithms (`RS*`, `ES*`, `PS*`, `EdDSA`) are accepted; symmetric algorithms such as `HS256` are rejected outright to prevent key-confusion attacks.
+3. Verifies the signature against the trusted JWKS key selected by `kid`.
+4. Verifies `iss` equals the configured issuer, `aud` equals the configured API audience, `exp`, and `nbf`; `exp`, `iss`, `sub` and `aud` are mandatory claims.
+5. Optionally enforces a provider-specific access-token marker (`OIDC_ACCESS_TOKEN_CLAIM` / `OIDC_ACCESS_TOKEN_VALUE`, for example `token_use=access`).
+6. Rejects unverified claims: no payload field is trusted before validation succeeds.
+
+**ID tokens are not API access tokens.** An ID token carries the client id as `aud`, so it fails the API audience check (and any configured access-token marker). A rejected token produces `401` with `WWW-Authenticate: Bearer`.
+
+### Trusted identity resolution
+
+Users are resolved by the stable `(issuer, subject)` pair stored in `users.issuer` / `users.subject` (unique together). `subject` and `iss` come from the verified token only. Email and display name are stored as optional profile attributes and are never used to match, merge or claim records: the same subject under two issuers is two different users.
+
+No route accepts a client-supplied `user_id`. A `user_id` field in a request body or an identity header is ignored; ownership always comes from the verified credential.
+
+### Ownership enforcement
+
+- Every newly persisted `CodeSubmission` stores `user_id` from the authenticated context.
+- History list, detail, delete and compare queries join on `CodeSubmission.user_id` and filter by the authenticated user **inside SQL**. No endpoint retrieves other users' rows and filters afterwards.
+- Foreign-owned and nonexistent records are indistinguishable: detail and delete return the same `404` payload for both, so the API does not disclose that another user's record exists.
+- `POST /api/analyze` resolves a `project_id` through an ownership-constrained query (`Project.id = ? AND Project.user_id = ?`). Another user's project, an ownerless legacy project and a missing project all return `404 Project not found.` No project CRUD endpoints are introduced by this contract.
+
+### Legacy ownerless records
+
+Records created before authentication existed keep `CodeSubmission.user_id = NULL` and `Project.user_id = NULL`. They are preserved, never reassigned, and excluded from every regular user query. No user is auto-assigned historical data, and no ownership is inferred from email or display name. Administrative recovery of legacy data requires a separate, explicitly authorized process.
+
+### Local development identity mode
+
+`AUTH_MODE=development` is available for local development only and is disabled by default (`APP_ENV=production`, `AUTH_MODE=oidc`). It activates only when **both** `APP_ENV=development` and `AUTH_MODE=development` are set. It never reads identity from request headers or bodies; the identity comes from `AUTH_DEV_ISSUER` / `AUTH_DEV_SUBJECT` / `AUTH_DEV_EMAIL` in the backend configuration. Setting `AUTH_MODE=development` outside a development environment is rejected.
+
+### Fail-closed behaviour
+
+Missing, incomplete or invalid authentication configuration never activates a development identity and never leaves a route unprotected. Requests to protected routes return `503 Authentication is not configured for this deployment.` until the configuration is fixed. This applies to a missing `OIDC_ISSUER`/`OIDC_AUDIENCE`, an unusable key source, or a rejected algorithm list.
+
+### Residual limitations
+
+- The frontend sends a bearer token from a registered token provider or from `localStorage["pciw.access_token"]`. Issuing that token requires a production identity provider and login flow that this repository does not ship; see `DEVELOPMENT.md`.
+- Role-based authorization (administrators, members) and project CRUD routes are not implemented. All authenticated users have equal rights over their own records.
+- The API does not rate-limit authentication failures or revoke tokens itself; token lifetime and revocation are controlled by the issuer.
 
 ## Internal exception disclosure risks
 
-- **Analysis Endpoint:** In `backend/app/api/routes/analyze.py`, unexpected errors during analysis return raw exception messages directly to the client (`detail=f"...: {str(e)}"` with HTTP 500).
+- **Analysis Endpoint (resolved):** `backend/app/api/routes/analyze.py` no longer echoes exception text. Unexpected analysis failures are logged server-side and return a generic HTTP 500 message.
 - **Health Check Endpoint:** In `backend/app/api/routes/health.py`, database connection errors return unredacted driver exceptions via `database.error` in the JSON response payload.
 - **Risk Assessment:** These exception strings can disclose internal library versions, host paths, or database connectivity specifics to unauthenticated callers. Sanitization is tracked for Phase 1D remediation.
 
@@ -83,4 +132,4 @@ Allow maintainers a reasonable opportunity to investigate and coordinate a fix b
 
 ## Scope and source references
 
-This policy reflects the source inspected on canonical `main` at merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (post-Phase 1C integration), particularly `backend/app/analyzers/ast_parser.py`, `backend/app/core/config.py` and the analysis service. Reassess it when parser behavior, deployment isolation or the product execution boundary changes.
+This policy reflects the source inspected on canonical `main` at merge commit `e298ebba14b69a5c494e4b07308d3bd40aae1cd5` (post-Phase 1C integration), plus the issue #54 authentication and ownership changes (`backend/app/core/auth.py`, `backend/app/core/config.py`, `backend/app/api/routes/`, `backend/app/services/analysis_service.py`). Reassess it when parser behavior, deployment isolation, authentication configuration or the product execution boundary changes.
