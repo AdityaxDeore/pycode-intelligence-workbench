@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     JSON,
     Integer,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import relationship
 from app.db.database import Base
@@ -23,8 +24,17 @@ def get_utc_now() -> datetime:
 
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (
+        UniqueConstraint("issuer", "subject", name="uq_users_issuer_subject"),
+    )
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    # Stable identity from the verified credential: (issuer, subject).
+    # Legacy rows created before authentication existed keep NULL values and
+    # cannot be authenticated against.
+    issuer = Column(String(255), nullable=True)
+    subject = Column(String(255), nullable=True)
+    # Profile attribute only; never used to resolve or merge identities.
     email = Column(String(255), unique=True, index=True, nullable=True)
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
 
@@ -49,11 +59,20 @@ class CodeSubmission(Base):
     __tablename__ = "code_submissions"
 
     id = Column(String(36), primary_key=True, default=generate_uuid)
+    # Owning user. Set only from the verified authenticated identity. Legacy
+    # rows keep NULL and are therefore inaccessible to regular users.
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     project_id = Column(String(36), ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
     title = Column(String(255), nullable=False, default="Untitled Snippet")
     code = Column(Text, nullable=False)
     created_at = Column(UTCTimestamp(), default=get_utc_now, nullable=False)
 
+    user = relationship("User")
     project = relationship("Project", back_populates="submissions")
     analysis_results = relationship("AnalysisResult", back_populates="submission", cascade="all, delete-orphan")
 

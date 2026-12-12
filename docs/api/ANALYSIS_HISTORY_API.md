@@ -7,6 +7,14 @@ The history API exposes three endpoints: GET /api/history, GET /api/history/{sub
 
 History records are created by the analysis service when database persistence succeeds. A successful analysis response does not necessarily mean that a history record was saved.
 
+### Authorization contract
+
+All history endpoints require a verified bearer access token (`Authorization: Bearer <access-token>`) and operate only on records owned by the authenticated user:
+
+- The owner filter is applied inside the SQL query (`code_submissions.user_id = authenticated user`), not after retrieval.
+- A record that belongs to another user and a record that does not exist are indistinguishable: detail and delete both return HTTP 404.
+- Records created before authentication existed have no owner and are invisible to every regular user. See [SECURITY.md](../../SECURITY.md) for the authentication design, legacy-record policy and local development mode.
+
 ## 2. History List
 
 ### Endpoint
@@ -70,7 +78,7 @@ Returns the stored analysis result associated with the supplied submission ID.
 
 ### Not found behavior
 
-If no matching analysis result exists, the endpoint returns HTTP 404 with the detail message Analysis result not found.
+If no matching analysis result exists for the authenticated user, the endpoint returns HTTP 404 with the detail message Analysis result not found. A result owned by another user returns the same response, so record existence is not disclosed.
 
 ### Example
 
@@ -167,7 +175,7 @@ The workbench calls this endpoint through `deleteHistoryItem()` in `frontend/lib
 
 ![History drawer delete confirmation](../assets/history-delete/history-delete-confirmation.png)
 
-Deletion in the UI does not imply per-user ownership. Any client that can reach the backend can delete any record; see the authentication and history authorization boundaries in `SECURITY.md`.
+Deletion is owner-scoped: the backend deletes a submission only when it belongs to the authenticated user. Deleting a foreign or nonexistent submission returns HTTP 404, and the UI reports that outcome as "already deleted or no longer available" without disclosing which case occurred. See the authentication and history authorization contract in `SECURITY.md`.
 
 
 ## 5. Response Schemas
@@ -275,10 +283,11 @@ During application startup, backend/app/main.py performs a database connectivity
 
 - For SQLite, the application creates missing tables using SQLAlchemy Base.metadata.create_all.
 - Startup database connection failures are logged as warnings, and the application continues starting.
-- The repository contains an initial Alembic migration at backend/alembic/versions/c79742664bb5_initial_schema.py.
-- The migration environment reads the database URL from application settings.
+- The repository contains the Alembic migration chain at backend/alembic/versions/: `c79742664bb5` (initial schema), `d8912ef54321` (comparison snapshot) and `5f3c9a1d7e42` (authentication identity and submission ownership).
+- The migration environment reads the database URL from application settings; `backend/alembic.ini` supplies the script location.
+- The ownership migration is non-destructive: existing rows keep NULL ownership and remain inaccessible to regular users.
 
-The inspected backend directory does not contain an alembic.ini configuration file. Therefore, a complete, executable Alembic migration workflow is not established by the current repository setup. Do not assume that PostgreSQL schema migrations can be applied through a ready-to-use command. See [issue #19](https://github.com/KartikeyG-world/pycode-intelligence-workbench/issues/19) for the tracked migration-workflow correction.
+Apply migrations from `backend/` with `uv run alembic upgrade head`.
 
 The SQLite create_all startup behavior should not be confused with a versioned migration process.
 
