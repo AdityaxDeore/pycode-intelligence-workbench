@@ -20,6 +20,9 @@ import logging
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Tuple
+from urllib import error as url_error
+from urllib import parse as url_parse
+from urllib import request as url_request
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
@@ -135,8 +138,10 @@ def load_auth_config() -> AuthConfig:
             raise AuthConfigurationError("OIDC_JWKS_JSON must contain a 'keys' array.")
         jwks = parsed
     elif jwks_url is None:
-        # Fall back to standard OIDC discovery for the configured issuer.
-        jwks_url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+        # No static key material: resolve the signing keys through the issuer's
+        # OIDC discovery document. The discovery endpoint returns provider
+        # metadata, so the JWKS location must be read from its ``jwks_uri``.
+        jwks_url = _discover_jwks_uri(issuer)
 
     required_claim = (settings.OIDC_ACCESS_TOKEN_CLAIM or "").strip() or None
     required_value = (settings.OIDC_ACCESS_TOKEN_VALUE or "").strip() or None
@@ -158,11 +163,105 @@ def load_auth_config() -> AuthConfig:
 
 
 # ---------------------------------------------------------------------------
-# Signing-key resolution
+# OIDC discovery and signing-key resolution
 # ---------------------------------------------------------------------------
 
+_DISCOVERY_TIMEOUT_SECONDS = 5.0
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
 _jwks_clients: dict[str, PyJWKClient] = {}
+_discovered_jwks_uris: dict[str, str] = {}
 _jwks_lock = threading.Lock()
+
+
+def _discovery_url(issuer: str) -> str:
+    return f"{issuer.rstrip('/')}/.well-known/openid-configuration"
+
+
+def _is_acceptable_jwks_uri(candidate: str) -> bool:
+    parsed = url_parse.urlsplit(candidate)
+    if not parsed.netloc:
+        return False
+    if parsed.scheme == "https":
+        return True
+    # Plain HTTP is tolerated only for a loopback key endpoint (local testing).
+    return parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS
+
+
+def _validate_jwks_uri(value: Any) -> str:
+    """Return a usable ``jwks_uri`` from a discovery document, or fail closed."""
+
+    if not isinstance(value, str) or not value.strip():
+        raise AuthConfigurationError(
+            "OIDC discovery document does not declare a jwks_uri."
+        )
+    candidate = value.strip()
+    if not _is_acceptable_jwks_uri(candidate):
+        raise AuthConfigurationError(
+            "OIDC discovery jwks_uri is not a trusted URL: "
+            "an https URL is required."
+        )
+    return candidate
+
+
+def _fetch_discovery_document(url: str) -> Any:
+    """Fetch and decode the OIDC discovery document. Never returns on error."""
+
+    try:
+        with url_request.urlopen(url, timeout=_DISCOVERY_TIMEOUT_SECONDS) as response:
+            http_status = getattr(response, "status", None)
+            if http_status is not None and http_status != 200:
+                raise AuthConfigurationError(
+                    f"OIDC discovery endpoint returned HTTP {http_status}."
+                )
+            raw_document = response.read()
+    except AuthConfigurationError:
+        raise
+    except url_error.HTTPError as exc:
+        raise AuthConfigurationError(
+            f"OIDC discovery endpoint returned HTTP {exc.code}."
+        ) from exc
+    except (url_error.URLError, OSError, ValueError) as exc:
+        raise AuthConfigurationError("OIDC discovery request failed.") from exc
+
+    try:
+        document = json.loads(raw_document.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AuthConfigurationError(
+            "OIDC discovery document is not valid JSON."
+        ) from exc
+
+    if not isinstance(document, dict):
+        raise AuthConfigurationError(
+            "OIDC discovery document must be a JSON object."
+        )
+    return document
+
+
+def _discover_jwks_uri(issuer: str) -> str:
+    """Resolve the issuer's ``jwks_uri`` through OIDC discovery, with caching."""
+
+    with _jwks_lock:
+        cached = _discovered_jwks_uris.get(issuer)
+    if cached is not None:
+        return cached
+
+    document = _fetch_discovery_document(_discovery_url(issuer))
+
+    documented_issuer = document.get("issuer")
+    if documented_issuer is not None and (
+        not isinstance(documented_issuer, str)
+        or documented_issuer.rstrip("/") != issuer.rstrip("/")
+    ):
+        raise AuthConfigurationError(
+            "OIDC discovery document issuer does not match OIDC_ISSUER."
+        )
+
+    jwks_uri = _validate_jwks_uri(document.get("jwks_uri"))
+
+    with _jwks_lock:
+        _discovered_jwks_uris[issuer] = jwks_uri
+    return jwks_uri
 
 
 def _get_jwks_client(url: str) -> PyJWKClient:
@@ -175,9 +274,10 @@ def _get_jwks_client(url: str) -> PyJWKClient:
 
 
 def reset_jwks_cache() -> None:
-    """Drop cached JWKS clients (used by tests and after config changes)."""
+    """Drop cached JWKS clients and discovery results (tests, config changes)."""
     with _jwks_lock:
         _jwks_clients.clear()
+        _discovered_jwks_uris.clear()
 
 
 def _signing_key_for(token: str, config: AuthConfig) -> Any:
