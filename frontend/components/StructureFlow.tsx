@@ -9,6 +9,8 @@ import {
   Node,
   Edge,
   MarkerType,
+  Handle,
+  Position,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { CodeStructureData } from "@/types/analysis";
@@ -40,7 +42,11 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
         return {
           icon: <Repeat className="w-3 h-3 text-emerald-400" />,
           border: "border-emerald-500/50 bg-emerald-950/40 text-emerald-200",
-          tag: data.complexity || "LOOP",
+          tag: data.label?.trim().toLowerCase().startsWith("async for")
+            ? "ASYNC FOR"
+            : data.complexity && data.complexity !== "UNKNOWN"
+              ? data.complexity
+              : "LOOP",
         };
       case "conditional":
         return {
@@ -48,6 +54,12 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
           border: "border-blue-500/50 bg-blue-950/40 text-blue-200",
           tag: "IF",
         };
+      case "context_manager":
+      return {
+        icon: <Network className="w-3 h-3 text-cyan-400" />,
+        border: "border-cyan-500/50 bg-cyan-950/40 text-cyan-200",
+        tag: "CONTEXT",
+      };
       case "return":
         return {
           icon: <CornerDownLeft className="w-3 h-3 text-amber-400" />,
@@ -75,6 +87,18 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
     <div
       className={`px-3 py-2 rounded-lg border shadow-lg backdrop-blur min-w-[150px] max-w-[260px] ${badge.border}`}
     >
+      <Handle
+      type="target"
+      position={Position.Top}
+      id="target"
+      isConnectable={false}
+    />
+    <Handle
+      type="source"
+      position={Position.Bottom}
+      id="source"
+      isConnectable={false}
+    />
       <div className="flex items-center justify-between gap-2 mb-1">
         <div className="flex items-center gap-1.5">
           {badge.icon}
@@ -100,99 +124,137 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
       )}
     </div>
   );
-};
+};  
 
 const nodeTypes = {
   custom: CustomStructureNode,
 };
-
 export const StructureFlow: React.FC<StructureFlowProps> = ({ structure }) => {
-  // Convert backend nodes & edges into React Flow format with calculated hierarchical positions
-  const { flowNodes, flowEdges } = useMemo(() => {
-    if (!structure.nodes || structure.nodes.length === 0) {
-      return { flowNodes: [], flowEdges: [] };
+ 
+    
+const { flowNodes, flowEdges } = useMemo(() => {
+  if (!structure.nodes || structure.nodes.length === 0) {
+    return { flowNodes: [], flowEdges: [] };
+  }
+
+  // 1. Create node positions
+  const childrenMap: Record<string, string[]> = {};
+
+  structure.edges.forEach((e) => {
+    const source = String(e.source);
+    const target = String(e.target);
+
+    if (!childrenMap[source]) {
+      childrenMap[source] = [];
     }
 
-    // Map children adjacency
-    const childrenMap: Record<string, string[]> = {};
-    structure.edges.forEach((e) => {
-      if (!childrenMap[e.source]) childrenMap[e.source] = [];
-      childrenMap[e.source].push(e.target);
-    });
+    childrenMap[source].push(target);
+  });
 
-    // Compute levels via BFS/DFS from root node
-    const levelMap: Record<string, number> = {};
-    const orderInLevel: Record<number, number> = {};
+  // 2. Calculate levels
+  const levelMap: Record<string, number> = {};
+  const orderInLevel: Record<number, number> = {};
 
-    const rootId = structure.nodes[0]?.id || "";
-    levelMap[rootId] = 0;
+  const rootId = String(structure.nodes[0].id);
 
-    const queue = [rootId];
-    const visited = new Set<string>([rootId]);
+  levelMap[rootId] = 0;
 
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      const curLevel = levelMap[current] || 0;
-      const children = childrenMap[current] || [];
+  const queue = [rootId];
+  const visited = new Set<string>([rootId]);
 
-      children.forEach((childId) => {
-        if (!visited.has(childId)) {
-          visited.add(childId);
-          levelMap[childId] = curLevel + 1;
-          queue.push(childId);
-        }
-      });
-    }
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const children = childrenMap[current] || [];
 
-    // Assign any unvisited nodes
-    structure.nodes.forEach((n) => {
-      if (levelMap[n.id] === undefined) {
-        levelMap[n.id] = 1;
+    children.forEach((childId) => {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        levelMap[childId] = levelMap[current] + 1;
+        queue.push(childId);
       }
     });
+  }
 
-    const flowNodes: Node[] = structure.nodes.map((n) => {
-      const level = levelMap[n.id] || 0;
-      const countAtLevel = orderInLevel[level] || 0;
-      orderInLevel[level] = countAtLevel + 1;
+  structure.nodes.forEach((n) => {
+    if (levelMap[String(n.id)] === undefined) {
+      levelMap[String(n.id)] = 1;
+    }
+  });
 
-      // Layout coordinates: X spaced per sibling, Y spaced per level
-      const x = 50 + countAtLevel * 220;
-      const y = 40 + level * 95;
+  // 3. Create flowNodes FIRST
+  const flowNodes: Node[] = structure.nodes.map((n) => {
+    const id = String(n.id);
+    const level = levelMap[id] ?? 0;
 
-      return {
-        id: n.id,
-        type: "custom",
-        position: { x, y },
-        data: {
-          label: n.label,
-          node_type: n.node_type,
-          line: n.line,
-          complexity: n.complexity,
-          details: n.details,
-        },
-      };
-    });
+    const count = orderInLevel[level] || 0;
+    orderInLevel[level] = count + 1;
 
-    const flowEdges: Edge[] = structure.edges.map((e) => ({
-      id: e.id,
-      source: e.source,
-      target: e.target,
-      label: e.label,
+    return {
+      id,
+      type: "custom",
+      position: {
+        x: 50 + count * 220,
+        y: 40 + level * 130,
+      },
+      data: {
+        label: n.label,
+        node_type: n.node_type,
+        line: n.line,
+        complexity: n.complexity,
+        details: n.details,
+      },
+    };
+  });
+
+  // 4. Validate node IDs
+  const nodeIds = new Set(flowNodes.map((n) => n.id));
+
+  // 5. Create flowEdges AFTER flowNodes
+  const flowEdges: Edge[] = structure.edges
+    .filter((e) =>
+      nodeIds.has(String(e.source)) &&
+      nodeIds.has(String(e.target))
+    )
+    .map((e) => ({
+      id: String(e.id),
+      source: String(e.source),
+      target: String(e.target),
+
+      sourceHandle: "source",
+      targetHandle: "target",
+
+      type: "smoothstep",
       animated: true,
-      style: { stroke: "#52525b", strokeWidth: 1.5 },
+
+      style: {
+        stroke: "#22d3ee",
+        strokeWidth: 4,
+        opacity: 1,
+      },
+
       markerEnd: {
         type: MarkerType.ArrowClosed,
-        color: "#71717a",
-        width: 15,
-        height: 15,
+        color: "#22d3ee",
+        width: 18,
+        height: 18,
       },
-      labelStyle: { fill: "#a1a1aa", fontSize: 10, fontFamily: "monospace" },
-      labelBgStyle: { fill: "#18181b", stroke: "#27272a", rx: 4, ry: 4 },
+
+      label: e.label,
+      labelStyle: {
+        fill: "#ffffff",
+        fontSize: 12,
+      },
+      labelBgStyle: {
+        fill: "#18181b",
+        stroke: "#22d3ee",
+      },
     }));
 
-    return { flowNodes, flowEdges };
-  }, [structure]);
+
+  return { flowNodes, flowEdges };
+
+}, [structure]);
+
 
   return (
     <div className="flex flex-col h-full bg-zinc-900/60 border border-zinc-800 rounded-xl overflow-hidden p-4">

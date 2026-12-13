@@ -1,6 +1,7 @@
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.complexity_classes import ComplexityClass
 
 
 @pytest.fixture
@@ -201,7 +202,7 @@ def quad_tree(n):
 
 
 def test_multi_term_fibonacci(analyzer, parser):
-    """T(n) = T(n-1) + T(n-2) + O(1) -> O(2^n)"""
+    """The compatibility bound is exponential and upper-bound only."""
     code = """
 def fib(n):
     if n <= 1:
@@ -212,6 +213,22 @@ def fib(n):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.time_complexity == "O(2^n)"
+    assert res.tight_bound == "Unknown"
+    assert res.confidence == "HIGH"
+    assert res.space_breakdown.recursion_stack == "O(n)"
+    assert res.recurrence.expression == "T(n) = T(n - 1) + T(n - 2) + Θ(1)"
+    assert any("Θ(φ^n)" in step for step in res.recurrence.derivation_steps)
+
+
+
+def test_exponential_upper_bound_stays_loose_after_linear_scaling():
+    upper_bound = ComplexityClass.from_big_o("O(2^m)")
+    linear = ComplexityClass.linear("m")
+
+    for left, right in ((upper_bound, linear), (linear, upper_bound)):
+        product = ComplexityClass.multiply(left, right)
+        assert product.big_o == "O(m * 2^m)"
+        assert product.tight_bound == "Unknown"
 
 
 def test_recursion_inside_loop_factorial(analyzer, parser):

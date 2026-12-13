@@ -36,6 +36,21 @@ def test_analyze_valid_code(client: TestClient):
     assert len(data["graph"]["growth_points"]) > 0
 
 
+def test_analyze_fibonacci_reports_upper_bound_without_false_tight_bound(client: TestClient):
+    response = client.post("/api/analyze", json={
+        "title": "Fibonacci",
+        "code": "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n",
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + T(n - 2) + Θ(1)"
+    assert data["time_complexity"] == data["recursion"]["solved_time"] == "O(2^n)"
+    assert data["tight_bound"] == data["recursion"]["tight_bound"] == "Unknown"
+    assert data["confidence"] == data["recursion"]["confidence"] == "HIGH"
+    assert data["space_breakdown"]["recursion_stack"] == "O(n)"
+
+
 def test_analyze_recursive_range_reports_fixed_branching(client: TestClient):
     response = client.post("/api/analyze", json={
         "title": "Fixed recursive branching",

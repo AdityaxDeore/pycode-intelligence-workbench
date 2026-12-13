@@ -274,8 +274,11 @@ class RecurrenceSolver:
         rel.recurrence_str = f"T({var}) = T({var} - 1) + T({var} - 2) + Θ(1)"
         rel.stack_depth_class = ComplexityClass.linear(var)
         rel.auxiliary_space_class = ComplexityClass.linear(var)
-        # Golden ratio base approx 1.618, canonical exponential class O(2^n)
-        rel.solved_complexity = ComplexityClass.exponential(base=2.0)
+        # The numeric serializer rounds nonintegral bases, so keep the
+        # existing compatibility upper bound without claiming it is tight.
+        rel.solved_complexity = ComplexityClass(
+            "exponential", exp_base=2.0, variables=(var,), is_tight=False
+        )
         rel.traversal_complexity = rel.solved_complexity
         rel.output_space_class = ComplexityClass.constant()
         rel.total_retained_space_class = rel.auxiliary_space_class
@@ -284,7 +287,9 @@ class RecurrenceSolver:
         rel.derivation_steps = [
             f"Extracted multi-term linear recurrence: {rel.recurrence_str}.",
             "Characteristic equation r² - r - 1 = 0 yields dominant root r = (1 + √5)/2 ≈ 1.618.",
-            "Asymptotic growth is exponential in the O(2^n) complexity family with O(n) call stack depth.",
+            f"The solution grows as Θ(φ^{var}). The structured result reports the "
+            f"coarser upper bound O(2^{var}) with no serialized tight bound.",
+            f"The longest recursive path uses a linear O({var}) call stack.",
         ]
         rel.confidence_reasons = [
             "Distinct recursive calls decrementing by 1 and 2 respectively.",
