@@ -614,12 +614,15 @@ class ComplexityClass:
 
         # 2. Same variables (e.g. both 'n'):
         # Exponential * Polynomial -> Exponential with poly factor
-        if c1.category == "exponential" and c2.category in ("linear", "polynomial"):
-            new_poly = c1.poly_degree + c2.poly_degree
-            return cls.exponential(base=c1.exp_base, poly_factor=new_poly)
-        if c2.category == "exponential" and c1.category in ("linear", "polynomial"):
-            new_poly = c2.poly_degree + c1.poly_degree
-            return cls.exponential(base=c2.exp_base, poly_factor=new_poly)
+        exponential, polynomial = (c1, c2) if c1.category == "exponential" else (c2, c1)
+        if exponential.category == "exponential" and polynomial.category in ("linear", "polynomial"):
+            return cls(
+                "exponential",
+                poly_degree=exponential.poly_degree + polynomial.poly_degree,
+                exp_base=exponential.exp_base,
+                variables=exponential.variables,
+                is_tight=exponential.is_tight and polynomial.is_tight,
+            )
 
         # Linear/Polynomial * Linearithmic: O(n) * O(n log n) = O(n² log n)
         if c1.category in ("linear", "polynomial") and c2.category == "linearithmic":

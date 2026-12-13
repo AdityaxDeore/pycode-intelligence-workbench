@@ -552,4 +552,133 @@ async def process(stream):
     assert res.known_time_complexity == "O(n log n)"
     assert res.analysis_status == "PARTIAL"
     assert res.analysis_complete is False
+# ==============================================================================
+# 6. STRUCTURE ANALYZER: EXCEPTION & ASYNC CONSTRUCTS
+# ==============================================================================
 
+
+def test_structure_analyzer_try_except():
+    """StructureAnalyzer creates nodes for try and except blocks."""
+    code = """
+def process(value):
+    try:
+        result = int(value)
+    except ValueError:
+        result = 0
+    return result
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(n.node_type == "exception" and n.label == "try" for n in hierarchy.nodes)
+    assert any(n.node_type == "handler" and "except ValueError" in n.label for n in hierarchy.nodes)
+    assert any(e.label == "except" for e in hierarchy.edges)
+def test_structure_analyzer_bare_except():
+    """Bare except handlers should preserve the source construct."""
+    code = """
+def process():
+    try:
+        operation()
+    except:
+        recover()
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(
+        n.node_type == "handler" and n.label == "except:"
+        for n in hierarchy.nodes
+    )
+def test_structure_analyzer_try_star_except():
+    """StructureAnalyzer distinguishes except* handlers."""
+    code = """
+def process(errors):
+    try:
+        raise ExceptionGroup("errors", errors)
+    except* ValueError:
+        pass
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(
+        n.node_type == "handler" and n.label.startswith("except* ValueError")
+        for n in hierarchy.nodes
+    )
+    assert any(e.label == "except*" for e in hierarchy.edges)
+
+
+def test_structure_analyzer_with():
+    """StructureAnalyzer creates a context manager node for with statements."""
+    code = """
+def read_file():
+    with open("sample.txt") as file:
+        data = file.read()
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(
+        n.node_type == "context_manager" and n.label.startswith("with ")
+        for n in hierarchy.nodes
+    )
+    assert any(e.label == "context" for e in hierarchy.edges)
+
+
+def test_structure_analyzer_async_with():
+    """StructureAnalyzer creates a context manager node for async with statements."""
+    code = """
+async def process(resource):
+    async with resource:
+        pass
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(
+        n.node_type == "context_manager" and n.label.startswith("async with ")
+        for n in hierarchy.nodes
+    )
+    assert any(e.label == "context" for e in hierarchy.edges)
+
+def test_structure_analyzer_match_case():
+    """StructureAnalyzer creates match and case nodes."""
+    code = """
+def check(value):
+    match value:
+        case 1:
+            result = "one"
+        case _:
+            result = "other"
+"""
+    tree = ast.parse(code)
+    struct_analyzer = StructureAnalyzer()
+    stats, hierarchy = struct_analyzer.analyze(tree)
+
+    assert any(n.node_type == "match" and "match value" in n.label for n in hierarchy.nodes)
+    assert any(n.node_type == "case" and "case 1" in n.label for n in hierarchy.nodes)
+    assert any(n.node_type == "case" and "case _" in n.label for n in hierarchy.nodes)
+    assert any(e.label == "case" for e in hierarchy.edges)
+
+
+def test_unsupported_construct_is_reported():
+    """Unsupported class statements are reported in analysis diagnostics."""
+    code = """
+def example():
+    class Inner:
+        pass
+"""
+    tree = ast.parse(code)
+
+    analyzer = ComplexityAnalyzer()
+    result = analyzer.analyze(tree)
+
+    assert any(
+        "ClassDef" in pattern
+        for pattern in result.unsupported_patterns
+    )

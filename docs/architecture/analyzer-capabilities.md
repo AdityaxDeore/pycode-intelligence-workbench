@@ -143,6 +143,13 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+     - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
+     - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
+     - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
+     - the target method is missing, defined conditionally, rebound in the class body, or is a `@property`;
+     - `super` is shadowed or a non-canonical form (e.g. `super(Cls, self).method(...)`) is used.
+     - *Limitation*: Post-definition attribute monkey-patching on user classes outside the class body (e.g. `Base.work = replacement`) is not tracked by lexical class indexing.
    - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`.
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.

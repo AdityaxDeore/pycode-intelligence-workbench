@@ -318,6 +318,10 @@ class CallGraph:
                             self.outer.adj_list.setdefault(caller_id, set()).add(fid)
                             self.outer.reverse_adj_list.setdefault(fid, set()).add(caller_id)
                             self.outer.index.functions[caller_id].call_sites.append(site)
+                if not is_call_func and self.outer.index.is_canonical_builtin_super_receiver(caller_id, node.value):
+                    # Canonical `super()` has no arguments; skipping generic_visit avoids
+                    # emitting a spurious `unresolved_external:super` site on `super().prop`.
+                    return
                 self.generic_visit(node)
 
             def visit_Call(self, node: ast.Call):
@@ -400,10 +404,12 @@ class CallGraph:
                         if any(gen.iter is node for gen in direct_p.generators):
                             is_consumed = True
 
+                is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
                     or (
-                        unresolved_reason
+                        not is_super_call
+                        and unresolved_reason
                         and unresolved_reason.startswith("dynamic_dispatch:")
                         and callee_name in BUILTIN_CONTAINER_METHODS
                     )
@@ -459,7 +465,15 @@ class CallGraph:
                         self.outer.unresolved_calls.append(site)
                     self.outer.index.functions[caller_id].call_sites.append(site)
 
-                self.generic_visit(node)
+                if is_super_call:
+                    # Visit call arguments only so the inner `super()` expression
+                    # does not create a spurious unresolved_external:super site.
+                    for arg in node.args:
+                        self.visit(arg)
+                    for kw in node.keywords:
+                        self.visit(kw)
+                else:
+                    self.generic_visit(node)
 
         visitor = ScopeCallVisitor(self)
         for stmt in statements:

@@ -181,7 +181,7 @@ class ComplexityAnalyzer:
             known_space_complexity=known_space_comp,
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
-            unsupported_patterns=[],
+            unsupported_patterns=list(self.structure_analyzer.unsupported_patterns),
             limitations=chosen_cost.limitations,
             call_graph=call_graph.to_dict(),
             scope_metrics=scope_metrics,
