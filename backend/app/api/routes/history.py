@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import logging
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.db.database import get_db
 from app.models.models import AnalysisResult, CodeSubmission
+from app.schemas.provenance import parse_stored_provenance
 from app.schemas.project import (
     HistoryItemResponse,
     HistoryPageResponse,
@@ -21,6 +23,7 @@ from app.services.comparison_service import ComparisonService
 
 
 router = APIRouter(prefix="/history", tags=["History"])
+logger = logging.getLogger(__name__)
 
 
 def _encode_cursor(result: AnalysisResult) -> str:
@@ -283,6 +286,13 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         )
 
     sub = result.submission
+    provenance, provenance_present = parse_stored_provenance(result.provenance)
+    if provenance_present and provenance is None:
+        logger.warning(
+            "Ignoring malformed or schema-incompatible provenance metadata for submission_id=%s",
+            submission_id,
+        )
+
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -298,6 +308,7 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         detected_patterns=result.detected_patterns,
         optimization_suggestions=result.optimization_suggestions,
         comparison_snapshot=result.comparison_snapshot,
+        provenance=provenance,
         created_at=result.created_at,
     )
 
