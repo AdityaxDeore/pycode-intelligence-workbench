@@ -451,7 +451,13 @@ def test_uncalled_lambda_body_is_not_charged():
     report = OperationAnalyzer().analyze(_func(tree, "outer"))
     assert report.has_sorting is False
     assert "sorted" not in _op_names(report)
-    assert report.deferred_callbacks == [{"line": 3, "operations": ["sorted"], "calls": ["sorted"]}]
+    [callback] = report.deferred_callbacks
+    assert {k: v for k, v in callback.items() if k != "node"} == {
+        "line": 3, "operations": ["sorted"], "calls": ["sorted"],
+    }
+    assert callback["node"] is next(
+        n for n in ast.walk(tree) if isinstance(n, ast.Lambda)
+    )
 
     cg = CallGraph(FunctionIndex.from_ast(tree))
     assert not [site for site in cg.call_sites if site.callee_name == "sorted"]
@@ -472,12 +478,25 @@ def test_uncalled_lambda_is_reported_conservatively():
 
 def test_lambda_with_constant_work_is_not_reported():
     _, fa = _analyses("""
-        def outer(rows):
-            size = lambda r: len(r) + 1
+        def outer(rows: list):
+            size = lambda: len(rows) + 1
             return rows
     """)
     assert fa["outer"]["analysis_status"] == "COMPLETE"
     assert fa["outer"]["unresolved_costs"] == []
+
+
+def test_lambda_length_over_an_unproven_receiver_is_reported():
+    """len() in a deferred body is judged by its receiver, not by the cost model."""
+    _, fa = _analyses("""
+        def outer(rows):
+            size = lambda r: len(r) + 1
+            return rows
+    """)
+    assert fa["outer"]["analysis_status"] == "PARTIAL"
+    [entry] = [u for u in fa["outer"]["unresolved_costs"] if u["context"] == "deferred_callback"]
+    assert "len(r)" in entry["reason"]
+    assert "parameter of the lambda on line 3" in entry["reason"]
 
 
 def test_lambda_calling_a_helper_is_reported_not_assumed():
@@ -734,9 +753,11 @@ def test_repeated_callbacks_are_recorded_by_operation_analyzer():
             return (lambda: sorted(rows))()
     """)
     report = OperationAnalyzer().analyze(_func(tree, "outer"))
-    assert report.repeated_callbacks == [
-        {"line": 3, "invoked_by": "sort", "operations": ["sorted"], "calls": ["sorted"]}
-    ]
+    [callback] = report.repeated_callbacks
+    assert {k: v for k, v in callback.items() if k != "node"} == {
+        "line": 3, "invoked_by": "sort", "operations": ["sorted"], "calls": ["sorted"],
+    }
+    assert isinstance(callback["node"], ast.Lambda) and callback["node"].lineno == 3
     assert report.deferred_callbacks == []  # the IIFE runs once and is charged normally
 
 

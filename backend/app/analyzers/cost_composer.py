@@ -253,6 +253,94 @@ class CostComposer:
             costly_calls.append(name)
         return list(dict.fromkeys(list(callback["operations"]) + costly_calls))
 
+    def _callback_length_work(
+        self, scope_id: str, lam: Optional[ast.Lambda]
+    ) -> Tuple[List[str], List[str]]:
+        """``len()`` calls in a deferred lambda body that are not provably O(1).
+
+        ``BUILTIN_COST_MODEL`` answers O(1) for ``len`` whatever the receiver
+        is, which is the assumption issue #125 removes, so a callback body is
+        judged by the same evidence a real call site is: the length operation
+        is free only for a receiver established as a built-in sized object, or
+        as a class whose ``__len__`` composes to constant time. Returns the
+        calls to name in the callback's work list, and the reasons that say
+        which evidence is missing.
+
+        Only a deferred lambda needs this. A ``key=`` callback invoked in a
+        recognised way has its body walked as part of the enclosing scope, so
+        its ``len()`` is a real call site and is resolved there already.
+        """
+        if lam is None:
+            return [], []
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None
+        work: List[str] = []
+        notes: List[str] = []
+        for node in iter_execution_nodes([lam.body]):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            if not (
+                (isinstance(callee, ast.Name) and callee.id == "len")
+                or (isinstance(callee, ast.Attribute) and callee.attr == "len")
+            ):
+                continue
+            # Built once, and only for a body that performs a length operation.
+            if local_receivers is None:
+                local_receivers = self._lambda_local_receivers(lam)
+            length_cost, resolved, reasoning = self._resolve_length_call_cost(
+                scope_id, node, getattr(node, "lineno", 0), local_receivers
+            )
+            if resolved and length_cost.category == "constant":
+                continue
+            work.append(self._unparse(node))
+            if resolved:
+                notes.append(
+                    f"the length operation '{self._unparse(node)}' in the lambda body is "
+                    f"{length_cost.big_o}, not constant time"
+                )
+            else:
+                notes.append(reasoning)
+        return list(dict.fromkeys(work)), list(dict.fromkeys(notes))
+
+    def _lambda_local_receivers(self, lam: ast.Lambda) -> Dict[str, LengthReceiver]:
+        """What a lambda's own scope establishes about the names it binds.
+
+        A lambda body is a separate scope, so a name it binds carries none of
+        the evidence the enclosing scope's bindings would give it: resolving it
+        there would answer about a different object. A ``*args`` or
+        ``**kwargs`` parameter still starts out as a fresh tuple or dict, which
+        a lambda body can only rebind through an assignment expression, so it
+        keeps that built-in evidence. Every other parameter is as unannotated
+        as a function parameter without an annotation - a lambda takes no
+        annotations - and a name stored in the body (an assignment expression
+        or a comprehension target) is bound to a value of no established type.
+        """
+        arguments = lam.args
+        line = getattr(lam, "lineno", 0)
+        receivers: Dict[str, LengthReceiver] = {}
+        for argument in (
+            list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs)
+        ):
+            receivers[argument.arg] = LengthReceiver.unknown(
+                f"'{argument.arg}' is a parameter of the lambda on line {line}, and a lambda "
+                "parameter carries no type annotation"
+            )
+        if arguments.vararg is not None:
+            receivers[arguments.vararg.arg] = self._builtin_receiver(
+                "tuple", f"'*{arguments.vararg.arg}' parameter of the lambda on line {line}"
+            )
+        if arguments.kwarg is not None:
+            receivers[arguments.kwarg.arg] = self._builtin_receiver(
+                "dict", f"'**{arguments.kwarg.arg}' parameter of the lambda on line {line}"
+            )
+        for node in ast.walk(lam.body):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                receivers[node.id] = LengthReceiver.unknown(
+                    f"'{node.id}' is bound inside the lambda on line {line}, to a value whose "
+                    "type is not established"
+                )
+        return receivers
+
     @staticmethod
     def _add_callback_unresolved_cost(cost: "FunctionCost", line: int, context: str, reason: str):
         cost.unresolved_costs.append({
@@ -306,12 +394,18 @@ class CostComposer:
         # way: their cost is unknown, so report it instead of assuming it.
         for callback in op_report.deferred_callbacks:
             work = self._callback_costly_work(callback)
+            length_work, length_notes = self._callback_length_work(func_id, callback["node"])
+            work = list(dict.fromkeys(work + length_work))
             if not work:
-                continue  # body only does O(1) work, e.g. lambda r: len(r)
+                continue  # body only does O(1) work, e.g. lambda r: r[0]
+            reason = (
+                f"deferred_callback: lambda on line {callback['line']} ({', '.join(work)}) is not "
+                "invoked in a recognised way; its body cost is not included"
+            )
+            if length_notes:
+                reason += ". " + "; ".join(length_notes)
             self._add_callback_unresolved_cost(
-                cost, callback["line"], "deferred_callback",
-                f"deferred_callback: lambda on line {callback['line']} ({', '.join(work)}) is not invoked "
-                "in a recognised way; its body cost is not included",
+                cost, callback["line"], "deferred_callback", reason,
             )
 
         # key= callbacks run once per element of the sorted/searched input.
@@ -1635,9 +1729,20 @@ class CostComposer:
         return LengthReceiver("class", class_def, basis, assumed=assumed)
 
     def _resolve_length_receiver(
-        self, scope_id: str, node: Optional[ast.AST], depth: int = 0
+        self,
+        scope_id: str,
+        node: Optional[ast.AST],
+        depth: int = 0,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
     ) -> LengthReceiver:
-        """Static evidence about the object the expression ``node`` produces."""
+        """Static evidence about the object the expression ``node`` produces.
+
+        ``local_receivers`` carries the evidence of an inner scope the
+        expression is written in (a lambda body), whose names ``scope_id``
+        does not describe. It applies to this expression only: a binding found
+        in ``scope_id`` is resolved in that scope, where those names mean
+        something else.
+        """
         if node is None:
             return LengthReceiver.unknown("the call has no argument expression to inspect")
         if depth > _MAX_RECEIVER_DEPTH:
@@ -1661,10 +1766,12 @@ class CostComposer:
                 return self._builtin_receiver("bytes", "bytes literal")
             return LengthReceiver.unknown("a constant of a type that has no length")
         if isinstance(node, ast.BinOp):
-            return self._resolve_operated_receiver(scope_id, node, depth)
+            return self._resolve_operated_receiver(scope_id, node, depth, local_receivers)
         if isinstance(node, ast.Call):
-            return self._resolve_constructed_receiver(scope_id, node)
+            return self._resolve_constructed_receiver(scope_id, node, local_receivers)
         if isinstance(node, ast.Name):
+            if local_receivers is not None and node.id in local_receivers:
+                return local_receivers[node.id]
             return self._resolve_named_receiver(scope_id, node.id, depth)
         # Attribute reads, subscripts, arithmetic, conditional expressions and
         # awaited values carry no type evidence this analysis can establish.
@@ -1673,7 +1780,11 @@ class CostComposer:
         )
 
     def _resolve_operated_receiver(
-        self, scope_id: str, node: ast.BinOp, depth: int
+        self,
+        scope_id: str,
+        node: ast.BinOp,
+        depth: int,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
     ) -> LengthReceiver:
         """Receiver evidence for a binary expression over built-in sequences.
 
@@ -1690,7 +1801,9 @@ class CostComposer:
 
         if isinstance(node.op, ast.Mult):
             for repeated, count in ((node.left, node.right), (node.right, node.left)):
-                sequence = self._resolve_length_receiver(scope_id, repeated, depth + 1)
+                sequence = self._resolve_length_receiver(
+                    scope_id, repeated, depth + 1, local_receivers
+                )
                 if sequence.kind != "builtin" or sequence.detail not in sequence_types:
                     continue
                 # Sequence repetition needs an integer count, so a second
@@ -1702,7 +1815,9 @@ class CostComposer:
                 # count that is positively identified as an object of a class
                 # defined here is not: its ``__rmul__`` decides the result
                 # type, so the repetition establishes nothing.
-                counter = self._resolve_length_receiver(scope_id, count, depth + 1)
+                counter = self._resolve_length_receiver(
+                    scope_id, count, depth + 1, local_receivers
+                )
                 if counter.kind == "class":
                     return LengthReceiver.unknown(
                         f"the repetition count in '{self._unparse(node)}' is an instance of "
@@ -1718,8 +1833,8 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Add):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1)
-            right = self._resolve_length_receiver(scope_id, node.right, depth + 1)
+            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
+            right = self._resolve_length_receiver(scope_id, node.right, depth + 1, local_receivers)
             if (
                 left.kind == "builtin"
                 and left.detail in sequence_types
@@ -1736,7 +1851,7 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Mod):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1)
+            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
             if left.kind == "builtin" and left.detail in ("str", "bytes"):
                 return self._builtin_receiver(
                     left.detail,
@@ -1748,13 +1863,25 @@ class CostComposer:
             f"the expression '{self._unparse(node)}' carries no static type evidence"
         )
 
-    def _resolve_constructed_receiver(self, scope_id: str, call: ast.Call) -> LengthReceiver:
+    def _resolve_constructed_receiver(
+        self,
+        scope_id: str,
+        call: ast.Call,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> LengthReceiver:
         """Receiver evidence for the result of a call expression."""
         if not isinstance(call.func, ast.Name):
             return LengthReceiver.unknown(
                 f"the result of '{self._unparse(call)}' has no statically known type"
             )
         name = call.func.id
+        # A name the lambda itself binds is not the constructor or class the
+        # enclosing scope knows under that name.
+        if local_receivers is not None and name in local_receivers:
+            return LengthReceiver.unknown(
+                f"'{name}' is bound inside the lambda, so the type of "
+                f"'{self._unparse(call)}' is not established"
+            )
         if name in SIZED_BUILTIN_TYPES:
             return self._named_builtin_receiver(name, f"'{name}()' constructor result")
         if self._classes_by_name().get(name):
@@ -2099,27 +2226,47 @@ class CostComposer:
         construction cost to the enclosing scope, so charging it again would
         count the same work twice.
         """
-        call = site.call_node
-        scope_id = site.caller_id
+        return self._resolve_length_call_cost(site.caller_id, site.call_node, site.lineno)
 
-        # The call site is matched by callee name, which an attribute access
+    def _resolve_length_call_cost(
+        self,
+        scope_id: str,
+        call: Optional[ast.Call],
+        lineno: int,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> Tuple[ComplexityClass, bool, str]:
+        """The same resolution for one ``len()`` expression, wherever it is written.
+
+        A call site passes the scope that executes it; a deferred lambda body
+        passes the enclosing scope together with ``local_receivers``, the
+        evidence of the names the lambda itself binds.
+        """
+        # The call is matched by callee name, which an attribute access
         # also produces: ``helper.len(...)`` calls a method that happens to be
         # named len, not the built-in.
         if call is None or not (isinstance(call.func, ast.Name) and call.func.id == "len"):
             return (
-                ComplexityClass.unknown(f"non-builtin 'len' target on line {site.lineno}"),
+                ComplexityClass.unknown(f"non-builtin 'len' target on line {lineno}"),
                 False,
-                f"the call '{self._unparse(call)}' on line {site.lineno} reaches 'len' through "
+                f"the call '{self._unparse(call)}' on line {lineno} reaches 'len' through "
                 "an attribute rather than the built-in name, so the cost of the method it "
                 "resolves to is unresolved",
+            )
+
+        if local_receivers is not None and "len" in local_receivers:
+            return (
+                ComplexityClass.unknown(f"'len' on line {lineno} is not the built-in"),
+                False,
+                f"len() on line {lineno} is not provably the Python built-in: the lambda binds "
+                "the name 'len' itself; the cost of the call it actually performs is unresolved",
             )
 
         rebound, why = self._builtin_len_is_rebound(scope_id)
         if rebound:
             return (
-                ComplexityClass.unknown(f"'len' on line {site.lineno} is not the built-in"),
+                ComplexityClass.unknown(f"'len' on line {lineno} is not the built-in"),
                 False,
-                f"len() on line {site.lineno} is not provably the Python built-in: {why}; "
+                f"len() on line {lineno} is not provably the Python built-in: {why}; "
                 "the cost of the call it actually performs is unresolved",
             )
 
@@ -2129,15 +2276,15 @@ class CostComposer:
             or any(isinstance(argument, ast.Starred) for argument in call.args)
         ):
             return (
-                ComplexityClass.unknown(f"unsupported len() call shape on line {site.lineno}"),
+                ComplexityClass.unknown(f"unsupported len() call shape on line {lineno}"),
                 False,
-                f"len() call '{self._unparse(call)}' on line {site.lineno} does not pass exactly "
+                f"len() call '{self._unparse(call)}' on line {lineno} does not pass exactly "
                 "one plain positional argument, so its receiver cannot be established",
             )
 
         argument = call.args[0]
         argument_source = self._unparse(argument)
-        receiver = self._resolve_length_receiver(scope_id, argument)
+        receiver = self._resolve_length_receiver(scope_id, argument, 0, local_receivers)
 
         if receiver.kind == "builtin":
             strength = "modelled as" if receiver.assumed else "established as"
@@ -2156,7 +2303,7 @@ class CostComposer:
             if method is None:
                 return (
                     ComplexityClass.unknown(
-                        f"unresolved __len__ for class '{class_def.name}' on line {site.lineno}"
+                        f"unresolved __len__ for class '{class_def.name}' on line {lineno}"
                     ),
                     False,
                     f"len({argument_source}) dispatches to class '{class_def.name}' "
@@ -2168,7 +2315,7 @@ class CostComposer:
             if method_cost is None:
                 return (
                     ComplexityClass.unknown(
-                        f"cost of {method_basis} is not composable at line {site.lineno}"
+                        f"cost of {method_basis} is not composable at line {lineno}"
                     ),
                     False,
                     f"len({argument_source}) dispatches to {method_basis} (from "
@@ -2181,7 +2328,7 @@ class CostComposer:
             ):
                 return (
                     ComplexityClass.unknown(
-                        f"{method_basis} has unresolved work at line {site.lineno}"
+                        f"{method_basis} has unresolved work at line {lineno}"
                     ),
                     False,
                     f"len({argument_source}) dispatches to {method_basis} (from "
@@ -2203,10 +2350,10 @@ class CostComposer:
 
         return (
             ComplexityClass.unknown(
-                f"unproven len() receiver '{argument_source}' on line {site.lineno}"
+                f"unproven len() receiver '{argument_source}' on line {lineno}"
             ),
             False,
-            f"len({argument_source}) on line {site.lineno} has an unproven receiver type: "
+            f"len({argument_source}) on line {lineno} has an unproven receiver type: "
             f"{receiver.basis}. Python resolves len() through type(obj).__len__, which may "
             "perform input-proportional work, so the constant-time model is not applied",
         )

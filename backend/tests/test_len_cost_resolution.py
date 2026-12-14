@@ -1643,3 +1643,223 @@ def test_analyze_endpoint_reports_the_unresolved_length_operation():
     assert measure["time_complexity"].startswith("Unknown")
     assert measure["known_time_complexity"] == "O(1)"
     assert [u["operation"] for u in measure["unresolved_costs"]] == ["len"]
+
+
+# ------------------------------------------------------------------------------
+# Deferred callback bodies: the same evidence decides the length operation
+# ------------------------------------------------------------------------------
+#
+# A lambda that is not invoked in a recognised way is reported, not assumed, but
+# the scan that decides whether its body does any work read ``BUILTIN_COST_MODEL``,
+# where ``len`` is O(1) whatever the receiver is. ``lambda: len(values)`` over an
+# unproven receiver was therefore presented as a complete, constant-time result -
+# the assumption this issue removes, on a second code path. The body is now judged
+# by the receiver evidence a real call site uses.
+
+
+def _callback_costs(scope):
+    return [u for u in scope["unresolved_costs"] if u["context"] == "deferred_callback"]
+
+
+def _assert_unresolved_callback_length(result, scope_name="measure"):
+    """The length operation in the callback body is disclosed, not assumed free."""
+    scope = _scope(result, scope_name)
+    entries = _callback_costs(scope)
+    assert len(entries) == 1, scope["unresolved_costs"]
+    assert scope["time_complexity"].startswith("Unknown")
+    assert scope["analysis_status"] == "PARTIAL"
+    assert scope["cost_model_complete"] is False
+    assert scope["confidence"] == "LOW"
+    assert entries[0]["operation"] == "lambda"
+    return entries[0]
+
+
+def _assert_resolved_callback(result, scope_name="measure"):
+    """The callback body is provably free, so nothing is reported for it."""
+    scope = _scope(result, scope_name)
+    assert scope["unresolved_costs"] == []
+    assert scope["analysis_status"] == "COMPLETE"
+    assert scope["cost_model_complete"] is True
+    return scope
+
+
+@pytest.mark.parametrize("source, fragment", [
+    # The receiver is an unannotated parameter of the enclosing function: the
+    # example from the review of this pull request.
+    ("""
+        def measure(values):
+            callback = lambda: len(values)
+            return callback
+    """, "carries no type annotation"),
+    # The receiver is the lambda's own parameter, which carries no annotation
+    # because a lambda takes none.
+    ("""
+        def measure(rows):
+            callback = lambda row: len(row)
+            return callback
+    """, "parameter of the lambda on line 3"),
+    # A lambda parameter shadows a proven name of the enclosing scope: the body
+    # sees the argument, not the list.
+    ("""
+        def measure():
+            values = [1, 2, 3]
+            callback = lambda values: len(values)
+            return callback
+    """, "parameter of the lambda on line 4"),
+    # A name the body itself binds is not the enclosing one either.
+    ("""
+        def measure():
+            values = [1, 2, 3]
+            callback = lambda: len(values) if (values := provide()) else 0
+            return callback
+    """, "bound inside the lambda on line 4"),
+    # The enclosing scope binds 'len', so the body does not call the built-in.
+    ("""
+        def measure(values: list):
+            len = provide
+            callback = lambda: len(values)
+            return callback
+    """, "binds the name 'len' in this scope"),
+    # The lambda binds 'len' itself.
+    ("""
+        def measure(values: list):
+            callback = lambda len: len(values)
+            return callback
+    """, "the lambda binds the name 'len' itself"),
+    # An attribute named len is a method, not the built-in.
+    ("""
+        def measure(helper):
+            callback = lambda: helper.len()
+            return callback
+    """, "reaches 'len' through an attribute"),
+    # The receiver's type is established, and its __len__ is not constant time.
+    ("""
+        def measure(value: Slow):
+            callback = lambda: len(value)
+            return callback
+
+        class Slow:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+    """, "is O(n), not constant time"),
+])
+def test_unproven_callback_length_is_reported(analyzer, source, fragment):
+    entry = _assert_unresolved_callback_length(_analyze(analyzer, source))
+    assert fragment in entry["reason"], entry["reason"]
+
+
+@pytest.mark.parametrize("source", [
+    # Annotated parameter of the enclosing scope.
+    """
+        def measure(values: list):
+            callback = lambda: len(values)
+            return callback
+    """,
+    # Literal receiver, whose type the expression form guarantees.
+    """
+        def measure():
+            callback = lambda: len([1, 2, 3])
+            return callback
+    """,
+    # Local binding of the enclosing scope, established as a built-in list.
+    """
+        def measure():
+            values = [1, 2, 3]
+            callback = lambda: len(values)
+            return callback
+    """,
+    # The lambda's own variadic parameters start out as a fresh tuple and dict.
+    """
+        def measure():
+            callback = lambda *args: len(args)
+            return callback
+    """,
+    """
+        def measure():
+            callback = lambda **options: len(options)
+            return callback
+    """,
+    # A statically identified class whose __len__ composes to constant time.
+    """
+        def measure(value: Fast):
+            callback = lambda: len(value)
+            return callback
+
+        class Fast:
+            def __len__(self):
+                return 0
+    """,
+])
+def test_proven_callback_length_stays_complete(analyzer, source):
+    _assert_resolved_callback(_analyze(analyzer, source))
+
+
+def test_callback_length_keeps_the_known_bound_of_its_scope(analyzer):
+    """The scope's own derived bound is unchanged; only the total is unproven."""
+    result = _analyze(analyzer, """
+        def measure(values: list, items):
+            callback = lambda: len(items)
+            total = 0
+
+            for value in values:
+                total += 1
+
+            return total, callback
+    """)
+    entry = _assert_unresolved_callback_length(result)
+    assert "len(items)" in entry["reason"]
+    scope = _scope(result, "measure")
+    assert scope["known_time_complexity"] == "O(n)"
+
+
+def test_callback_length_does_not_charge_the_body_cost(analyzer):
+    """An unproven length operation is disclosed, never estimated."""
+    result = _analyze(analyzer, """
+        def measure(values):
+            callback = lambda: len(values)
+            return callback
+    """)
+    scope = _scope(result, "measure")
+    assert scope["known_time_complexity"] == "O(1)"
+    assert "deferred_callback" in [u["context"] for u in scope["unresolved_costs"]]
+
+
+def test_invoked_key_callback_is_resolved_as_a_call_site(analyzer):
+    """A recognised key= callback runs here, so its len() is a real call site."""
+    result = _analyze(analyzer, """
+        def measure(rows):
+            return sorted(rows, key=lambda row: len(row))
+    """)
+    scope = _scope(result, "measure")
+    assert _callback_costs(scope) == []
+    assert [u["operation"] for u in scope["unresolved_costs"]] == ["len"]
+
+
+def test_analyze_endpoint_reports_the_unresolved_callback_length():
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    source = textwrap.dedent("""
+        def measure(values):
+            callback = lambda: len(values)
+            return callback
+    """)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            json={"title": "Issue 125 deferred callback", "code": source},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["analysis_status"] == "PARTIAL"
+    measure = next(fa for fa in payload["function_analyses"] if fa["name"] == "measure")
+    assert measure["time_complexity"].startswith("Unknown")
+    assert measure["known_time_complexity"] == "O(1)"
+    assert measure["confidence"] == "LOW"
+    [entry] = [u for u in measure["unresolved_costs"] if u["context"] == "deferred_callback"]
+    assert "len(values)" in entry["reason"]
