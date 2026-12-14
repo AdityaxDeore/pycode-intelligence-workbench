@@ -272,7 +272,8 @@ class CostComposer:
         """
         if lam is None:
             return [], []
-        local_receivers: Optional[Dict[str, LengthReceiver]] = None
+        parents: Optional[Dict[int, ast.AST]] = None
+        cached: Dict[int, Dict[str, LengthReceiver]] = {}
         work: List[str] = []
         notes: List[str] = []
         for node in iter_execution_nodes([lam.body]):
@@ -285,8 +286,20 @@ class CostComposer:
             ):
                 continue
             # Built once, and only for a body that performs a length operation.
-            if local_receivers is None:
-                local_receivers = self._lambda_local_receivers(lam)
+            if parents is None:
+                parents = {
+                    id(child): parent
+                    for parent in ast.walk(lam)
+                    for child in ast.iter_child_nodes(parent)
+                }
+            # An immediately invoked lambda inside this body runs here too, and
+            # its own parameters are what a call written inside it sees. Merge
+            # the enclosing lambdas outermost first, so the innermost wins.
+            local_receivers: Dict[str, LengthReceiver] = {}
+            for enclosing in reversed(self._enclosing_lambdas(node, parents)):
+                if id(enclosing) not in cached:
+                    cached[id(enclosing)] = self._lambda_local_receivers(enclosing)
+                local_receivers.update(cached[id(enclosing)])
             length_cost, resolved, reasoning = self._resolve_length_call_cost(
                 scope_id, node, getattr(node, "lineno", 0), local_receivers
             )
@@ -301,6 +314,17 @@ class CostComposer:
             else:
                 notes.append(reasoning)
         return list(dict.fromkeys(work)), list(dict.fromkeys(notes))
+
+    @staticmethod
+    def _enclosing_lambdas(node: ast.AST, parents: Dict[int, ast.AST]) -> List[ast.Lambda]:
+        """The lambdas ``node`` is written inside, innermost first."""
+        chain: List[ast.Lambda] = []
+        current = parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.Lambda):
+                chain.append(current)
+            current = parents.get(id(current))
+        return chain
 
     def _lambda_local_receivers(self, lam: ast.Lambda) -> Dict[str, LengthReceiver]:
         """What a lambda's own scope establishes about the names it binds.

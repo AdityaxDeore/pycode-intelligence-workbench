@@ -1827,6 +1827,26 @@ def test_callback_length_does_not_charge_the_body_cost(analyzer):
     assert "deferred_callback" in [u["context"] for u in scope["unresolved_costs"]]
 
 
+def test_nested_invoked_lambda_binds_the_name_its_body_sees(analyzer):
+    """A lambda invoked inside the body is the scope the call is written in."""
+    entry = _assert_unresolved_callback_length(_analyze(analyzer, """
+        def measure(values: list, custom):
+            callback = lambda: (lambda values: len(values))(custom)
+            return callback
+    """))
+    assert "parameter of the lambda on line 3" in entry["reason"], entry["reason"]
+
+
+def test_sibling_lambda_binding_does_not_hide_the_enclosing_one(analyzer):
+    """Only the lambdas a call is written inside decide what its names mean."""
+    _assert_resolved_callback(_analyze(analyzer, """
+        def measure(values: list):
+            other = lambda values: 0
+            callback = lambda: len(values)
+            return callback, other
+    """))
+
+
 def test_invoked_key_callback_is_resolved_as_a_call_site(analyzer):
     """A recognised key= callback runs here, so its len() is a real call site."""
     result = _analyze(analyzer, """
