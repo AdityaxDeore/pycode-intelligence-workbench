@@ -1,6 +1,7 @@
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.complexity_classes import ComplexityClass
 
 
 @pytest.fixture
@@ -217,7 +218,7 @@ def quad_tree(n):
 
 
 def test_multi_term_fibonacci(analyzer, parser):
-    """T(n) = T(n-1) + T(n-2) + O(1) -> O(2^n)"""
+    """The compatibility bound is exponential and upper-bound only."""
     code = """
 def fib(n):
     if n <= 1:
@@ -228,6 +229,22 @@ def fib(n):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.time_complexity == "O(2^n)"
+    assert res.tight_bound == "Unknown"
+    assert res.confidence == "HIGH"
+    assert res.space_breakdown.recursion_stack == "O(n)"
+    assert res.recurrence.expression == "T(n) = T(n - 1) + T(n - 2) + Θ(1)"
+    assert any("Θ(φ^n)" in step for step in res.recurrence.derivation_steps)
+
+
+
+def test_exponential_upper_bound_stays_loose_after_linear_scaling():
+    upper_bound = ComplexityClass.from_big_o("O(2^m)")
+    linear = ComplexityClass.linear("m")
+
+    for left, right in ((upper_bound, linear), (linear, upper_bound)):
+        product = ComplexityClass.multiply(left, right)
+        assert product.big_o == "O(m * 2^m)"
+        assert product.tight_bound == "Unknown"
 
 
 def test_recursion_inside_loop_factorial(analyzer, parser):
@@ -428,6 +445,196 @@ def fib_memo(n):
 # PROPERTY & METAMORPHIC TESTS
 # ========================================================
 
+def test_keyword_only_halving_and_decrement(analyzer, parser):
+    """Keyword-only recursive arguments must be mapped to their parameters."""
+    halve_code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(n=n // 2)
+"""
+    decrement_code = """
+def decrement(*, n):
+    if n <= 0:
+        return 0
+    return decrement(n=n - 1)
+"""
+
+    for code, expected_time, expected_stack in (
+        (halve_code, "O(log n)", "O(log n)"),
+        (decrement_code, "O(n)", "O(n)"),
+    ):
+        tree, err = parser.parse_code(code)
+        assert err is None
+        res = analyzer.analyze(tree)
+        assert res.time_complexity == expected_time
+        assert res.space_breakdown.recursion_stack == expected_stack
+
+
+def test_literal_dictionary_unpacking_keyword_only(analyzer, parser):
+    """Literal ** dictionaries map statically known keys to keyword-only parameters."""
+    halve_code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2})
+"""
+    decrement_code = """
+def decrement(*, n):
+    if n <= 0:
+        return 0
+    return decrement(**{"n": n - 1})
+"""
+
+    halve_tree, err = parser.parse_code(halve_code)
+    assert err is None
+    halve_result = analyzer.analyze(halve_tree)
+    assert halve_result.time_complexity == "O(log n)"
+    assert halve_result.space_breakdown.recursion_stack == "O(log n)"
+
+    decrement_tree, err = parser.parse_code(decrement_code)
+    assert err is None
+    decrement_result = analyzer.analyze(decrement_tree)
+    assert decrement_result.time_complexity == "O(n)"
+    assert decrement_result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_literal_dictionary_unpacking_positional_or_keyword(analyzer, parser):
+    """Literal ** dictionaries map named keys to positional-or-keyword parameters."""
+    code = """
+def halve(n, step=1):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "step": 1})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_literal_dictionary_unpacking_with_kwargs(analyzer, parser):
+    """Literal ** dictionaries map named keys and preserve **kwargs fallback."""
+    code = """
+def halve(*, n, **kwargs):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "unused": 1})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_dynamic_dictionary_unpacking_is_conservative(analyzer, parser):
+    """Unresolvable ** expressions do not infer a transformation from unknown keys."""
+    code = """
+def halve(*, n, **kwargs):
+    payload = {"n": n // 2}
+    if n <= 1:
+        return 1
+    return halve(**payload)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_duplicate_dictionary_key_uses_last_value(analyzer, parser):
+    """Duplicate ** dictionary keys use Python's last-write-wins semantics."""
+    code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "n": n})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_unknown_unpacking_after_known_key_is_conservative(analyzer, parser):
+    """An unresolved expansion after a known n key may overwrite n."""
+    code = """
+def halve(*, n):
+    payload = {"n": n}
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, **payload})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_unknown_unpacking_before_known_key_remains_resolvable(analyzer, parser):
+    """A later known key wins after an earlier unresolved expansion."""
+    code = """
+def halve(*, n):
+    payload = {"m": 1}
+    if n <= 1:
+        return 1
+    return halve(**{**payload, "n": n // 2})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_positional_only_variadic_and_kwargs_arguments(analyzer, parser):
+    """All Python parameter kinds participate in recursive argument mapping."""
+    posonly_code = """
+def poshalve(n, /):
+    if n <= 1:
+        return 1
+    return poshalve(n // 2)
+"""
+    varargs_code = """
+def argshalve(*args):
+    if args[0] <= 1:
+        return 1
+    return argshalve(*(args[0] // 2,))
+"""
+    kwargs_code = """
+def kwargshalve(**kwargs):
+    if kwargs["n"] <= 1:
+        return 1
+    return kwargshalve(n=kwargs["n"] // 2)
+"""
+
+    for code in (posonly_code, varargs_code, kwargs_code):
+        tree, err = parser.parse_code(code)
+        assert err is None
+        res = analyzer.analyze(tree)
+        assert res.time_complexity == "O(log n)"
+        assert res.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_mixed_keyword_and_default_argument_mapping(analyzer, parser):
+    """Defaults and mixed positional/keyword calls keep parameter dimensions separate."""
+    code = """
+def mixed(n, m=1, *, limit=1):
+    if n <= limit:
+        return 1
+    return mixed(n=n // 2, m=m - 1)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(log n)"
+
+
 def test_metamorphic_variable_renaming(analyzer, parser):
     """Renaming variables must not change derived complexity."""
     code1 = """
@@ -613,5 +820,59 @@ def fib(n):
     fib_analysis = next(f for f in ext_res.function_analyses if f["name"] == "fib")
     assert fib_analysis["analysis_status"] == "PARTIAL"
     assert fib_analysis["analysis_complete"] is False
+
+def test_multiple_positional_values_are_preserved_in_varargs(analyzer, parser):
+    """Multiple positional arguments must not overwrite each other in *args."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(*args):
+    return f(10, 20, 30)
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["args", "args", "args"]
+    assert [ast.unparse(arg) for _, arg in mapped] == ["10", "20", "30"]
+
+
+def test_multiple_keyword_values_are_preserved_in_kwargs(analyzer, parser):
+    """Distinct keyword entries must not overwrite each other in **kwargs."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(**kwargs):
+    return f(**{"first": 10, "second": 20, "third": 30})
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["kwargs", "kwargs", "kwargs"]
+    assert [ast.unparse(arg) for _, arg in mapped] == ["10", "20", "30"]
+
+
+def test_dynamic_starred_arguments_make_later_positional_mapping_ambiguous(
+    analyzer, parser
+):
+    """An unresolved *args expansion must not shift later arguments incorrectly."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(first, second, *rest):
+    return f(first, *items, second // 2)
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["first"]
 
 

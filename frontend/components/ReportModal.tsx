@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { AnalyzeResponse } from "@/types/analysis";
-import { serializeAnalysisSnapshot } from "@/lib/exportReport";
+import { serializeAnalysisSnapshot, serializeScopeMetricsCsv } from "@/lib/exportReport";
 import { FileText, X, Copy, Check, Download } from "lucide-react";
 
 interface ReportModalProps {
@@ -96,6 +96,17 @@ ${code}
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadCsv = () => {
+    const csv = serializeScopeMetricsCsv(result);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `scope_metrics_${Date.now()}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
       <div className="w-full max-w-2xl bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl flex flex-col max-h-[85vh]">
@@ -126,6 +137,13 @@ ${code}
             >
               <Download className="w-3.5 h-3.5" />
               <span>Download JSON</span>
+            </button>
+            <button
+              onClick={handleDownloadCsv}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download CSV</span>
             </button>
             <button
               onClick={onClose}

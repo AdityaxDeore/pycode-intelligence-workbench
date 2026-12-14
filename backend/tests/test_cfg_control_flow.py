@@ -1828,7 +1828,7 @@ def process(cm):
         )
 
         # Instead, raise routes through With Cleanup -> outer except handler
-        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"]
+        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (matched))"]
         assert len(cleanup_blocks) == 1
         cleanup_id = cleanup_blocks[0].block_id
         assert any(e.source == raise_id and e.target == cleanup_id and e.edge_type == "with_cleanup" for e in cfg.edges)
@@ -1857,7 +1857,7 @@ async def process_async(cm):
 
         assert not any(e.source == raise_id and e.target == handler_id for e in cfg.edges)
 
-        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (candidate))"]
+        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (matched))"]
         assert len(cleanup_blocks) == 1
         cleanup_id = cleanup_blocks[0].block_id
         assert any(e.source == raise_id and e.target == cleanup_id and e.edge_type == "with_cleanup" for e in cfg.edges)
@@ -1881,7 +1881,7 @@ def process(cm):
 
         handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
         with_cleanup_id = [
-            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"
+            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (matched))"
         ][0].block_id
         normal_finally_id = [b for b in cfg.nodes.values() if b.label == "Finally"][0].block_id
 
@@ -1917,7 +1917,7 @@ async def process_async(cm):
 
         handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
         with_cleanup_id = [
-            b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (candidate))"
+            b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (matched))"
         ][0].block_id
         normal_finally_id = [b for b in cfg.nodes.values() if b.label == "Finally"][0].block_id
 
@@ -1951,7 +1951,7 @@ def nested_caught(outer_cm, inner_cm):
 
         handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
         inner_cleanup_id = [
-            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"
+            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (matched))"
         ][0].block_id
         outer_normal_cleanup_id = [
             b for b in cfg.nodes.values() if b.label == "With Cleanup"

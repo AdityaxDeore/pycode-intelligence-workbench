@@ -40,6 +40,21 @@ def test_analyze_valid_code(client: TestClient):
     assert len(data["graph"]["growth_points"]) > 0
 
 
+def test_analyze_fibonacci_reports_upper_bound_without_false_tight_bound(client: TestClient):
+    response = client.post("/api/analyze", json={
+        "title": "Fibonacci",
+        "code": "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n",
+    })
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["recurrence"]["expression"] == "T(n) = T(n - 1) + T(n - 2) + Θ(1)"
+    assert data["time_complexity"] == data["recursion"]["solved_time"] == "O(2^n)"
+    assert data["tight_bound"] == data["recursion"]["tight_bound"] == "Unknown"
+    assert data["confidence"] == data["recursion"]["confidence"] == "HIGH"
+    assert data["space_breakdown"]["recursion_stack"] == "O(n)"
+
+
 def test_analyze_recursive_range_reports_fixed_branching(client: TestClient):
     response = client.post("/api/analyze", json={
         "title": "Fixed recursive branching",
@@ -105,3 +120,24 @@ def test_history_default_limit(client: TestClient):
 
     assert response.status_code == 200
     assert isinstance(response.json(), list)
+
+
+def test_delete_history_item_removes_record_and_reports_missing(client: TestClient):
+    """Contract used by the history drawer delete control (issue #49):
+    204 on success, the record disappears from list and detail, and a second
+    delete of the same record returns 404."""
+    created = client.post("/api/analyze", json={"title": "Delete Me", "code": "def f():\n    return 1\n"})
+    assert created.status_code == 200
+    submission_id = created.json()["submission_id"]
+    assert any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+
+    deleted = client.delete(f"/api/history/{submission_id}")
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+
+    assert not any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+    assert client.get(f"/api/history/{submission_id}").status_code == 404
+
+    again = client.delete(f"/api/history/{submission_id}")
+    assert again.status_code == 404
+    assert again.json()["detail"] == "Submission not found."

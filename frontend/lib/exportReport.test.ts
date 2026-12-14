@@ -387,3 +387,119 @@ test("nested optional metrics normalize to null at any depth", () => {
     assert.equal(outCorrelation.dimensions, null);
     assert.equal(outCorrelation.eligible_scope_count, 1);
   });
+
+
+import {
+  escapeCsvCell,
+  SCOPE_METRICS_CSV_HEADERS,
+  serializeScopeMetricsCsv,
+} from "./exportReport.ts";
+
+test("escapeCsvCell: escapes commas, quotes, CR/LF, preserves Unicode, and maps null/undefined to empty", () => {
+  assert.equal(escapeCsvCell(null), "");
+  assert.equal(escapeCsvCell(undefined), "");
+  assert.equal(escapeCsvCell(Number.NaN), "");
+  assert.equal(escapeCsvCell(0), "0");
+  assert.equal(escapeCsvCell(false), "false");
+  assert.equal(escapeCsvCell("plain"), "plain");
+  assert.equal(escapeCsvCell("a,b"), '"a,b"');
+  assert.equal(escapeCsvCell('say "hi"'), '"say ""hi"""');
+  assert.equal(escapeCsvCell("line1\nline2"), '"line1\nline2"');
+  assert.equal(escapeCsvCell("line1\r\nline2"), '"line1\r\nline2"');
+  assert.equal(escapeCsvCell("αβγ_日本語"), "αβγ_日本語");
+});
+
+test("serializeScopeMetricsCsv: preserves canonical order, empty null cells, and deterministic output", () => {
+  const analysis = completeAnalysis();
+  analysis.scope_metrics = [
+    ...analysis.scope_metrics!,
+    {
+      scope_id: 'helper@10,"x"',
+      name: "helper\nname",
+      scope_type: "function",
+      lineno: null,
+      end_lineno: undefined,
+      cyclomatic: {
+        cyclomatic_status: "PARTIAL",
+        cyclomatic_complexity: null,
+        risk_rank: null,
+        is_provisional: true,
+        total_nodes: 2,
+        total_edges: 1,
+        reachable_nodes: 2,
+        reachable_edges: 1,
+        unreachable_basic_blocks: 0,
+        decision_points: {},
+        limitations: [],
+      },
+      structural: {
+        statement_count: 1,
+        top_level_statement_count: 1,
+        ast_node_count: 4,
+        ast_depth: 2,
+        control_nesting_depth: 0,
+        if_statement_count: 0,
+        if_expression_count: 0,
+        conditional_count: 0,
+        boolean_operator_count: 0,
+        assertion_count: 0,
+        loop_count: 0,
+        comprehension_count: 0,
+        parameter_count: null,
+        return_count: null,
+        diagnostics: [],
+      },
+      halstead: {
+        distinct_operators: 0,
+        distinct_operands: 0,
+        total_operators: 0,
+        total_operands: 0,
+        vocabulary: 0,
+        length: 0,
+        volume: null,
+        difficulty: null,
+        effort: null,
+        theoretical_time_seconds: null,
+        theoretical_delivered_bugs: null,
+        volume_status: "UNDEFINED_EMPTY_VOCABULARY",
+        difficulty_status: "UNDEFINED_ZERO_OPERANDS",
+        effort_status: "UNDEFINED_DEPENDENCY",
+        undefined_reasons: [],
+        syntax_coverage_status: "FULL",
+        unclassified_syntax_nodes: [],
+        operator_inventory: {},
+        operand_inventory: {},
+      },
+    },
+  ];
+
+  const csv1 = serializeScopeMetricsCsv(analysis);
+  const csv2 = serializeScopeMetricsCsv(analysis);
+  assert.equal(csv1, csv2);
+
+  const lines = csv1.trimEnd().split("\n");
+  assert.equal(lines[0], SCOPE_METRICS_CSV_HEADERS.join(","));
+  assert.ok(lines[1].startsWith("fib@1,fib,function,"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("if_statement_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("if_expression_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("boolean_operator_count"));
+  assert.ok(SCOPE_METRICS_CSV_HEADERS.includes("assertion_count"));
+  const headerIndex = new Map(SCOPE_METRICS_CSV_HEADERS.map((h, i) => [h, i]));
+  const row1Cells = lines[1].split(",");
+  assert.equal(row1Cells[headerIndex.get("if_statement_count")!], "1");
+  assert.equal(row1Cells[headerIndex.get("if_expression_count")!], "0");
+  assert.equal(row1Cells[headerIndex.get("boolean_operator_count")!], "0");
+  assert.equal(row1Cells[headerIndex.get("assertion_count")!], "0");
+  assert.ok(csv1.includes('"helper@10,""x"""'));
+  assert.ok(csv1.includes('"helper\nname"'));
+  // Null lineno/end_lineno/cyclomatic_complexity must be empty cells, not 0
+  assert.ok(csv1.includes(',function,,,PARTIAL,,'));
+  // No source code or credential metadata leaked
+  assert.equal(csv1.includes("def fib"), false);
+});
+
+test("serializeScopeMetricsCsv: missing or empty scope_metrics emits header-only CSV", () => {
+  const analysis = completeAnalysis();
+  delete (analysis as unknown as Record<string, unknown>).scope_metrics;
+  assert.equal(serializeScopeMetricsCsv(analysis), `${SCOPE_METRICS_CSV_HEADERS.join(",")}\n`);
+});

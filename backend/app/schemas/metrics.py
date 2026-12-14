@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, model_validator
 
 PublicScopeType = Literal["module", "function", "method", "class_body"]
 
+METRICS_SCHEMA_VERSION: str = "1.0.0"
+
 CORRELATION_DISCLAIMER: str = (
     "Statistical correlation reflects descriptive co-variation across complete "
     "procedural scopes within this submission. It does not demonstrate causality "
@@ -179,6 +181,7 @@ class ProjectMetricsSummary(BaseModel):
 
 __all__ = [
     "PublicScopeType",
+    "METRICS_SCHEMA_VERSION",
     "CORRELATION_DISCLAIMER",
     "UnclassifiedSyntaxRecord",
     "ScopeStructuralMetrics",

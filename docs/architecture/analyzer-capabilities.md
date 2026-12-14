@@ -143,13 +143,20 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+     - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
+     - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
+     - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
+     - the target method is missing, defined conditionally, rebound in the class body, or is a `@property`;
+     - `super` is shadowed or a non-canonical form (e.g. `super(Cls, self).method(...)`) is used.
+     - *Limitation*: Post-definition attribute monkey-patching on user classes outside the class body (e.g. `Base.work = replacement`) is not tracked by lexical class indexing.
    - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`.
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.
 
 ### 4.2 Built-in and Container Operation Sets
 
-- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `hash`, `ord`, `chr`, `id`, `repr`.
+- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `anext`, `aiter`, `hash`, `ord`, `chr`, `id`, `repr`.
 - `BUILTIN_CONTAINER_METHODS`: `append`, `extend`, `pop`, `insert`, `remove`, `clear`, `index`, `count`, `sort`, `reverse`, `copy`, `get`, `keys`, `values`, `items`, `update`, `add`, `discard`.
 
 ### 4.3 Strongly Connected Components (SCCs)
@@ -279,8 +286,8 @@ The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_
 BUILTIN_COST_MODEL = {
     "len": O(1), "range": O(1), "print": O(1), "abs": O(1), "round": O(1),
     "int": O(1), "float": O(1), "bool": O(1), "enumerate": O(1), "zip": O(1),
-    "reversed": O(1), "next": O(1), "iter": O(1), "hash": O(1), "ord": O(1),
-    "chr": O(1), "id": O(1), "repr": O(1),
+    "reversed": O(1), "next": O(1), "iter": O(1), "anext": O(1), "aiter": O(1),
+    "hash": O(1), "ord": O(1), "chr": O(1), "id": O(1), "repr": O(1),
     "min": O(n), "max": O(n), "sum": O(n), "all": O(n), "any": O(n),
     "list": O(n), "dict": O(n), "set": O(n), "tuple": O(n),
     "sorted": O(n log n)
@@ -322,6 +329,15 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
    $$\text{Cost} = n \times O(k)$$
    *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
 3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
+4. **Deferred Callee Bodies**: Calling a generator, coroutine or async-generator function does not run its body. `CostComposer._resolve_call_site_cost()` charges only the eagerly evaluated call arguments until the body is driven:
+
+   | Callee `func_type` | Body charged when the call site is | Otherwise |
+   |---|---|---|
+   | `"generator"` | consumed: the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
+   | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
+   | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
+
+   A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
 
 ---
 

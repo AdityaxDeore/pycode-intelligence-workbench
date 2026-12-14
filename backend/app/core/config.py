@@ -1,11 +1,12 @@
 import os
-from typing import List
+from typing import List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Code Complexity Visualizer"
     VERSION: str = "1.0.0"
+    ANALYZER_BUILD_ID: Optional[str] = None
     API_V1_PREFIX: str = "/api"
 
     # Supabase PostgreSQL or fallback SQLite

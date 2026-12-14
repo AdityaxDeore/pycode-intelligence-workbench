@@ -432,3 +432,141 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
   };
   return JSON.stringify(snapshot, null, 2) + "\n";
 }
+
+
+/**
+ * Stable column headers for per-scope metrics CSV export.
+ * Preserves scope identity, location, CFG status/complexity,
+ * structural counts/depths, and Halstead coverage/values.
+ */
+export const SCOPE_METRICS_CSV_HEADERS = [
+  "scope_id",
+  "name",
+  "scope_type",
+  "lineno",
+  "end_lineno",
+  "cyclomatic_status",
+  "cyclomatic_complexity",
+  "risk_rank",
+  "is_provisional",
+  "total_nodes",
+  "total_edges",
+  "reachable_nodes",
+  "reachable_edges",
+  "unreachable_basic_blocks",
+  "statement_count",
+  "top_level_statement_count",
+  "ast_node_count",
+  "ast_depth",
+  "control_nesting_depth",
+  "if_statement_count",
+  "if_expression_count",
+  "conditional_count",
+  "boolean_operator_count",
+  "assertion_count",
+  "loop_count",
+  "comprehension_count",
+  "parameter_count",
+  "return_count",
+  "syntax_coverage_status",
+  "volume_status",
+  "difficulty_status",
+  "effort_status",
+  "distinct_operators",
+  "distinct_operands",
+  "total_operators",
+  "total_operands",
+  "vocabulary",
+  "length",
+  "volume",
+  "difficulty",
+  "effort",
+  "theoretical_time_seconds",
+  "theoretical_delivered_bugs",
+] as const;
+
+/**
+ * Escapes a single CSV cell according to RFC 4180.
+ * Null, undefined, and non-finite numbers become empty cells, never zero.
+ */
+export function escapeCsvCell(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) {
+    return "";
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? String(value) : "";
+  }
+  if (typeof value === "boolean") {
+    return value ? "true" : "false";
+  }
+  const str = String(value);
+  if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Serializes per-scope metrics from an AnalyzeResponse into deterministic CSV
+ * in canonical scope order without recalculating any metrics.
+ */
+export function serializeScopeMetricsCsv(analysis: AnalyzeResponse): string {
+  const rows: string[] = [SCOPE_METRICS_CSV_HEADERS.join(",")];
+  const scopes = Array.isArray(analysis.scope_metrics) ? analysis.scope_metrics : [];
+
+  for (const scope of scopes) {
+    const c = scope.cyclomatic;
+    const s = scope.structural;
+    const h = scope.halstead;
+
+    const cells: Array<string | number | boolean | null | undefined> = [
+      scope.scope_id,
+      scope.name,
+      scope.scope_type,
+      scope.lineno,
+      scope.end_lineno,
+      c?.cyclomatic_status,
+      c?.cyclomatic_complexity,
+      c?.risk_rank,
+      c?.is_provisional,
+      c?.total_nodes,
+      c?.total_edges,
+      c?.reachable_nodes,
+      c?.reachable_edges,
+      c?.unreachable_basic_blocks,
+      s?.statement_count,
+      s?.top_level_statement_count,
+      s?.ast_node_count,
+      s?.ast_depth,
+      s?.control_nesting_depth,
+      s?.if_statement_count,
+      s?.if_expression_count,
+      s?.conditional_count,
+      s?.boolean_operator_count,
+      s?.assertion_count,
+      s?.loop_count,
+      s?.comprehension_count,
+      s?.parameter_count,
+      s?.return_count,
+      h?.syntax_coverage_status,
+      h?.volume_status,
+      h?.difficulty_status,
+      h?.effort_status,
+      h?.distinct_operators,
+      h?.distinct_operands,
+      h?.total_operators,
+      h?.total_operands,
+      h?.vocabulary,
+      h?.length,
+      h?.volume,
+      h?.difficulty,
+      h?.effort,
+      h?.theoretical_time_seconds,
+      h?.theoretical_delivered_bugs,
+    ];
+
+    rows.push(cells.map(escapeCsvCell).join(","));
+  }
+
+  return `${rows.join("\n")}\n`;
+}

@@ -16,13 +16,14 @@ class StructureAnalyzer:
         self.edge_id_counter = 0
         self.nodes: List[CodeStructureNode] = []
         self.edges: List[CodeStructureEdge] = []
+        self.unsupported_patterns: List[str] = []
 
     def analyze(self, tree: ast.AST, recursion_detected: bool = False, recursion_count: int = 0) -> tuple[CodeStatistics, CodeStructureData]:
         self.node_id_counter = 0
         self.edge_id_counter = 0
         self.nodes = []
         self.edges = []
-
+        self.unsupported_patterns = []
         stats = CodeStatistics()
         stats.recursion_detected = recursion_detected
         stats.recursion_count = recursion_count
@@ -109,8 +110,22 @@ class StructureAnalyzer:
 
     def _calculate_max_nesting(self, node: ast.AST, current_depth: int = 0) -> int:
         max_depth = current_depth
+        nesting_nodes = (
+            ast.For,
+            ast.AsyncFor,
+            ast.While,
+            ast.If,
+            ast.FunctionDef,
+            ast.AsyncFunctionDef,
+            ast.With,
+            ast.AsyncWith,
+            ast.Try,
+            ast.TryStar,
+            ast.Match,
+        )
+
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.For, ast.AsyncFor, ast.While, ast.If, ast.FunctionDef, ast.With, ast.Try)):
+            if isinstance(child, nesting_nodes):
                 depth = self._calculate_max_nesting(child, current_depth + 1)
                 if depth > max_depth:
                     max_depth = depth
@@ -191,7 +206,134 @@ class StructureAnalyzer:
                     self._create_edge(cur_id, else_id, label="else")
                     for else_stmt in child.orelse:
                         self._build_flow_hierarchy(ast.Module(body=[else_stmt], type_ignores=[]), parent_id=else_id)
+            elif isinstance(child, (ast.Try, ast.TryStar)):
+                cur_id = self._create_node(
+                    label="try",
+                    node_type="exception",
+                    line=child.lineno,
+                    details="Exception handling region"
+                )
+                self._create_edge(parent_id, cur_id, label="try")
 
+                # Handle try body
+                for stmt in child.body:
+                    self._build_flow_hierarchy(
+                        ast.Module(body=[stmt], type_ignores=[]),
+                        parent_id=cur_id
+                    )
+
+                # Handle exception handlers
+                for handler in child.handlers:
+                    handler_prefix = "except*" if isinstance(child, ast.TryStar) else "except"
+                    exception_name = (
+                        ast.unparse(handler.type)
+                        if handler.type and hasattr(ast, "unparse")
+                        else None
+                    )
+                    handler_label = (
+                        f"{handler_prefix} {exception_name}"
+                        if exception_name
+                        else f"{handler_prefix}:"
+                    )
+                    handler_details = (
+                        f"{handler_prefix} handler: {exception_name}"
+                        if exception_name
+                        else f"{handler_prefix} handler"
+                    )
+                    handler_id = self._create_node(
+                        label=handler_label,
+                        node_type="handler",
+                        line=handler.lineno,
+                        details=handler_details
+                    )
+                    self._create_edge(cur_id, handler_id, label=handler_prefix)
+
+                    for stmt in handler.body:
+                        self._build_flow_hierarchy(
+                            ast.Module(body=[stmt], type_ignores=[]),
+                            parent_id=handler_id
+                        )
+
+                # Handle else block
+                if child.orelse:
+                    else_id = self._create_node(
+                        label="else",
+                        node_type="conditional",
+                        line=child.orelse[0].lineno,
+                        details="Runs when no exception occurs"
+                    )
+                    self._create_edge(cur_id, else_id, label="else")
+
+                    for stmt in child.orelse:
+                        self._build_flow_hierarchy(
+                            ast.Module(body=[stmt], type_ignores=[]),
+                            parent_id=else_id
+                        )
+
+                # Handle finally block
+                if child.finalbody:
+                    finally_id = self._create_node(
+                        label="finally",
+                        node_type="exception",
+                        line=child.finalbody[0].lineno,
+                        details="Always-executed cleanup block"
+                    )
+                    self._create_edge(cur_id, finally_id, label="finally")
+
+                    for stmt in child.finalbody:
+                        self._build_flow_hierarchy(
+                            ast.Module(body=[stmt], type_ignores=[]),
+                            parent_id=finally_id
+                        )
+            elif isinstance(child, (ast.With, ast.AsyncWith)):
+                prefix = "async with" if isinstance(child, ast.AsyncWith) else "with"
+                context_exprs = [
+                    ast.unparse(item.context_expr)
+                    for item in child.items
+                ]
+                cur_id = self._create_node(
+                    label=f"{prefix} {', '.join(context_exprs)}",
+                    node_type="context_manager",
+                    line=child.lineno,
+                    details="Async context manager" if isinstance(child, ast.AsyncWith) else "Context manager"
+                )
+                self._create_edge(parent_id, cur_id, label="context")
+
+                for stmt in child.body:
+                    self._build_flow_hierarchy(
+                        ast.Module(body=[stmt], type_ignores=[]),
+                        parent_id=cur_id
+                    )
+            elif isinstance(child, ast.Match):
+                subject = ast.unparse(child.subject)
+                cur_id = self._create_node(
+                    label=f"match {subject}",
+                    node_type="match",
+                    line=child.lineno,
+                    details="Pattern matching statement"
+                )
+                self._create_edge(parent_id, cur_id, label="match")
+
+                for case in child.cases:
+                    pattern = ast.unparse(case.pattern)
+
+                    if case.guard:
+                        guard = ast.unparse(case.guard)
+                        pattern = f"{pattern} if {guard}"
+
+                    case_id = self._create_node(
+                        label=f"case {pattern}",
+                        node_type="case",
+                        line=getattr(case.pattern, "lineno", child.lineno),
+                        details="Pattern matching case"
+                    )
+                    self._create_edge(cur_id, case_id, label="case")
+
+                    for stmt in case.body:
+                        self._build_flow_hierarchy(
+                            ast.Module(body=[stmt], type_ignores=[]),
+                            parent_id=case_id
+                        )
             elif isinstance(child, ast.Return):
                 ret_val = ast.unparse(child.value) if (child.value and hasattr(ast, "unparse")) else "None"
                 cur_id = self._create_node(
@@ -229,3 +371,10 @@ class StructureAnalyzer:
                     details="Function call / statement"
                 )
                 self._create_edge(parent_id, cur_id, label="call")
+            elif isinstance(child, ast.stmt):
+                node_name = type(child).__name__
+                line = getattr(child, "lineno", "unknown")
+                diagnostic = f"Unsupported construct: {node_name} at line {line}"
+
+                if diagnostic not in self.unsupported_patterns:
+                    self.unsupported_patterns.append(diagnostic)
