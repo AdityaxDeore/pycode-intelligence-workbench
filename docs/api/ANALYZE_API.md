@@ -89,6 +89,8 @@ Incoming HTTP POST Request
 
 | Input Condition | Validation Layer | HTTP Status | Response Format |
 |---|---|---|---|
+| Request body > `MAX_REQUEST_BODY_BYTES` (1 MiB), by `Content-Length` or streamed byte count | `RequestBodySizeLimitMiddleware` (before JSON decoding) | **413** | `{"detail": "Request body exceeds the maximum allowed size (1048576 bytes)."}` |
+| Malformed `Content-Length` header | `RequestBodySizeLimitMiddleware` | **400** | `{"detail": "Invalid Content-Length header."}` |
 | Missing `code` field | FastAPI / Pydantic | **422** | Standard FastAPI validation error object (`{"detail": [...]}`) |
 | Empty string `""` | Pydantic (`min_length=1`) | **422** | FastAPI validation error object (`String should have at least 1 character`) |
 | Whitespace-only string (`"   "`) | Route handler (`payload.code.strip()`) | **400** | `{"detail": "Source code cannot be empty."}` |
@@ -102,6 +104,7 @@ Incoming HTTP POST Request
 
 ### 3.2 Resource Boundaries
 
+- **HTTP Request-Body Limit**: `MAX_REQUEST_BODY_BYTES` (`1,048,576` bytes) in `backend/app/core/config.py` (overridable via environment variable) is enforced by an ASGI middleware (`backend/app/core/body_size_limit.py`) before FastAPI decodes the JSON body. A declared `Content-Length` over the limit is rejected without reading the body; otherwise streamed (including chunked) bytes are counted and the request is rejected as soon as the total passes the limit. It is kept well above `MAX_CODE_LENGTH_BYTES` because JSON escaping expands source text; the parser limits below remain as defence in depth.
 - **Configurable Pre-Parse Boundaries**: `MAX_CODE_LENGTH_BYTES` (`100,000` bytes) and `MAX_CODE_LINES` (`3,000` lines) are defined in `backend/app/core/config.py` as application settings and can be modified via environment variables.
 - **Parser Constant Post-Parse Boundaries**: `MAX_AST_NODES` (`10,000` nodes) and `MAX_AST_DEPTH` (`200` levels) are defined as constants directly inside `SafeASTParser` (`backend/app/analyzers/ast_parser.py`).
 - **Iterative AST Traversal**: Post-parse node counting and depth inspection use an explicit stack-based iterative traversal to prevent Python call-stack exhaustion during inspection of deeply nested trees.
