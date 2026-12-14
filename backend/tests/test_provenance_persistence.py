@@ -142,8 +142,12 @@ def f(n):
     _assert_no_sensitive_host_data(res.provenance.model_dump_json())
 
 
-def test_historical_null_provenance_record_loads_and_serializes(client: TestClient, db_session: Session):
-    sub = CodeSubmission(title="Historical Record", code="def f():\n    return 1\n")
+def test_historical_null_provenance_record_loads_and_serializes(
+    client: TestClient, db_session: Session, dev_user_id: str
+):
+    sub = CodeSubmission(
+        title="Historical Record", code="def f():\n    return 1\n", user_id=dev_user_id
+    )
     db_session.add(sub)
     db_session.flush()
 
@@ -202,7 +206,9 @@ def test_historical_null_provenance_record_loads_and_serializes(client: TestClie
 
     # Comparison with a modern record still works unchanged
     new_res = AnalysisService().analyze_code(
-        AnalyzeRequest(title="Modern Record", code=SAMPLE_CODE), db=db_session
+        AnalyzeRequest(title="Modern Record", code=SAMPLE_CODE),
+        db=db_session,
+        user_id=dev_user_id,
     )
     modern_row = (
         db_session.query(AnalysisResult)
@@ -268,7 +274,10 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     cfg = _make_alembic_config()
     script = ScriptDirectory.from_config(cfg)
     head_rev = script.get_current_head()
-    assert head_rev == "baf001584dee"
+    # The authentication migration (5f3c9a1d7e42) is the single head and follows
+    # this provenance revision directly: d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42.
+    assert head_rev == "5f3c9a1d7e42"
+    assert script.get_revision(head_rev).down_revision == "baf001584dee"
 
     # 1. Upgrade to pre-provenance revision d8912ef54321
     command.upgrade(cfg, "d8912ef54321")
@@ -299,7 +308,7 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     finally:
         pre_engine.dispose()
 
-    # 3. Upgrade to head (baf001584dee)
+    # 3. Upgrade to head (5f3c9a1d7e42, provenance included)
     command.upgrade(cfg, "head")
 
     post_engine = create_engine(db_url)
@@ -311,7 +320,7 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
 
         with post_engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "baf001584dee"
+            assert rev == "5f3c9a1d7e42"
 
             row = conn.execute(
                 text(
@@ -386,7 +395,8 @@ def test_postgresql_alembic_sql_generation_and_ci_head_alignment(monkeypatch, ca
 
     # Keep PostgreSQL CI verification aligned with Alembic head
     ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
-    assert 'assert revision == "baf001584dee"' in ci_text
+    assert 'expected_head_revision = "5f3c9a1d7e42"' in ci_text
+    assert 'assert revision == expected_head_revision' in ci_text
     assert '"provenance"' in ci_text
 
 
@@ -416,9 +426,16 @@ def test_postgresql_alembic_sql_generation_and_ci_head_alignment(monkeypatch, ca
     ],
 )
 def test_history_detail_degrades_safely_on_malformed_or_future_provenance(
-    client: TestClient, db_session: Session, caplog, bad_provenance, leak_marker
+    client: TestClient,
+    db_session: Session,
+    dev_user_id: str,
+    caplog,
+    bad_provenance,
+    leak_marker,
 ):
-    sub = CodeSubmission(title="Corrupt Provenance Row", code=SAMPLE_CODE)
+    sub = CodeSubmission(
+        title="Corrupt Provenance Row", code=SAMPLE_CODE, user_id=dev_user_id
+    )
     db_session.add(sub)
     db_session.flush()
 

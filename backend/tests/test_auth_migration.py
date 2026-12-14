@@ -16,6 +16,8 @@ import pytest
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 PRE_AUTH_REVISION = "d8912ef54321"
+PROVENANCE_REVISION = "baf001584dee"
+AUTH_REVISION = "5f3c9a1d7e42"
 
 
 def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
@@ -35,6 +37,27 @@ def _run_alembic(db_path: Path, *args: str) -> subprocess.CompletedProcess:
 
 def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+
+
+def test_the_migration_graph_has_exactly_one_head(tmp_path):
+    """The merged provenance migration and this revision form one linear chain."""
+
+    result = _run_alembic(tmp_path / "heads.db", "heads")
+    assert result.returncode == 0, result.stderr
+
+    heads = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    assert heads == [AUTH_REVISION], result.stdout
+
+
+def test_auth_migration_follows_the_merged_provenance_revision(tmp_path):
+    """No branch is created: ``baf001584dee`` is the direct parent."""
+
+    result = _run_alembic(tmp_path / "history.db", "history")
+    assert result.returncode == 0, result.stderr
+
+    parentage = f"{PROVENANCE_REVISION} -> {AUTH_REVISION}"
+    assert any(parentage in line for line in result.stdout.splitlines()), result.stdout
+    assert f"{PRE_AUTH_REVISION} -> {PROVENANCE_REVISION}" in result.stdout
 
 
 @pytest.fixture
@@ -139,6 +162,43 @@ def test_upgrade_is_idempotent_for_new_rows_with_identity(legacy_database):
             )
     finally:
         connection.rollback()
+        connection.close()
+
+
+def test_upgrade_keeps_the_merged_provenance_column_and_data(legacy_database):
+    """Integrating with PR #215 must not drop the provenance migration."""
+
+    assert _run_alembic(legacy_database, "upgrade", "head").returncode == 0
+
+    connection = sqlite3.connect(legacy_database)
+    try:
+        assert "provenance" in _columns(connection, "analysis_results")
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == (AUTH_REVISION,)
+        assert connection.execute(
+            "SELECT COUNT(*) FROM analysis_results WHERE id = 'legacy-result'"
+        ).fetchone()[0] == 1
+    finally:
+        connection.close()
+
+
+def test_downgrade_to_provenance_revision_keeps_provenance_column(legacy_database):
+    """Only the authentication columns are reverted, not the PR #215 schema."""
+
+    assert _run_alembic(legacy_database, "upgrade", "head").returncode == 0
+    result = _run_alembic(legacy_database, "downgrade", PROVENANCE_REVISION)
+    assert result.returncode == 0, result.stderr
+
+    connection = sqlite3.connect(legacy_database)
+    try:
+        assert "user_id" not in _columns(connection, "code_submissions")
+        assert "issuer" not in _columns(connection, "users")
+        assert "provenance" in _columns(connection, "analysis_results")
+        assert connection.execute(
+            "SELECT COUNT(*) FROM analysis_results WHERE id = 'legacy-result'"
+        ).fetchone()[0] == 1
+    finally:
         connection.close()
 
 

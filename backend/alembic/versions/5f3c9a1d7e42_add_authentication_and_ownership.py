@@ -13,8 +13,12 @@ The migration is non-destructive:
   rebuild) and PostgreSQL (in-place ALTER TABLE).
 
 Revision ID: 5f3c9a1d7e42
-Revises: d8912ef54321
+Revises: baf001584dee
 Create Date: 2026-12-12 00:00:00.000000
+
+This revision follows the already-merged provenance migration
+(``baf001584dee``) so the history stays linear and exactly one Alembic head
+exists: ``d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42``.
 
 """
 from typing import Sequence, Union
@@ -25,7 +29,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '5f3c9a1d7e42'
-down_revision: Union[str, Sequence[str], None] = 'd8912ef54321'
+down_revision: Union[str, Sequence[str], None] = 'baf001584dee'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
