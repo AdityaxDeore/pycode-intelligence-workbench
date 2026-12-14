@@ -814,3 +814,1576 @@ def fn(x: int, /, *args: str, k: float, **kwargs: bool) -> None:
         "k": "float",
         "kwargs": "bool",
     }
+
+
+# ==============================================================================
+# TEST GROUP: ISSUE #93 - CANONICAL super().method(...) RESOLUTION
+# ==============================================================================
+
+
+def _func_by_qualname(index: FunctionIndex, qualname: str):
+    matches = [info for info in index.functions.values() if info.qualified_name == qualname]
+    assert len(matches) == 1, f"expected one function with qualified_name {qualname!r}, got {matches}"
+    return matches[0]
+
+
+def test_issue_93_single_inheritance_super_call_resolved_and_composed(analyzer, parser):
+    """Single-inheritance Child.work -> Base.work resolves edge and composes cost."""
+    code = """
+class Base:
+    def work(self, arr):
+        total = 0
+        for x in arr:
+            total += x
+        return total
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+
+    def repeated(self, arr):
+        total = 0
+        for _ in range(len(arr)):
+            total += super().work(arr)
+        return total
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    child_repeated = _func_by_qualname(index, "Child.repeated")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert base_work.func_id in graph.adj_list[child_repeated.func_id]
+    assert graph.unresolved_calls == []
+    assert not any(site.callee_name == "super" for site in graph.call_sites)
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[base_work.func_id]["time_complexity"] == "O(n)"
+    assert by_id[child_work.func_id]["time_complexity"] == "O(n)"
+    assert by_id[child_repeated.func_id]["time_complexity"] == "O(n²)"
+
+
+def test_issue_93_single_inheritance_classmethod_super_resolved(analyzer, parser):
+    """Canonical super().method(...) inside a @classmethod resolves to base classmethod."""
+    code = """
+class Base:
+    @classmethod
+    def build(cls, items):
+        out = []
+        for x in items:
+            out.append(x)
+        return out
+
+class Child(Base):
+    @classmethod
+    def build(cls, items):
+        return super().build(items)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    base_build = _func_by_qualname(index, "Base.build")
+    child_build = _func_by_qualname(index, "Child.build")
+    assert base_build.func_id in graph.adj_list[child_build.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_build.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_multilevel_inheritance_skips_non_overriding_parent(analyzer, parser):
+    """Multi-level inheritance resolves to the first ancestor defining the method."""
+    code = """
+class GrandParent:
+    def process(self, arr):
+        for x in arr:
+            pass
+
+class Parent(GrandParent):
+    def other(self):
+        return 1
+
+class Child(Parent):
+    def process(self, arr):
+        return super().process(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    gp_process = _func_by_qualname(index, "GrandParent.process")
+    child_process = _func_by_qualname(index, "Child.process")
+    assert gp_process.func_id in graph.adj_list[child_process.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_process.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_multilevel_chained_super_calls_compose_cost(analyzer, parser):
+    """Chained super() calls across 3 single-inheritance levels compose costs bottom-up."""
+    code = """
+class GrandParent:
+    def compute(self, arr):
+        total = 0
+        for x in arr:
+            total += x
+        return total
+
+class Parent(GrandParent):
+    def compute(self, arr):
+        return super().compute(arr)
+
+class Child(Parent):
+    def compute(self, arr):
+        total = 0
+        for _ in range(len(arr)):
+            total += super().compute(arr)
+        return total
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    gp = _func_by_qualname(index, "GrandParent.compute")
+    parent = _func_by_qualname(index, "Parent.compute")
+    child = _func_by_qualname(index, "Child.compute")
+
+    assert parent.func_id in graph.adj_list[child.func_id]
+    assert gp.func_id in graph.adj_list[parent.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[gp.func_id]["time_complexity"] == "O(n)"
+    assert by_id[parent.func_id]["time_complexity"] == "O(n)"
+    assert by_id[child.func_id]["time_complexity"] == "O(n²)"
+
+
+@pytest.mark.parametrize("code,expected_attr", [
+    # Direct multiple inheritance
+    (
+        """
+class A:
+    def run(self):
+        return 1
+
+class B:
+    def run(self):
+        return 2
+
+class Child(A, B):
+    def run(self):
+        return super().run()
+""",
+        "run",
+    ),
+    # Cooperative super() in a base whose subclass uses multiple inheritance
+    (
+        """
+class Base:
+    def run(self):
+        return 1
+
+class Left(Base):
+    def run(self):
+        return super().run()
+
+class Right(Base):
+    def run(self):
+        return 2
+
+class Child(Left, Right):
+    pass
+""",
+        "run",
+    ),
+    # External / built-in base class (even when method name matches container method)
+    (
+        """
+class CustomDict(dict):
+    def get(self, key):
+        return super().get(key)
+""",
+        "get",
+    ),
+    # Imported external base class
+    (
+        """
+from external_lib import RemoteBase
+
+class LocalChild(RemoteBase):
+    def execute(self, data):
+        return super().execute(data)
+""",
+        "execute",
+    ),
+    # Implicit object base / missing method
+    (
+        """
+class Base:
+    pass
+
+class Child(Base):
+    def execute(self):
+        return super().missing()
+""",
+        "missing",
+    ),
+    # Dynamic base expression
+    (
+        """
+def pick_base():
+    return object
+
+class Child(pick_base()):
+    def execute(self):
+        return super().execute()
+""",
+        "execute",
+    ),
+    # Conditional base class definition
+    (
+        """
+if True:
+    class Base:
+        def execute(self):
+            return 1
+
+class Child(Base):
+    def execute(self):
+        return super().execute()
+""",
+        "execute",
+    ),
+    # Static method cannot rely on implicit zero-arg super()
+    (
+        """
+class Base:
+    @staticmethod
+    def execute():
+        return 1
+
+class Child(Base):
+    @staticmethod
+    def execute():
+        return super().execute()
+""",
+        "execute",
+    ),
+])
+def test_issue_93_ambiguous_or_unprovable_super_calls_stay_unresolved(analyzer, parser, code, expected_attr):
+    """Ambiguous, multiple-inheritance, external, dynamic, or missing canonical super() targets remain unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    matching = [s for s in graph.call_sites if s.callee_name == expected_attr]
+    assert len(matching) == 1
+    site = matching[0]
+    assert site.is_resolved is False
+    assert site.unresolved_reason == f"dynamic_dispatch:{expected_attr}"
+    assert site in graph.unresolved_calls
+    assert not any(s.callee_name == "super" and s.unresolved_reason == "unresolved_external:super" for s in graph.call_sites)
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_shadowed_and_non_canonical_super_remain_unresolved(analyzer, parser):
+    """Shadowed `super` and two-argument `super(Child, self)` never resolve as canonical super()."""
+    shadowed_param_code = """
+class Base:
+    def execute(self):
+        return 1
+
+class Child(Base):
+    def execute(self, super):
+        return super().execute()
+"""
+    tree1, err1 = parser.parse_code(shadowed_param_code)
+    assert err1 is None
+    graph1 = CallGraph(FunctionIndex.from_ast(tree1))
+    exec_sites1 = [s for s in graph1.call_sites if s.callee_name == "execute"]
+    assert len(exec_sites1) == 1
+    assert exec_sites1[0].is_resolved is False
+    assert exec_sites1[0].unresolved_reason == "dynamic_dispatch:execute"
+
+    shadowed_func_code = """
+def super():
+    return object()
+
+class Base:
+    def execute(self):
+        return 1
+
+class Child(Base):
+    def execute(self):
+        return super().execute()
+"""
+    tree2, err2 = parser.parse_code(shadowed_func_code)
+    assert err2 is None
+    index2 = FunctionIndex.from_ast(tree2)
+    graph2 = CallGraph(index2)
+    exec_sites2 = [s for s in graph2.call_sites if s.callee_name == "execute"]
+    assert len(exec_sites2) == 1
+    assert exec_sites2[0].is_resolved is False
+    assert exec_sites2[0].unresolved_reason == "dynamic_dispatch:execute"
+    user_super = _func_by_qualname(index2, "super")
+    child_exec = _func_by_qualname(index2, "Child.execute")
+    assert user_super.func_id in graph2.adj_list[child_exec.func_id]
+
+    two_arg_code = """
+class Base:
+    def execute(self):
+        return 1
+
+class Child(Base):
+    def execute(self):
+        return super(Child, self).execute()
+"""
+    tree3, err3 = parser.parse_code(two_arg_code)
+    assert err3 is None
+    graph3 = CallGraph(FunctionIndex.from_ast(tree3))
+    matching = [s for s in graph3.call_sites if s.callee_name == "execute"]
+    assert len(matching) == 1
+    assert matching[0].is_resolved is False
+    assert matching[0].unresolved_reason == "dynamic_dispatch:execute"
+
+    res = analyzer.analyze(tree3)
+    assert res.call_graph_complete is False
+    assert res.analysis_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_super_call_same_method_name_not_false_recursion(analyzer, parser):
+    """Child.work calling super().work must not trigger false recursion; base recursion is still tracked."""
+    non_recursive_code = """
+class Base:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(non_recursive_code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.call_graph["recursion_components"] == []
+    assert all(not f["is_recursive"] for f in res.function_analyses)
+
+    base_recursive_code = """
+class Base:
+    def countdown(self, n):
+        if n <= 0:
+            return 0
+        return self.countdown(n - 1)
+
+class Child(Base):
+    def countdown(self, n):
+        return super().countdown(n)
+"""
+    tree2, err2 = parser.parse_code(base_recursive_code)
+    assert err2 is None
+    index2 = FunctionIndex.from_ast(tree2)
+    graph2 = CallGraph(index2)
+    base_cd = _func_by_qualname(index2, "Base.countdown")
+    child_cd = _func_by_qualname(index2, "Child.countdown")
+
+    assert base_cd.func_id in graph2.adj_list[child_cd.func_id]
+    assert base_cd.func_id in graph2.adj_list[base_cd.func_id]
+    assert base_cd.is_recursive is True
+    assert child_cd.is_recursive is False
+    assert len(graph2.recursion_components) == 1
+    assert graph2.recursion_components[0].functions == [base_cd.func_id]
+
+
+def test_issue_93_zero_execution_and_ast_immutability(analyzer, parser):
+    """Analyzing super() inheritance code must never execute code or mutate the AST."""
+    code = """
+class Base:
+    def run(self, arr):
+        raise RuntimeError("must never execute during static analysis")
+        for x in arr:
+            pass
+
+class Child(Base):
+    def run(self, arr):
+        return super().run(arr)
+
+Child().run([1, 2, 3])
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    before_dump = ast.dump(tree, include_attributes=True)
+
+    res = analyzer.analyze(tree)
+    assert res.success is True
+    assert ast.dump(tree, include_attributes=True) == before_dump
+
+
+def test_issue_93_custom_metaclass_on_base_or_child_stays_unresolved(analyzer, parser):
+    """Custom metaclasses on either Base or Child prevent static super() resolution."""
+    base_meta_code = """
+class CustomMeta(type):
+    pass
+
+class Base(metaclass=CustomMeta):
+    def work(self):
+        return 10
+
+class Child(Base):
+    def work(self):
+        return super().work()
+"""
+    tree1, err1 = parser.parse_code(base_meta_code)
+    assert err1 is None
+    graph1 = CallGraph(FunctionIndex.from_ast(tree1))
+    sites1 = [s for s in graph1.call_sites if s.callee_name == "work"]
+    assert len(sites1) == 1
+    assert sites1[0].is_resolved is False
+    assert sites1[0].unresolved_reason == "dynamic_dispatch:work"
+    res1 = analyzer.analyze(tree1)
+    assert res1.call_graph_complete is False
+    assert res1.analysis_status == "PARTIAL"
+
+    child_meta_code = """
+class CustomMeta(type):
+    pass
+
+class Base:
+    def work(self):
+        return 10
+
+class Child(Base, metaclass=CustomMeta):
+    def work(self):
+        return super().work()
+"""
+    tree2, err2 = parser.parse_code(child_meta_code)
+    assert err2 is None
+    graph2 = CallGraph(FunctionIndex.from_ast(tree2))
+    sites2 = [s for s in graph2.call_sites if s.callee_name == "work"]
+    assert len(sites2) == 1
+    assert sites2[0].is_resolved is False
+    assert sites2[0].unresolved_reason == "dynamic_dispatch:work"
+    res2 = analyzer.analyze(tree2)
+    assert res2.call_graph_complete is False
+    assert res2.analysis_status == "PARTIAL"
+
+    abc_meta_code = """
+from abc import ABCMeta
+
+class Base(metaclass=ABCMeta):
+    def work(self, arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree3, err3 = parser.parse_code(abc_meta_code)
+    assert err3 is None
+    idx3 = FunctionIndex.from_ast(tree3)
+    graph3 = CallGraph(idx3)
+    assert _func_by_qualname(idx3, "Base.work").func_id in graph3.adj_list[_func_by_qualname(idx3, "Child.work").func_id]
+    assert graph3.unresolved_calls == []
+    res3 = analyzer.analyze(tree3)
+    assert res3.analysis_status == "COMPLETE"
+
+
+def test_issue_93_lexical_scope_mi_does_not_taint_unrelated_same_name_class(analyzer, parser):
+    """Function-local MI on same-named Helper must not block module-level Helper inheritance."""
+    code = """
+def factory():
+    class Helper:
+        pass
+
+    class Mixin:
+        pass
+
+    class A(Helper, Mixin):
+        pass
+
+class Helper:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+class Sub(Helper):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    helper_work = _func_by_qualname(index, "Helper.work")
+    sub_work = _func_by_qualname(index, "Sub.work")
+    assert helper_work.func_id in graph.adj_list[sub_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[sub_work.func_id]["time_complexity"] == "O(n)"
+
+
+@pytest.mark.parametrize("code", [
+    # Reassigned module-level base class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+Base = object
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Tuple-unpacking rebinding of module-level base class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+Base, Extra = object, 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Deleted module-level base class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+del Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Forward-referenced module-level base class
+    """
+class Child(Base):
+    def work(self):
+        return super().work()
+
+class Base:
+    def work(self):
+        return 1
+""",
+    # Reassigned method inside base class
+    """
+def replacement(self):
+    return 2
+
+class Base:
+    def work(self):
+        return 1
+    work = replacement
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Nested function inside a method calling super().work()
+    """
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        def inner():
+            return super().work()
+        return inner()
+""",
+])
+def test_issue_93_rebinding_forward_ref_and_nested_scope_super_stay_unresolved(analyzer, parser, code):
+    """Rebound/deleted/forward-referenced bases, rebound methods, and nested-function super() stay unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+    assert not any(s.callee_name == "super" and s.unresolved_reason == "unresolved_external:super" for s in graph.call_sites)
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_nested_call_in_super_arguments_is_analyzed(analyzer, parser):
+    """Nested helper calls passed as arguments to super().method(...) are resolved and composed."""
+    code = """
+def helper(arr):
+    total = 0
+    for x in arr:
+        total += x
+    return total
+
+class Base:
+    def work(self, val):
+        return val
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(helper(arr))
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    child_work = _func_by_qualname(index, "Child.work")
+    base_work = _func_by_qualname(index, "Base.work")
+    helper_fn = _func_by_qualname(index, "helper")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert helper_fn.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_work.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_function_local_inheritance_hierarchy_resolved(analyzer, parser):
+    """Single inheritance inside a function scope resolves super().method(...) and composes cost."""
+    code = """
+def factory():
+    class Base:
+        def work(self, arr):
+            for x in arr:
+                pass
+
+    class Child(Base):
+        def work(self, arr):
+            return super().work(arr)
+
+    return Child
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    base_work = _func_by_qualname(index, "factory.Base.work")
+    child_work = _func_by_qualname(index, "factory.Child.work")
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_work.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_super_property_access_does_not_emit_unresolved_super(parser):
+    """Non-call `super().prop` must not emit a spurious `unresolved_external:super` call site."""
+    code = """
+class Base:
+    @property
+    def prop(self):
+        return 1
+
+class Child(Base):
+    def read(self):
+        return super().prop
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    assert not any(
+        s.callee_name == "super" and s.unresolved_reason == "unresolved_external:super"
+        for s in graph.call_sites
+    )
+
+
+@pytest.mark.parametrize("method_name", ["sum", "sorted", "len", "min", "max"])
+def test_issue_93_unresolved_super_matching_builtin_name_gets_no_builtin_cost(analyzer, parser, method_name):
+    """Unresolved super().sum/sorted/len/min/max must stay unresolved and not receive built-in costs."""
+    code = f"""
+class Base:
+    pass
+
+class Child(Base):
+    def run(self, values):
+        return super().{method_name}(values)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+
+    matching = [s for s in graph.call_sites if s.callee_name == method_name]
+    assert len(matching) == 1
+    assert matching[0].is_resolved is False
+    assert matching[0].unresolved_reason == f"dynamic_dispatch:{method_name}"
+    assert matching[0].is_builtin is False
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.cost_model_complete is False
+    assert res.tight_bound == "Unknown"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
+    assert len(res.function_analyses) == 1
+    func_res = res.function_analyses[0]
+    assert func_res["analysis_status"] == "PARTIAL"
+    assert func_res["tight_bound"] == "Unknown"
+    assert func_res["time_complexity"].startswith("Unknown")
+    assert len(func_res["unresolved_calls"]) == 1
+
+
+@pytest.mark.parametrize("builtin_name,expected_complexity", [
+    ("sum", "O(n)"),
+    ("sorted", "O(n log n)"),
+    ("len", "O(1)"),
+])
+def test_issue_93_ordinary_builtin_calls_keep_normal_costs(analyzer, parser, builtin_name, expected_complexity):
+    """Ordinary sum/sorted/len calls continue to receive their normal built-in cost estimates."""
+    code = f"""
+def run(values):
+    return {builtin_name}(values)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "COMPLETE"
+    assert res.cost_model_complete is True
+    assert res.call_graph_complete is True
+    assert res.time_complexity == expected_complexity
+
+
+def test_issue_93_grandparent_metaclass_and_class_kwargs_stay_unresolved(analyzer, parser):
+    """Custom metaclass on GrandParent and **kwargs in class keywords keep super() unresolved."""
+    grandparent_meta_code = """
+class CustomMeta(type):
+    pass
+
+class GrandParent(metaclass=CustomMeta):
+    pass
+
+class Parent(GrandParent):
+    def work(self):
+        return 1
+
+class Child(Parent):
+    def work(self):
+        return super().work()
+"""
+    tree1, err1 = parser.parse_code(grandparent_meta_code)
+    assert err1 is None
+    res1 = analyzer.analyze(tree1)
+    assert res1.call_graph_complete is False
+    assert res1.analysis_status == "PARTIAL"
+
+    kwargs_class_code = """
+extra_kw = {}
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base, **extra_kw):
+    def work(self):
+        return super().work()
+"""
+    tree2, err2 = parser.parse_code(kwargs_class_code)
+    assert err2 is None
+    res2 = analyzer.analyze(tree2)
+    assert res2.call_graph_complete is False
+    assert res2.analysis_status == "PARTIAL"
+
+
+def test_issue_93_transitive_mi_ancestor_stays_unresolved(analyzer, parser):
+    """Transitive ancestor of a multiple-inheritance subclass keeps super() unresolved."""
+    code = """
+class GrandBase:
+    def work(self):
+        return 1
+
+class Base(GrandBase):
+    def work(self):
+        return super().work()
+
+class Left(Base):
+    pass
+
+class Right(GrandBase):
+    def work(self):
+        return 2
+
+class Child(Left, Right):
+    pass
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    base_work = _func_by_qualname(index, "Base.work")
+    sites = [s for s in graph.call_sites if s.caller_id == base_work.func_id and s.callee_name == "work"]
+    assert len(sites) == 1
+    assert sites[0].is_resolved is False
+    assert sites[0].unresolved_reason == "dynamic_dispatch:work"
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_chained_super_property_call_analyzes_argument_calls(analyzer, parser):
+    """Chained `super().prop.helper(work(arr))` resolves `work(arr)` without emitting `unresolved_external:super`."""
+    code = """
+def work(arr):
+    for x in arr:
+        pass
+
+class Base:
+    @property
+    def prop(self):
+        return object()
+
+class Child(Base):
+    def run(self, arr):
+        return super().prop.helper(work(arr))
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    child_run = _func_by_qualname(index, "Child.run")
+    work_fn = _func_by_qualname(index, "work")
+    assert work_fn.func_id in graph.adj_list[child_run.func_id]
+    assert not any(
+        s.callee_name == "super" and s.unresolved_reason == "unresolved_external:super"
+        for s in graph.call_sites
+    )
+    helper_sites = [s for s in graph.call_sites if s.callee_name == "helper"]
+    assert len(helper_sites) == 1
+    assert helper_sites[0].is_resolved is False
+    assert helper_sites[0].unresolved_reason == "dynamic_dispatch:helper"
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+    assert res.known_time_complexity == "O(n)"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # A with-target shadows the built-in super throughout the function.
+    """
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        with manager() as super:
+            pass
+        return super().work()
+""",
+    # An exception target also binds a function-local name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        try:
+            pass
+        except Exception as super:
+            pass
+        return super().work()
+""",
+])
+def test_issue_93_with_and_except_bindings_shadow_super(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # A match capture rebinds the module-level Base name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+match value:
+    case Base:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # A walrus assignment rebinds the module-level Base name.
+    """
+class Base:
+    def work(self):
+        return 1
+
+(Base := object)
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_match_and_walrus_base_rebindings_stay_unresolved(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+@pytest.mark.parametrize("binding_code", [
+    # MatchStar inside sequence pattern rebinds Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+match values:
+    case [first, *Base]:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # MatchMapping.rest rebinds Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+match mapping:
+    case {"a": x, **Base}:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Nested MatchClass and MatchOr captures rebind Base
+    """
+class Box:
+    pass
+
+class Base:
+    def work(self):
+        return 1
+
+match item:
+    case Box(value=Other) | [Box(Base)]:
+        pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Async with and class-body walrus rebind method/super
+    """
+class Base:
+    def work(self):
+        return 1
+    if cond:
+        (work := replacement)
+
+class Child(Base):
+    async def work(self):
+        async with mgr() as super:
+            return super().work()
+""",
+    # Module-level ExceptHandler cleanup clobbers/deletes prior Base
+    """
+class Base:
+    def work(self):
+        return 1
+
+try:
+    risky()
+except Exception as Base:
+    pass
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_nested_patterns_async_with_and_except_cleanup_stay_unresolved(parser, binding_code):
+    tree, err = parser.parse_code(binding_code)
+    assert err is None
+
+    graph = CallGraph(FunctionIndex.from_ast(tree))
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+
+
+def test_issue_93_match_value_and_comprehension_target_do_not_rebind_super_or_base(analyzer, parser):
+    """MatchValue dotted attribute and comprehension loop variables must not falsely block super()."""
+    code = """
+class Holder:
+    Base = 42
+
+class Base:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+match value:
+    case Holder.Base:
+        pass
+
+def unrelated(items):
+    return [super for super in items]
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+
+
+@pytest.mark.parametrize("code", [
+    # Arbitrary decorator on child/owner class
+    """
+def cls_dec(cls):
+    return cls
+
+class Base:
+    def work(self):
+        return 1
+
+@cls_dec
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on base/target class
+    """
+def cls_dec(cls):
+    return cls
+
+@cls_dec
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on grandparent ancestor class
+    """
+def cls_dec(cls):
+    return cls
+
+@cls_dec
+class GrandParent:
+    pass
+
+class Parent(GrandParent):
+    def work(self):
+        return 1
+
+class Child(Parent):
+    def work(self):
+        return super().work()
+""",
+    # Local/unimported @dataclass is untrusted as a class decorator
+    """
+def dataclass(cls):
+    return cls
+
+@dataclass
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Arbitrary decorator on the target method in Base
+    """
+def method_dec(fn):
+    return fn
+
+class Base:
+    @method_dec
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_arbitrary_class_or_target_method_decorators_stay_unresolved(analyzer, parser, code):
+    """Arbitrary decorators on owner class, ancestor classes, or target methods prevent speculative super() edges."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work") if "class Base:" in code else _func_by_qualname(index, "Parent.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # Trusted standard-library class decorator on Base and Child
+    """
+from dataclasses import dataclass
+
+@dataclass
+class Base:
+    def work(self, arr):
+        for x in arr:
+            pass
+
+@dataclass
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+    # Trusted method decorator (@functools.lru_cache) on target method
+    """
+from functools import lru_cache
+
+class Base:
+    @lru_cache(maxsize=16)
+    def work(self, arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+    # Trusted @staticmethod on target method invoked from normal method
+    """
+class Base:
+    @staticmethod
+    def work(arr):
+        for x in arr:
+            pass
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+""",
+])
+def test_issue_93_trusted_class_and_target_method_decorators_resolve_super(analyzer, parser, code):
+    """Verified standard-library class and target-method decorators remain compatible with super() resolution."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+
+
+@pytest.mark.parametrize("code", [
+    # 1. Class-level `import another_module as work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    import another_module as work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Class-level `import work.submodule` binds `work` in the class namespace
+    """
+class Base:
+    def work(self):
+        return 1
+
+    import work.submodule
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # 2. Class-level `from another_module import work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    from another_module import work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Class-level `from another_module import helper as work` overwrites previously defined method
+    """
+class Base:
+    def work(self):
+        return 1
+
+    from another_module import helper as work
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_class_level_imports_overwrite_method_and_stay_unresolved(analyzer, parser, code):
+    """Class-namespace import and from-import bindings overwrite earlier methods for super() resolution."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # 3. Explicit module-level import alias shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+import another_module as Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level from-import alias shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+from another_module import OtherBase as Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level relative from-import shadows base-class name
+    """
+class Base:
+    def work(self):
+        return 1
+
+from . import Base
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level import alias shadows built-in super
+    """
+import another_module as super
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level relative from-import shadows built-in super
+    """
+from . import super
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_module_level_import_aliases_shadow_base_or_super(analyzer, parser, code):
+    """Explicit module-level imports and aliases can shadow Base or super and keep super() unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+@pytest.mark.parametrize("code", [
+    # 4. Wildcard import conservatively prevents unsafe canonical super() resolution (even for function-local classes)
+    """
+from custom_module import *
+
+def factory():
+    class Base:
+        def work(self):
+            return 1
+
+    class Child(Base):
+        def work(self):
+            return super().work()
+
+    return Child
+""",
+    # 5. Wildcard import conservatively prevents unsafe module-level base-class and super() resolution
+    """
+from custom_module import *
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Conditional wildcard import at module level also creates uncertainty
+    """
+if FLAG:
+    from custom_module import *
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level wildcard import inside try/except conservatively prevents unsafe resolution
+    """
+try:
+    from custom_module import *
+except ImportError:
+    pass
+
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+    # Module-level wildcard import prevents trusting module-level decorators, Base, and super()
+    """
+from dataclasses import dataclass
+from custom_module import *
+
+@dataclass
+class Base:
+    def work(self):
+        return 1
+
+class Child(Base):
+    def work(self):
+        return super().work()
+""",
+])
+def test_issue_93_wildcard_imports_conservatively_block_super_and_base_resolution(analyzer, parser, code):
+    """Wildcard imports introduce namespace uncertainty so canonical super() and base resolution stay unresolved."""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    work_sites = [s for s in graph.call_sites if s.callee_name == "work"]
+    assert len(work_sites) == 1
+    assert work_sites[0].is_resolved is False
+    assert work_sites[0].unresolved_reason == "dynamic_dispatch:work"
+    assert work_sites[0] in graph.unresolved_calls
+
+    base_work = next(f for f in index.functions.values() if f.qualified_name.endswith("Base.work"))
+    child_work = next(f for f in index.functions.values() if f.qualified_name.endswith("Child.work"))
+    assert base_work.func_id not in graph.adj_list.get(child_work.func_id, set())
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is False
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_issue_93_nested_function_imports_and_unrelated_imports_do_not_block_super(analyzer, parser):
+    """Imports inside nested functions or unrelated class imports must not falsely block canonical super().work()."""
+    code = """
+import package.module
+
+def unrelated():
+    import another_module as Base
+    from another_module import super
+    return Base, super
+
+class Base:
+    import another_module
+
+    def work(self, arr):
+        for x in arr:
+            pass
+
+    def helper(self):
+        import another_module as work
+        return work
+
+class Child(Base):
+    def work(self, arr):
+        return super().work(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    graph = CallGraph(index)
+    base_work = _func_by_qualname(index, "Base.work")
+    child_work = _func_by_qualname(index, "Child.work")
+
+    assert base_work.func_id in graph.adj_list[child_work.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"
+    by_id = {f["func_id"]: f for f in res.function_analyses}
+    assert by_id[child_work.func_id]["time_complexity"] == "O(n)"
+
+
+def test_issue_93_wildcard_import_does_not_bind_star_or_block_unrelated_direct_calls(analyzer, parser):
+    """Wildcard imports must not bind '*' as a name or break unrelated local function call resolution."""
+    code = """
+from custom_module import *
+
+def helper(arr):
+    for x in arr:
+        pass
+
+def main(arr):
+    return helper(arr)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    index = FunctionIndex.from_ast(tree)
+    assert "*" not in index.name_origins
+    assert "*" not in index._module_rebound_names
+
+    graph = CallGraph(index)
+    helper_fn = _func_by_qualname(index, "helper")
+    main_fn = _func_by_qualname(index, "main")
+    assert helper_fn.func_id in graph.adj_list[main_fn.func_id]
+    assert graph.unresolved_calls == []
+
+    res = analyzer.analyze(tree)
+    assert res.call_graph_complete is True
+    assert res.analysis_status == "COMPLETE"

@@ -166,6 +166,43 @@ export interface FunctionAnalysisSummary {
   [key: string]: unknown;
 }
 
+export interface AnalysisProvenance {
+  provenance_schema_version: string;
+  analyzer_version: string;
+  analyzer_build_id?: string | null;
+  backend_python_version: string;
+  backend_python_implementation: string;
+  target_python_syntax_version: string;
+  target_python_syntax_explicit: boolean;
+  metrics_schema_version: string;
+  cost_model_revision: string;
+}
+
+export type ProvenanceCompatibilityStatus =
+  | "COMPARABLE"
+  | "QUALIFIED"
+  | "LEGACY_QUALIFIED"
+  | "INCOMPATIBLE";
+
+export type MetricGroupName =
+  | "headline_complexity"
+  | "unresolved_inventory"
+  | "code_statistics"
+  | "scope_metrics"
+  | "project_metrics";
+
+export interface ProvenanceCompatibility {
+  status: ProvenanceCompatibilityStatus;
+  fully_comparable: boolean;
+  base_provenance_present: boolean;
+  target_provenance_present: boolean;
+  reasons: string[];
+  informational_differences: string[];
+  comparable_groups: MetricGroupName[];
+  affected_groups: MetricGroupName[];
+  unavailable_groups: MetricGroupName[];
+}
+
 export interface AnalyzeResponse {
   success: boolean;
   time_complexity: string;
@@ -205,6 +242,7 @@ export interface AnalyzeResponse {
   persistence_warning?: string | null;
   scope_metrics?: UnifiedScopeMetrics[];
   project_metrics?: ProjectMetricsSummary | null;
+  provenance?: AnalysisProvenance | null;
 }
 
 // ============================================================================
@@ -358,6 +396,7 @@ export interface HistoryDetail extends HistoryItem {
   detected_patterns: string[];
   optimization_suggestions: string[];
   comparison_snapshot?: Record<string, unknown> | null;
+  provenance?: AnalysisProvenance | null;
 }
 
 export interface MetricDiff<T = unknown> {
@@ -420,14 +459,17 @@ export interface HistoryComparisonResponse {
   base_created_at: string;
   base_schema_version?: string | null;
   base_is_legacy: boolean;
+  base_provenance?: AnalysisProvenance | null;
 
   target_id: string;
   target_title: string;
   target_created_at: string;
   target_schema_version?: string | null;
   target_is_legacy: boolean;
+  target_provenance?: AnalysisProvenance | null;
 
   schema_compatible: boolean;
+  provenance_compatibility?: ProvenanceCompatibility | null;
   headline: HeadlineDiff;
   statistics: Record<string, MetricDiff<number | string | boolean | string[]>>;
   patterns_added: string[];

@@ -12,6 +12,7 @@ import { StructureFlow } from "@/components/StructureFlow";
 import { CallGraphExplorer } from "@/components/CallGraphExplorer";
 import { ReasoningPanel } from "@/components/ReasoningPanel";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
+import { ProvenanceDetails } from "@/components/ProvenanceDetails";
 import { ReportModal } from "@/components/ReportModal";
 import { Navbar } from "@/components/Navbar";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
@@ -134,6 +135,7 @@ export default function Home() {
         analysis_complete: null,
         analysis_status: "LEGACY_RECORD",
         submission_id: detail.submission_id,
+        provenance: detail.provenance ?? null,
       };
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
@@ -382,6 +384,12 @@ export default function Home() {
                 confidenceReasons={analysisResult.confidence_reasons}
                 limitations={analysisResult.limitations}
                 unresolvedCalls={analysisResult.unresolved_calls}
+              />
+
+              {/* 5. Analyzer & Runtime Provenance */}
+              <ProvenanceDetails
+                provenance={analysisResult.provenance ?? null}
+                title="Analyzer & Runtime Provenance"
               />
             </div>
           )}

@@ -1,6 +1,8 @@
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from datetime import datetime
 from pydantic import BaseModel, Field
+
+from app.schemas.provenance import AnalysisProvenance
 
 
 class ProjectCreate(BaseModel):
@@ -46,6 +48,7 @@ class HistoryDetailResponse(BaseModel):
     detected_patterns: List[str]
     optimization_suggestions: List[str]
     comparison_snapshot: Optional[Dict[str, Any]] = None
+    provenance: Optional[AnalysisProvenance] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -98,20 +101,51 @@ class HistoryCompareRequest(BaseModel):
     target_submission_id: str = Field(..., description="ID of the target code submission to compare against baseline")
 
 
+ProvenanceCompatibilityStatus = Literal[
+    "COMPARABLE",
+    "QUALIFIED",
+    "LEGACY_QUALIFIED",
+    "INCOMPATIBLE",
+]
+
+MetricGroupName = Literal[
+    "headline_complexity",
+    "unresolved_inventory",
+    "code_statistics",
+    "scope_metrics",
+    "project_metrics",
+]
+
+
+class ProvenanceCompatibility(BaseModel):
+    status: ProvenanceCompatibilityStatus
+    fully_comparable: bool
+    base_provenance_present: bool
+    target_provenance_present: bool
+    reasons: List[str] = Field(default_factory=list)
+    informational_differences: List[str] = Field(default_factory=list)
+    comparable_groups: List[MetricGroupName] = Field(default_factory=list)
+    affected_groups: List[MetricGroupName] = Field(default_factory=list)
+    unavailable_groups: List[MetricGroupName] = Field(default_factory=list)
+
+
 class HistoryComparisonResponse(BaseModel):
     base_id: str
     base_title: str
     base_created_at: datetime
     base_schema_version: Optional[str] = None
     base_is_legacy: bool = False
+    base_provenance: Optional[AnalysisProvenance] = None
 
     target_id: str
     target_title: str
     target_created_at: datetime
     target_schema_version: Optional[str] = None
     target_is_legacy: bool = False
+    target_provenance: Optional[AnalysisProvenance] = None
 
     schema_compatible: bool = True
+    provenance_compatibility: ProvenanceCompatibility
     headline: HeadlineDiff
     statistics: Dict[str, MetricDiff]
     patterns_added: List[str] = Field(default_factory=list)

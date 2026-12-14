@@ -11,6 +11,7 @@ from app.analyzers.function_index import FunctionIndex
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.cost_composer import CostComposer, FunctionCost
 from app.analyzers.metrics_pipeline import UnifiedMetricsPipeline
+from app.analyzers.provenance import collect_analysis_provenance
 from app.schemas.analysis import (
     AnalyzeResponse,
     CodeStatistics,
@@ -150,6 +151,7 @@ class ComplexityAnalyzer:
 
         known_time_comp = chosen_cost.known_time_complexity or (time_comp if analysis_complete else "O(1)")
         known_space_comp = chosen_cost.known_space_complexity or space_comp
+        provenance = collect_analysis_provenance()
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),
@@ -181,11 +183,12 @@ class ComplexityAnalyzer:
             known_space_complexity=known_space_comp,
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
-            unsupported_patterns=[],
+            unsupported_patterns=list(self.structure_analyzer.unsupported_patterns),
             limitations=chosen_cost.limitations,
             call_graph=call_graph.to_dict(),
             scope_metrics=scope_metrics,
             project_metrics=project_metrics,
+            provenance=provenance,
         )
 
     def _compute_complexities(
@@ -447,10 +450,15 @@ class ComplexityAnalyzer:
             evidence.append(node.reasoning or "Asynchronous iteration cardinality cannot be determined statically.")
             conf = "MEDIUM"
         else:
-            var_name = node.bound_symbol if node.bound_symbol in ("m", "k", "W") else "n"
-            current_class = ComplexityClass.linear(var_name)
+            if node.dependent_degree > 1:
+                current_class = ComplexityClass.polynomial(node.dependent_degree)
+            elif "*" in node.bound_symbol:
+                current_class = ComplexityClass.multi_variable(node.bound_symbol)
+            else:
+                var_name = node.bound_symbol if node.bound_symbol in ("m", "k", "W") else "n"
+                current_class = ComplexityClass.linear(var_name)
             patterns.append(f"Loop bounded by {node.bound_symbol}")
-            evidence.append(f"Iteration bounded linearly by '{node.bound_symbol}'.")
+            evidence.append(f"Iteration bounded by '{node.bound_symbol}' ({node.complexity_class}).")
 
         # If no nested children
         if not node.children:
@@ -474,6 +482,19 @@ class ComplexityAnalyzer:
 
         current_depth = 1 + max_child_depth
         patterns.append(f"Nested loop structure (depth {current_depth})")
+
+        # An unknown nested bound makes the whole nest unproven; it must
+        # propagate instead of being masked by the outer loop's class.
+        if any(c_class.category == "unknown" for c_class, *_rest in child_results):
+            patterns.append("Nested loop with unknown iteration bound")
+            return (
+                ComplexityClass.unknown("Unknown loop bound"),
+                current_depth,
+                node.reasoning or "Nested loop bound cannot be established statically.",
+                patterns,
+                "MEDIUM",
+                evidence,
+            )
 
         # Check dependent bound combination:
         # e.g., outer is O(n), inner is dependent on outer var i:
