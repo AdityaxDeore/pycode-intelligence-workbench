@@ -18,6 +18,8 @@ from app.analyzers.operation_analyzer import (
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
 
+COST_MODEL_REVISION: str = "1.0.0"
+
 BUILTIN_COST_MODEL: Dict[str, ComplexityClass] = {
     "len": ComplexityClass.constant(),
     "range": ComplexityClass.constant(),

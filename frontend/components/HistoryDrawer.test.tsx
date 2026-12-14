@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { render, screen, fireEvent, cleanup, waitFor, act } from "@testing-library/react";
-import type { HistoryDeleteOutcome, HistoryItem } from "@/types/analysis";
+import type { HistoryComparisonResponse, HistoryDeleteOutcome, HistoryItem } from "@/types/analysis";
 
 vi.mock("@/lib/api", () => ({
   getHistory: vi.fn(),
@@ -9,9 +9,10 @@ vi.mock("@/lib/api", () => ({
   deleteHistoryItem: vi.fn(),
 }));
 
-import { getHistory, deleteHistoryItem } from "@/lib/api";
+import { compareHistory, getHistory, deleteHistoryItem } from "@/lib/api";
 import { HistoryDrawer } from "./HistoryDrawer";
 
+const mockedCompareHistory = vi.mocked(compareHistory);
 const mockedGetHistory = vi.mocked(getHistory);
 const mockedDeleteHistoryItem = vi.mocked(deleteHistoryItem);
 
@@ -219,5 +220,83 @@ describe("HistoryDrawer delete controls", () => {
     await waitFor(() => expect(screen.queryByText("Pair Finder")).toBeNull());
     expect(screen.queryByText("BASE")).toBeNull();
     expect(screen.getByText("Select 2 runs to compare")).toBeTruthy();
+  });
+
+  it("opens CompareModal with provenance compatibility when two runs are compared", async () => {
+    const comparison: HistoryComparisonResponse = {
+      base_id: ITEMS[0].submission_id,
+      base_title: ITEMS[0].title,
+      base_created_at: ITEMS[0].created_at,
+      base_schema_version: "1.0.0",
+      base_is_legacy: false,
+      base_provenance: null,
+      target_id: ITEMS[1].submission_id,
+      target_title: ITEMS[1].title,
+      target_created_at: ITEMS[1].created_at,
+      target_schema_version: "1.0.0",
+      target_is_legacy: false,
+      target_provenance: {
+        provenance_schema_version: "1.0.0",
+        analyzer_version: "1.0.0",
+        analyzer_build_id: null,
+        backend_python_version: "3.13.14",
+        backend_python_implementation: "CPython",
+        target_python_syntax_version: "3.13",
+        target_python_syntax_explicit: false,
+        metrics_schema_version: "1.0.0",
+        cost_model_revision: "1.0.0",
+      },
+      schema_compatible: true,
+      provenance_compatibility: {
+        status: "LEGACY_QUALIFIED",
+        fully_comparable: false,
+        base_provenance_present: false,
+        target_provenance_present: true,
+        reasons: ["Baseline record lacks provenance metadata; comparison is legacy-qualified."],
+        informational_differences: [],
+        comparable_groups: [],
+        affected_groups: ["headline_complexity", "unresolved_inventory", "code_statistics", "scope_metrics", "project_metrics"],
+        unavailable_groups: [],
+      },
+      headline: {
+        time_complexity: { base_value: "O(n²)", target_value: "O(log n)", status: "CHANGED" },
+        tight_bound: { base_value: null, target_value: "Θ(log n)", status: "UNAVAILABLE" },
+        space_complexity: { base_value: "O(1)", target_value: "O(1)", status: "IDENTICAL" },
+        confidence: { base_value: "HIGH", target_value: "HIGH", status: "IDENTICAL" },
+        analysis_status: { base_value: "COMPLETE", target_value: "COMPLETE", status: "IDENTICAL" },
+        analysis_complete: { base_value: true, target_value: true, status: "IDENTICAL" },
+      },
+      statistics: {},
+      patterns_added: [],
+      patterns_removed: [],
+      patterns_retained: [],
+      unresolved_costs_diff: {
+        base_count: 0,
+        target_count: 0,
+        delta: 0,
+        status: "IDENTICAL",
+        added: [],
+        removed: [],
+        retained: [],
+      },
+      scope_metrics: [],
+      disclaimer: "Static comparison disclaimer.",
+    };
+    mockedCompareHistory.mockResolvedValueOnce(comparison);
+    await renderDrawer();
+
+    fireEvent.click(screen.getByTitle("Toggle Compare Mode"));
+    fireEvent.click(screen.getByTestId(`history-item-${ITEMS[0].submission_id}`));
+    fireEvent.click(screen.getByTestId(`history-item-${ITEMS[1].submission_id}`));
+    fireEvent.click(screen.getByRole("button", { name: "Compare" }));
+
+    expect(mockedCompareHistory).toHaveBeenCalledWith(
+      ITEMS[0].submission_id,
+      ITEMS[1].submission_id
+    );
+    expect(await screen.findByText(/Compatibility Status: Legacy \/ Qualified/)).toBeTruthy();
+    expect(
+      screen.getByText("Baseline provenance metadata unavailable (historical record).")
+    ).toBeTruthy();
   });
 });

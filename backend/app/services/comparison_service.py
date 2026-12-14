@@ -1,15 +1,34 @@
-from typing import Dict, Any, List, Optional, Tuple, Callable
+from typing import Dict, Any, List, Optional, Tuple, Callable, Set
 from collections import defaultdict
 from datetime import datetime
 import re
 
 from app.models.models import AnalysisResult
+from app.schemas.provenance import AnalysisProvenance, parse_stored_provenance
 from app.schemas.project import (
     HistoryComparisonResponse,
     HeadlineDiff,
     MetricDiff,
+    MetricGroupName,
+    ProvenanceCompatibility,
     ScopeMetricDiff,
     UnresolvedInventoryDiff,
+)
+
+ALL_METRIC_GROUPS: Tuple[MetricGroupName, ...] = (
+    "headline_complexity",
+    "unresolved_inventory",
+    "code_statistics",
+    "scope_metrics",
+    "project_metrics",
+)
+COST_DEPENDENT_GROUPS: Tuple[MetricGroupName, ...] = (
+    "headline_complexity",
+    "unresolved_inventory",
+)
+METRICS_SCHEMA_GROUPS: Tuple[MetricGroupName, ...] = (
+    "scope_metrics",
+    "project_metrics",
 )
 
 
@@ -36,27 +55,47 @@ class ComparisonService:
         base_version = base_snap.get("schema_version")
         target_version = target_snap.get("schema_version")
 
-        # Determine schema compatibility: both modern with matching major version or legacy flags
-        schema_compatible = True
+        # Determine snapshot schema compatibility: both modern with matching major version or legacy flags
+        snapshot_schema_compatible = True
         if base_version and target_version:
             base_major = base_version.split(".")[0]
             target_major = target_version.split(".")[0]
             if base_major != target_major:
-                schema_compatible = False
+                snapshot_schema_compatible = False
+
+        (
+            base_provenance,
+            target_provenance,
+            provenance_compatibility,
+            schema_compatible,
+        ) = cls._evaluate_provenance_compatibility(
+            base_record=base_record,
+            target_record=target_record,
+            base_version=base_version,
+            target_version=target_version,
+            snapshot_schema_compatible=snapshot_schema_compatible,
+        )
+
+        unavailable_set = set(provenance_compatibility.unavailable_groups)
+        headline_compatible = schema_compatible and ("headline_complexity" not in unavailable_set)
+        unresolved_compatible = schema_compatible and ("unresolved_inventory" not in unavailable_set)
+        stats_compatible = schema_compatible and ("code_statistics" not in unavailable_set)
+        scopes_compatible = schema_compatible and ("scope_metrics" not in unavailable_set)
+        project_compatible = schema_compatible and ("project_metrics" not in unavailable_set)
 
         # 1. Headline diff (including auxiliary space and recurrence)
         headline = cls._compare_headline(
-            base_record, target_record, base_snap, target_snap, base_is_legacy, target_is_legacy, schema_compatible
+            base_record, target_record, base_snap, target_snap, base_is_legacy, target_is_legacy, headline_compatible
         )
 
         # 2. Statistics diff
         statistics = cls._compare_statistics(
-            base_record, target_record, base_snap, target_snap, schema_compatible
+            base_record, target_record, base_snap, target_snap, stats_compatible
         )
 
         # 3. Pattern diffs
         patterns_added, patterns_removed, patterns_retained = cls._compare_patterns(
-            base_record, target_record, base_snap, target_snap, schema_compatible
+            base_record, target_record, base_snap, target_snap, headline_compatible
         )
 
         # 4. Unresolved costs diff
@@ -65,7 +104,7 @@ class ComparisonService:
             target_snap,
             inventory_key="unresolved_costs",
             item_key_fn=lambda u: f"{u.get('operation')}:{u.get('context')}:{u.get('line')}",
-            schema_compatible=schema_compatible,
+            schema_compatible=unresolved_compatible,
         )
 
         # 5. Unresolved calls diff
@@ -74,14 +113,14 @@ class ComparisonService:
             target_snap,
             inventory_key="unresolved_calls",
             item_key_fn=lambda c: f"{c.get('callee_name')}:{c.get('caller_id')}:{c.get('lineno')}",
-            schema_compatible=schema_compatible,
+            schema_compatible=unresolved_compatible,
         )
 
         # 6. Scope-level metrics diff (canonical scope_id matching and legacy safety)
-        scope_diffs = cls._compare_scopes(base_snap, target_snap, schema_compatible)
+        scope_diffs = cls._compare_scopes(base_snap, target_snap, scopes_compatible)
 
         # 7. Project metrics summary diff
-        project_metrics = cls._compare_project_metrics(base_snap, target_snap, schema_compatible)
+        project_metrics = cls._compare_project_metrics(base_snap, target_snap, project_compatible)
 
         now = datetime.now()
         return HistoryComparisonResponse(
@@ -90,12 +129,15 @@ class ComparisonService:
             base_created_at=base_record.created_at or now,
             base_schema_version=base_version,
             base_is_legacy=base_is_legacy,
+            base_provenance=base_provenance,
             target_id=target_record.submission_id or target_record.id or "unknown-target",
             target_title=target_sub.title if target_sub else "Untitled Target",
             target_created_at=target_record.created_at or now,
             target_schema_version=target_version,
             target_is_legacy=target_is_legacy,
+            target_provenance=target_provenance,
             schema_compatible=schema_compatible,
+            provenance_compatibility=provenance_compatibility,
             headline=headline,
             statistics=statistics,
             patterns_added=patterns_added,
@@ -106,6 +148,223 @@ class ComparisonService:
             scope_metrics=scope_diffs,
             project_metrics=project_metrics,
         )
+
+    @staticmethod
+    def _parse_record_provenance(
+        raw_provenance: Any, role: str
+    ) -> Tuple[Optional[AnalysisProvenance], bool, Optional[str]]:
+        parsed, present = parse_stored_provenance(raw_provenance)
+        if present and parsed is None:
+            return (
+                None,
+                True,
+                f"{role} provenance metadata is malformed and failed schema validation.",
+            )
+        return parsed, present, None
+
+    @staticmethod
+    def _major_version(version: str) -> str:
+        return version.split(".", 1)[0]
+
+    @classmethod
+    def _evaluate_provenance_compatibility(
+        cls,
+        base_record: AnalysisResult,
+        target_record: AnalysisResult,
+        base_version: Optional[str],
+        target_version: Optional[str],
+        snapshot_schema_compatible: bool,
+    ) -> Tuple[
+        Optional[AnalysisProvenance],
+        Optional[AnalysisProvenance],
+        ProvenanceCompatibility,
+        bool,
+    ]:
+        base_prov, base_present, base_err = cls._parse_record_provenance(
+            base_record.provenance, "Baseline"
+        )
+        target_prov, target_present, target_err = cls._parse_record_provenance(
+            target_record.provenance, "Target"
+        )
+
+        reasons: List[str] = []
+        informational: List[str] = []
+        affected: Set[MetricGroupName] = set()
+        unavailable: Set[MetricGroupName] = set()
+        incompatible = False
+        legacy_qualified = False
+        qualified = False
+
+        if not snapshot_schema_compatible:
+            incompatible = True
+            reasons.append(
+                f"Snapshot schema versions have incompatible major versions "
+                f"({base_version} vs {target_version})."
+            )
+
+        if base_err:
+            incompatible = True
+            reasons.append(base_err)
+        if target_err:
+            incompatible = True
+            reasons.append(target_err)
+
+        if not incompatible and (base_prov is None or target_prov is None):
+            legacy_qualified = True
+            if base_prov is None and target_prov is None:
+                reasons.append(
+                    "Both baseline and target records lack provenance metadata; comparison falls back "
+                    "to legacy rules and full reproducibility cannot be verified."
+                )
+            elif base_prov is None:
+                reasons.append(
+                    "Baseline record lacks provenance metadata; comparison is legacy-qualified "
+                    "and full reproducibility cannot be verified."
+                )
+            else:
+                reasons.append(
+                    "Target record lacks provenance metadata; comparison is legacy-qualified "
+                    "and full reproducibility cannot be verified."
+                )
+        elif not incompatible and base_prov is not None and target_prov is not None:
+            # 1. Provenance schema version
+            if base_prov.provenance_schema_version != target_prov.provenance_schema_version:
+                if cls._major_version(base_prov.provenance_schema_version) != cls._major_version(
+                    target_prov.provenance_schema_version
+                ):
+                    incompatible = True
+                    reasons.append(
+                        f"Incompatible provenance schema major versions "
+                        f"({base_prov.provenance_schema_version} vs {target_prov.provenance_schema_version})."
+                    )
+                else:
+                    informational.append(
+                        f"Provenance schema version differs within major version "
+                        f"({base_prov.provenance_schema_version} -> {target_prov.provenance_schema_version})."
+                    )
+
+            # 2. Metrics schema version
+            if base_prov.metrics_schema_version != target_prov.metrics_schema_version:
+                if cls._major_version(base_prov.metrics_schema_version) != cls._major_version(
+                    target_prov.metrics_schema_version
+                ):
+                    incompatible = True
+                    reasons.append(
+                        f"Incompatible metrics schema major versions "
+                        f"({base_prov.metrics_schema_version} vs {target_prov.metrics_schema_version})."
+                    )
+                else:
+                    qualified = True
+                    affected.update(METRICS_SCHEMA_GROUPS)
+                    reasons.append(
+                        f"Metrics schema version differs within major version "
+                        f"({base_prov.metrics_schema_version} -> {target_prov.metrics_schema_version}); "
+                        "scope and project metrics are qualified."
+                    )
+
+            # 3. Cost-model revision (never invalidates structural metrics on its own)
+            if base_prov.cost_model_revision != target_prov.cost_model_revision:
+                qualified = True
+                affected.update(COST_DEPENDENT_GROUPS)
+                if cls._major_version(base_prov.cost_model_revision) != cls._major_version(
+                    target_prov.cost_model_revision
+                ):
+                    unavailable.update(COST_DEPENDENT_GROUPS)
+                    reasons.append(
+                        f"Cost-model major revision differs "
+                        f"({base_prov.cost_model_revision} -> {target_prov.cost_model_revision}); "
+                        "cost-dependent metrics are marked unavailable while structural metrics remain comparable."
+                    )
+                else:
+                    reasons.append(
+                        f"Cost-model revision differs "
+                        f"({base_prov.cost_model_revision} -> {target_prov.cost_model_revision}); "
+                        "cost-dependent complexity and unresolved inventories are qualified while "
+                        "structural metrics remain comparable."
+                    )
+
+            # 4. Analyzer version
+            if base_prov.analyzer_version != target_prov.analyzer_version:
+                qualified = True
+                affected.update(ALL_METRIC_GROUPS)
+                reasons.append(
+                    f"Analyzer version differs ({base_prov.analyzer_version} -> {target_prov.analyzer_version}); "
+                    "analyzer heuristics or bugfixes may affect compared results."
+                )
+
+            # 5. Target Python syntax version
+            if base_prov.target_python_syntax_version != target_prov.target_python_syntax_version:
+                qualified = True
+                affected.update(ALL_METRIC_GROUPS)
+                reasons.append(
+                    f"Target Python syntax version differs "
+                    f"({base_prov.target_python_syntax_version} -> {target_prov.target_python_syntax_version}); "
+                    "syntax parsing and version-specific semantics may affect compared results."
+                )
+            elif base_prov.target_python_syntax_explicit != target_prov.target_python_syntax_explicit:
+                informational.append(
+                    "Target Python syntax version matches "
+                    f"({base_prov.target_python_syntax_version}), though explicitness differs "
+                    f"({base_prov.target_python_syntax_explicit} vs {target_prov.target_python_syntax_explicit})."
+                )
+
+            # 6. Runtime Python version & implementation (informational when target syntax & analyzer match)
+            # TODO(issue-214): Revisit runtime compatibility before introducing an explicit target
+            # Python syntax selector, since SafeASTParser and FunctionIndex currently inspect the
+            # active backend runtime AST/sys.version_info.
+            if base_prov.backend_python_version != target_prov.backend_python_version:
+                informational.append(
+                    f"Backend Python runtime version differs "
+                    f"({base_prov.backend_python_version} -> {target_prov.backend_python_version})."
+                )
+            if base_prov.backend_python_implementation != target_prov.backend_python_implementation:
+                informational.append(
+                    f"Backend Python implementation differs "
+                    f"({base_prov.backend_python_implementation} -> {target_prov.backend_python_implementation})."
+                )
+            if base_prov.analyzer_build_id != target_prov.analyzer_build_id:
+                informational.append(
+                    f"Analyzer build ID differs "
+                    f"({base_prov.analyzer_build_id or 'none'} -> {target_prov.analyzer_build_id or 'none'})."
+                )
+
+        if incompatible:
+            status = "INCOMPATIBLE"
+            effective_schema_compatible = False
+            comparable_groups: List[MetricGroupName] = []
+            affected_groups: List[MetricGroupName] = list(ALL_METRIC_GROUPS)
+            unavailable_groups: List[MetricGroupName] = list(ALL_METRIC_GROUPS)
+        elif legacy_qualified:
+            status = "LEGACY_QUALIFIED"
+            effective_schema_compatible = True
+            comparable_groups = []
+            affected_groups = list(ALL_METRIC_GROUPS)
+            unavailable_groups = []
+        elif qualified:
+            status = "QUALIFIED"
+            effective_schema_compatible = True
+            comparable_groups = [g for g in ALL_METRIC_GROUPS if g not in affected]
+            affected_groups = [g for g in ALL_METRIC_GROUPS if g in affected]
+            unavailable_groups = [g for g in ALL_METRIC_GROUPS if g in unavailable]
+        else:
+            status = "COMPARABLE"
+            effective_schema_compatible = True
+            comparable_groups = list(ALL_METRIC_GROUPS)
+            affected_groups = []
+            unavailable_groups = []
+
+        compat = ProvenanceCompatibility(
+            status=status,
+            fully_comparable=(status == "COMPARABLE"),
+            base_provenance_present=base_present,
+            target_provenance_present=target_present,
+            reasons=reasons,
+            informational_differences=informational,
+            comparable_groups=comparable_groups,
+            affected_groups=affected_groups,
+            unavailable_groups=unavailable_groups,
+        )
+        return base_prov, target_prov, compat, effective_schema_compatible
 
     @classmethod
     def _diff_metric(
