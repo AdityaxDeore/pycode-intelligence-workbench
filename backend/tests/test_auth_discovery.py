@@ -249,6 +249,114 @@ def test_discovery_issuer_mismatch_is_rejected(monkeypatch):
         load_auth_config()
 
 
+# ---------------------------------------------------------------------------
+# The discovery issuer is mandatory and compared exactly
+# ---------------------------------------------------------------------------
+
+
+def test_discovery_issuer_is_required(monkeypatch):
+    """A discovery document without an ``issuer`` field must fail closed."""
+
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(monkeypatch, {"jwks_uri": DISCOVERED_JWKS_URI})
+
+    with pytest.raises(AuthConfigurationError):
+        load_auth_config()
+
+
+@pytest.mark.parametrize(
+    "documented_issuer",
+    [None, 12345, 12.5, True, [], {}, [TEST_ISSUER], {"issuer": TEST_ISSUER}],
+)
+def test_discovery_issuer_must_be_a_string(monkeypatch, documented_issuer):
+    """A non-string ``issuer`` cannot be verified and must fail closed."""
+
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(
+        monkeypatch,
+        {"issuer": documented_issuer, "jwks_uri": DISCOVERED_JWKS_URI},
+    )
+
+    with pytest.raises(AuthConfigurationError):
+        load_auth_config()
+
+
+@pytest.mark.parametrize("documented_issuer", ["", "   ", "\t\n"])
+def test_discovery_issuer_must_not_be_empty(monkeypatch, documented_issuer):
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(
+        monkeypatch,
+        {"issuer": documented_issuer, "jwks_uri": DISCOVERED_JWKS_URI},
+    )
+
+    with pytest.raises(AuthConfigurationError):
+        load_auth_config()
+
+
+def test_configured_issuer_with_trailing_slash_must_match_exactly(monkeypatch):
+    """``issuer/`` and ``issuer`` are different identifiers, not equivalents."""
+
+    _use_oidc_settings(monkeypatch, OIDC_ISSUER=f"{TEST_ISSUER}/")
+    _mock_discovery(
+        monkeypatch,
+        {"issuer": TEST_ISSUER, "jwks_uri": DISCOVERED_JWKS_URI},
+    )
+
+    with pytest.raises(AuthConfigurationError):
+        load_auth_config()
+
+
+def test_documented_issuer_with_trailing_slash_must_match_exactly(monkeypatch):
+    """The reverse direction is also rejected, not normalised."""
+
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(
+        monkeypatch,
+        {"issuer": f"{TEST_ISSUER}/", "jwks_uri": DISCOVERED_JWKS_URI},
+    )
+
+    with pytest.raises(AuthConfigurationError):
+        load_auth_config()
+
+
+def test_exact_issuer_match_is_accepted(monkeypatch):
+    """The exact match still resolves the advertised ``jwks_uri``."""
+
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(monkeypatch, _discovery_document(issuer=TEST_ISSUER))
+
+    config = load_auth_config()
+
+    assert config.issuer == TEST_ISSUER
+    assert config.jwks_url == DISCOVERED_JWKS_URI
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"jwks_uri": DISCOVERED_JWKS_URI},
+        {"issuer": None, "jwks_uri": DISCOVERED_JWKS_URI},
+        {"issuer": "", "jwks_uri": DISCOVERED_JWKS_URI},
+        {"issuer": TEST_ISSUER + "/", "jwks_uri": DISCOVERED_JWKS_URI},
+    ],
+)
+def test_rejected_discovery_document_cannot_authenticate_user(
+    client: TestClient, monkeypatch, document
+):
+    """A discovery document with an unusable issuer yields 503, never identity."""
+
+    _use_oidc_settings(monkeypatch)
+    _mock_discovery(monkeypatch, document)
+
+    response = client.get("/api/history", headers=bearer(make_token(sub="user-a")))
+
+    assert response.status_code == 503
+    assert (
+        response.json()["detail"]
+        == "Authentication is not configured for this deployment."
+    )
+
+
 @pytest.mark.parametrize("status_code", [400, 401, 404, 500, 503])
 def test_discovery_http_error_is_rejected(monkeypatch, status_code):
     _use_oidc_settings(monkeypatch)

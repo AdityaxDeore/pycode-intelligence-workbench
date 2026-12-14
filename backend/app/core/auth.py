@@ -238,6 +238,33 @@ def _fetch_discovery_document(url: str) -> Any:
     return document
 
 
+def _validate_discovery_issuer(document: Mapping[str, Any], issuer: str) -> None:
+    """Require the document's ``issuer`` to be the configured issuer, exactly.
+
+    OIDC Discovery 1.0 section 4.3 states that the ``issuer`` value returned must
+    be identical to the issuer used to build the discovery URL. A missing or
+    differently typed value cannot be verified, so it fails closed. Trailing
+    slashes are not normalised: ``https://a.example`` and ``https://a.example/``
+    are different issuer identifiers and must not be treated as equivalent.
+    """
+
+    if "issuer" not in document:
+        raise AuthConfigurationError(
+            "OIDC discovery document does not declare an issuer."
+        )
+
+    documented_issuer = document["issuer"]
+    if not isinstance(documented_issuer, str) or not documented_issuer.strip():
+        raise AuthConfigurationError(
+            "OIDC discovery document issuer is not a valid string."
+        )
+
+    if documented_issuer != issuer:
+        raise AuthConfigurationError(
+            "OIDC discovery document issuer does not match OIDC_ISSUER."
+        )
+
+
 def _discover_jwks_uri(issuer: str) -> str:
     """Resolve the issuer's ``jwks_uri`` through OIDC discovery, with caching."""
 
@@ -247,15 +274,7 @@ def _discover_jwks_uri(issuer: str) -> str:
         return cached
 
     document = _fetch_discovery_document(_discovery_url(issuer))
-
-    documented_issuer = document.get("issuer")
-    if documented_issuer is not None and (
-        not isinstance(documented_issuer, str)
-        or documented_issuer.rstrip("/") != issuer.rstrip("/")
-    ):
-        raise AuthConfigurationError(
-            "OIDC discovery document issuer does not match OIDC_ISSUER."
-        )
+    _validate_discovery_issuer(document, issuer)
 
     jwks_uri = _validate_jwks_uri(document.get("jwks_uri"))
 
