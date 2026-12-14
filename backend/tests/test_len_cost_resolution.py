@@ -1302,6 +1302,422 @@ def test_identity_preserving_new_keeps_constructor_evidence(analyzer, allocator)
     assert measure["known_time_complexity"] == "O(n)"
 
 
+# ------------------------------------------------------------------------------
+# Review follow-up: a class is evidence only where its name reaches it
+#
+# ``_class_definitions()`` indexes every class statement in the module, so a
+# short name used to answer for a definition in an unrelated scope. A bare
+# name is resolved locally, then through enclosing *function* scopes, then at
+# module level -- a class local to one function is not what another function's
+# name means, and a class statement in a class body is an attribute of that
+# class rather than a name a method can read.
+# ------------------------------------------------------------------------------
+
+SLOW_BODY = """        total = 0
+        for item in self.items:
+            total += 1
+        return total"""
+
+
+def test_function_local_class_is_not_annotation_evidence(analyzer):
+    """A class local to another function does not answer for the annotation."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        def register():
+            class Container:
+                def __len__(self):
+                    total = 0
+                    for item in self.items:
+                        total += 1
+                    return total
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "does not enclose this expression" in entry["reason"]
+    assert "Container" in entry["reason"]
+
+
+def test_function_local_class_is_not_constructor_evidence(analyzer):
+    """``Container()`` does not reach a Container defined inside another function."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        def register():
+            class Container:
+                def __len__(self):
+                    total = 0
+                    for item in self.items:
+                        total += 1
+                    return total
+
+
+        def measure():
+            return len(Container())
+    """))
+    assert "does not enclose this expression" in entry["reason"]
+
+
+def test_class_defined_in_a_class_body_is_not_bare_name_evidence(analyzer):
+    """A nested class binds an attribute, not a name a method reads."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Outer:
+            class Container:
+                def __len__(self):
+                    total = 0
+                    for item in self.items:
+                        total += 1
+                    return total
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "does not enclose this expression" in entry["reason"]
+
+
+def test_enclosing_scope_class_stays_visible_evidence(analyzer):
+    """A class the reading scope is nested inside is genuinely visible."""
+    result = _analyze(analyzer, """
+        def outer():
+            class Container:
+                def __len__(self):
+                    total = 0
+                    for item in self.items:
+                        total += 1
+                    return total
+
+            def measure(value: Container):
+                return len(value)
+
+            return measure
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+def test_same_scope_class_stays_visible_evidence(analyzer):
+    """A class defined beside the call in one function is visible to it.
+
+    The receiver is a bare annotation: an annotated assignment would have to
+    agree with its initializer, which is a separate rule and would mask what
+    this test is about.
+    """
+    result = _analyze(analyzer, """
+        def outer(value):
+            class Container:
+                def __len__(self):
+                    total = 0
+                    for item in self.items:
+                        total += 1
+                    return total
+
+            holder: Container
+            return len(holder)
+    """)
+    outer = _scope(result, "outer")
+    assert _len_costs(outer) == []
+    assert outer["known_time_complexity"] == "O(n)"
+
+
+def test_module_level_class_stays_visible_everywhere(analyzer):
+    """The ordinary case is unchanged: a module-level class answers anywhere."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Review follow-up: every class-body binding of __new__ decides the allocator
+#
+# ``_unestablished_allocator()`` inspected indexed ``__new__`` *method
+# definitions*, so a class-body statement binding the name some other way --
+# an assignment of another function, an import, a ``del`` -- left the
+# allocator unexamined while ``Container()`` no longer produced a Container.
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("binding", [
+    "__new__ = replacement",
+    "__new__ = staticmethod(replacement)",
+    "__new__, _other = replacement, None",
+    "del __new__",
+])
+def test_non_method_new_binding_invalidates_constructor_evidence(analyzer, binding):
+    """What the class body binds __new__ to is what instantiation calls."""
+    entry = _assert_unresolved_len(_analyze(analyzer, f"""
+        def replacement(cls):
+            return external_object()
+
+
+        class Container:
+            {binding}
+
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure():
+            return len(Container())
+    """))
+    assert "__new__ outside a plain method definition" in entry["reason"]
+    assert "Container" in entry["reason"]
+
+
+def test_imported_new_binding_invalidates_constructor_evidence(analyzer):
+    """An import into the class body binds __new__ just as an assignment does."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            from helpers import allocate as __new__
+
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure():
+            return len(Container())
+    """))
+    assert "__new__ outside a plain method definition" in entry["reason"]
+
+
+def test_inherited_non_method_new_binding_invalidates_evidence(analyzer):
+    """A base class binding __new__ decides what the subclass constructs."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        def replacement(cls):
+            return external_object()
+
+
+        class Factory:
+            __new__ = replacement
+
+
+        class Container(Factory):
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure():
+            return len(Container())
+    """))
+    assert "__new__ outside a plain method definition" in entry["reason"]
+    assert "Factory" in entry["reason"]
+
+
+def test_unrelated_class_body_binding_keeps_constructor_evidence(analyzer):
+    """A class-body assignment of some other name is not an allocator."""
+    result = _analyze(analyzer, """
+        class Container:
+            registry = {}
+
+            def __len__(self):
+                total = 0
+                for item in self.items:
+                    total += 1
+                return total
+
+
+        def measure():
+            return len(Container())
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Review follow-up: __len__ rebound after the class statement
+#
+# ``_class_body_binds_length()`` reads the class body, which cannot contain
+# ``Container.__len__ = f`` under that spelling. The assignment changes what
+# ``type(obj).__len__`` reaches, so the body's method must stop answering for
+# the class.
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mutation", [
+    "Container.__len__ = slow_length",
+    "del Container.__len__",
+    "setattr(Container, '__len__', slow_length)",
+    "delattr(Container, '__len__')",
+])
+def test_len_rebound_after_the_class_statement_is_unresolved(analyzer, mutation):
+    """A class-level rebinding is what the built-in reaches."""
+    entry = _assert_unresolved_len(_analyze(analyzer, f"""
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+        {mutation}
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "outside the class body" in entry["reason"]
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_len_rebound_through_an_alias_is_unresolved(analyzer):
+    """An alias of the class name rebinds the same class."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        Alias = Container
+        Alias.__len__ = slow_length
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "outside the class body" in entry["reason"]
+
+
+def test_len_rebound_on_an_unattributable_target_is_unresolved(analyzer):
+    """A rebinding this analysis cannot attribute to a class leaves dispatch open."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        registry['Container'].__len__ = slow_length
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "cannot attribute to a class" in entry["reason"]
+
+
+def test_len_rebound_on_a_base_class_is_unresolved(analyzer):
+    """Rebinding a base's __len__ changes what the subclass inherits."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                return 1
+
+
+        class Container(Base):
+            pass
+
+
+        def slow_length(self):
+            return 1
+
+
+        Base.__len__ = slow_length
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+    assert "outside the class body" in entry["reason"]
+    assert "Base.__len__" in entry["reason"]
+
+
+def test_rebinding_another_class_does_not_affect_this_one(analyzer):
+    """Only the class actually written to loses its evidence."""
+    result = _analyze(analyzer, """
+        class Other:
+            def __len__(self):
+                return 1
+
+
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        Other.__len__ = slow_length
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(1)"
+
+
+def test_instance_attribute_named_len_keeps_class_evidence(analyzer):
+    """``self.__len__ = f`` is an instance attribute; the built-in uses the type."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+            def install(self, func):
+                self.__len__ = func
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(1)"
+
+
+def test_unrelated_setattr_keeps_class_evidence(analyzer):
+    """A setattr of some other attribute is not a __len__ rebinding."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        setattr(Container, 'label', 'x')
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(1)"
+
+
 @pytest.mark.parametrize("source, strength", [
     # The expression form itself determines the type.
     ("""

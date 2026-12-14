@@ -94,6 +94,10 @@ SIZED_BUILTIN_TYPES: Set[str] = {
 # ``len()`` call site and guarantees termination on cyclic source.
 _MAX_RECEIVER_DEPTH = 4
 
+# How many lexical scopes the class-visibility walk climbs before giving up.
+# Bounds the work per resolution and terminates on any shape of nesting.
+_MAX_SCOPE_DEPTH = 64
+
 # Names whose presence means a binding could be introduced without a visible
 # binding statement, so the recorded name origins are no longer exhaustive.
 _NAMESPACE_OPAQUE_NAMES: Set[str] = {
@@ -435,6 +439,8 @@ class CostComposer:
         self._namespace_opaque: Optional[bool] = None
         self._module_binds_len: Optional[bool] = None
         self._module_uncertain: Optional[bool] = None
+        self._scope_parent_cache: Optional[Dict[int, ast.AST]] = None
+        self._length_mutation_cache: Optional[Tuple[Set[str], bool]] = None
         # Costs of __len__ methods composed outside the call-graph order, plus
         # the guard that keeps that composition from re-entering itself.
         self._length_method_costs: Dict[str, Optional[FunctionCost]] = {}
@@ -1426,6 +1432,70 @@ class CostComposer:
             self._class_defs_cache = definitions
         return self._class_defs_cache
 
+    def _scope_parents(self) -> Dict[int, ast.AST]:
+        """Each node mapped to the scope statement that lexically contains it.
+
+        A scope here is the module, a ``def``/``async def``, a ``lambda`` or a
+        ``class`` body -- the constructs Python resolves names against. A
+        ``def``/``class`` statement itself belongs to the scope it is written
+        in, not to the one it opens, so the map answers "where is this class
+        defined" as well as "which scopes enclose this call". Built once from
+        the immutable module AST, iteratively so that deeply nested sources
+        cannot exhaust the interpreter stack.
+        """
+        if self._scope_parent_cache is None:
+            parents: Dict[int, ast.AST] = {}
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if isinstance(module_node, ast.Module):
+                stack: List[Tuple[ast.AST, ast.AST]] = [(module_node, module_node)]
+                while stack:
+                    node, scope = stack.pop()
+                    for child in ast.iter_child_nodes(node):
+                        parents[id(child)] = scope
+                        if isinstance(
+                            child,
+                            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+                        ):
+                            stack.append((child, child))
+                        else:
+                            stack.append((child, scope))
+            self._scope_parent_cache = parents
+        return self._scope_parent_cache
+
+    def _class_is_visible_from(
+        self, class_def: ast.ClassDef, from_node: Optional[ast.AST]
+    ) -> bool:
+        """Whether ``class_def``'s name resolves to it at ``from_node``.
+
+        A bare name is looked up in the local scope, then the enclosing
+        *function* scopes, then the module -- so a class defined at module
+        level is visible everywhere, and one defined inside a function is
+        visible only within that function and the scopes nested in it. A class
+        statement in a *class* body binds an attribute of that class and is
+        never reached by a bare name from a method, so it is not accepted as
+        evidence. ``from_node`` of ``None`` means the caller is asking about a
+        context that is not a lexical position (a base-class list resolved for
+        its own class), and no narrowing is applied.
+        """
+        if from_node is None:
+            return True
+        parents = self._scope_parents()
+        defining = parents.get(id(class_def))
+        if defining is None or isinstance(defining, ast.Module):
+            # Either module level, or a node the module walk never reached, in
+            # which case the class statement is not part of the analysed tree.
+            return defining is not None
+        if isinstance(defining, ast.ClassDef):
+            return False
+        node: Optional[ast.AST] = from_node
+        for _ in range(_MAX_SCOPE_DEPTH):
+            if node is defining:
+                return True
+            if node is None:
+                return False
+            node = parents.get(id(node))
+        return False
+
     def _classes_by_name(self) -> Dict[str, List[ast.ClassDef]]:
         """Class definitions grouped by short name, ordered by definition line."""
         if self._classes_by_name_cache is None:
@@ -1649,14 +1719,21 @@ class CostComposer:
             return node.arg == name
         return name in bound_names(node)
 
-    def _unique_source_class(self, name: str) -> Tuple[Optional[ast.ClassDef], str]:
+    def _unique_source_class(
+        self, name: str, from_node: Optional[ast.AST] = None
+    ) -> Tuple[Optional[ast.ClassDef], str]:
         """The single class this source defines under ``name``, and why not when absent.
 
         A name identifies a class only when it names exactly one ``class``
-        statement, the source does not also bind the name elsewhere, and
-        creating the class does not run code this analysis cannot model
-        (custom metaclass, unverified class decorator, ``__init_subclass__``
-        hook), any of which can change what the name ends up referring to.
+        statement, that statement is lexically visible from ``from_node``, the
+        source does not also bind the name elsewhere, and creating the class
+        does not run code this analysis cannot model (custom metaclass,
+        unverified class decorator, ``__init_subclass__`` hook), any of which
+        can change what the name ends up referring to.
+
+        ``from_node`` is the expression the name was read from. Without it a
+        class defined inside an unrelated function would answer for a name
+        that, at the reading position, resolves to something else entirely.
         """
         candidates = self._classes_by_name().get(name, [])
         if not candidates:
@@ -1664,6 +1741,11 @@ class CostComposer:
         if len(candidates) > 1:
             return None, f"'{name}' names more than one class in this source"
         class_def = candidates[0]
+        if not self._class_is_visible_from(class_def, from_node):
+            return None, (
+                f"the class '{name}' is defined in a scope that does not enclose this "
+                "expression, so the name does not refer to it here"
+            )
         if self._name_is_rebound_outside(name, class_def):
             return None, (
                 f"the source binds the name '{name}' outside its class statement, so it does "
@@ -1677,30 +1759,119 @@ class CostComposer:
             )
         return class_def, f"class '{name}'"
 
-    def _class_body_binds_length(self, class_def: ast.ClassDef) -> Optional[str]:
-        """Why a class body's own ``__len__`` binding cannot be used, if it does bind one.
+    def _class_body_binds(
+        self, class_def: ast.ClassDef, name: str
+    ) -> Optional[str]:
+        """``"binds"``/``"removes"`` when the class body binds ``name`` other than by ``def``.
 
         Any class-body statement that binds the name replaces or removes what
-        the built-in would call. The binding inventory is ``bound_names`` over
-        ``iter_binding_nodes``, shared with the shadowing analysis (issue
-        #119), so assignment (plain, augmented, destructuring), assignment
-        expressions, ``for``/``with`` targets, ``except`` captures, ``match``
-        captures, imports and ``del`` are all covered. A bare annotation
-        (``__len__: int``) is excluded: at class scope it only records an
-        entry in ``__annotations__`` and binds nothing. Returns ``None`` when
-        the body contains no such binding.
+        attribute lookup on the class would reach. The binding inventory is
+        ``bound_names`` over ``iter_binding_nodes``, shared with the shadowing
+        analysis (issue #119), so assignment (plain, augmented,
+        destructuring), assignment expressions, ``for``/``with`` targets,
+        ``except`` captures, ``match`` captures, imports and ``del`` are all
+        covered. A bare annotation (``name: int``) is excluded: at class scope
+        it only records an entry in ``__annotations__`` and binds nothing.
+        ``def``/``class`` statements are not in the inventory, which is what
+        makes this a test for *non-method* bindings. Returns ``None`` when the
+        body contains no such binding.
         """
         for node in iter_binding_nodes(
             class_def.body, eager_annotations=self.index.eager_annotations
         ):
             if isinstance(node, ast.AnnAssign) and node.value is None:
                 continue
-            if "__len__" not in bound_names(node):
+            if name not in bound_names(node):
                 continue
-            verb = "removes" if isinstance(node, ast.Delete) else "binds"
+            return "removes" if isinstance(node, ast.Delete) else "binds"
+        return None
+
+    def _class_body_binds_length(self, class_def: ast.ClassDef) -> Optional[str]:
+        """Why a class body's own ``__len__`` binding cannot be used, if it does bind one."""
+        verb = self._class_body_binds(class_def, "__len__")
+        if verb is None:
+            return None
+        return (
+            f"class '{class_def.name}' {verb} __len__ outside a plain method "
+            "definition, so the object the built-in would call is not established"
+        )
+
+    def _length_attribute_mutations(self) -> Tuple[Set[str], bool]:
+        """Names whose ``__len__`` the source rebinds, and whether any rebinding is opaque.
+
+        ``Container.__len__ = f`` and ``del Container.__len__`` change what
+        ``type(obj).__len__`` reaches, and a class body cannot contain them
+        under that spelling, so they are invisible to
+        ``_class_body_binds_length``. Collected once per module.
+
+        The first element holds the names written to directly, together with
+        any name a plain assignment aliases to one of them, so
+        ``Alias = Container; Alias.__len__ = f`` is attributed to
+        ``Container``. The second is set when a rebinding cannot be attributed
+        to a name at all -- the target is a subscript, a call result or an
+        attribute path, or ``setattr``/``delattr`` is used with a computed
+        attribute -- in which case no source class can be trusted to dispatch
+        to the method its body defines.
+        """
+        if self._length_mutation_cache is None:
+            direct: Set[str] = set()
+            opaque = False
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if not isinstance(module_node, ast.Module):
+                opaque = True
+            else:
+                aliases: Dict[str, Set[str]] = {}
+                for node in ast.walk(module_node):
+                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name):
+                                aliases.setdefault(target.id, set()).add(node.value.id)
+
+                def record(target: ast.AST) -> None:
+                    nonlocal opaque
+                    if isinstance(target, ast.Name):
+                        direct.add(target.id)
+                        direct.update(aliases.get(target.id, set()))
+                    else:
+                        opaque = True
+
+                for node in ast.walk(module_node):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and node.attr == "__len__"
+                        and isinstance(node.ctx, (ast.Store, ast.Del))
+                    ):
+                        record(node.value)
+                    elif (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in ("setattr", "delattr")
+                        and len(node.args) >= 2
+                    ):
+                        attribute = node.args[1]
+                        if isinstance(attribute, ast.Constant) and isinstance(
+                            attribute.value, str
+                        ):
+                            if attribute.value == "__len__":
+                                record(node.args[0])
+                        else:
+                            opaque = True
+            self._length_mutation_cache = (direct, opaque)
+        return self._length_mutation_cache
+
+    def _length_mutated_outside_body(self, class_def: ast.ClassDef) -> Optional[str]:
+        """Why a class-level ``__len__`` rebinding outside the body leaves dispatch unresolved."""
+        direct, opaque = self._length_attribute_mutations()
+        if opaque:
             return (
-                f"class '{class_def.name}' {verb} __len__ outside a plain method "
-                "definition, so the object the built-in would call is not established"
+                "the source rebinds a __len__ attribute through an expression this analysis "
+                f"cannot attribute to a class, so the method len() reaches on '{class_def.name}' "
+                "is not established"
+            )
+        if class_def.name in direct:
+            return (
+                f"the source rebinds '{class_def.name}.__len__' outside the class body, so the "
+                "method len() reaches is not the one its body defines"
             )
         return None
 
@@ -1728,6 +1899,12 @@ class CostComposer:
         rebinding = self._class_body_binds_length(class_def)
         if rebinding is not None:
             return None, rebinding, True
+
+        mutated = self._length_mutated_outside_body(class_def)
+        if mutated is not None:
+            # A rebinding after the class statement is what the built-in
+            # reaches, so an inherited method must not stand in for it either.
+            return None, mutated, True
 
         methods = self._declared_length_methods().get(class_def.lineno, [])
         if not methods:
@@ -1801,7 +1978,7 @@ class CostComposer:
                     f"a base class of '{class_def.name}' is not a plain name, so its "
                     "__len__ cannot be resolved statically"
                 ), True
-            base_class, base_reason = self._unique_source_class(base.id)
+            base_class, base_reason = self._unique_source_class(base.id, class_def)
             if base_class is None:
                 return None, (
                     f"an inherited __len__ cannot be ruled out for '{class_def.name}': "
@@ -1885,7 +2062,7 @@ class CostComposer:
                 continue
             if isinstance(ancestor, str) and base.id == ancestor:
                 return True
-            base_class, _ = self._unique_source_class(base.id)
+            base_class, _ = self._unique_source_class(base.id, class_def)
             if base_class is None:
                 continue
             if base_class is ancestor or self._derives_from(
@@ -1979,10 +2156,19 @@ class CostComposer:
         return False
 
     def _class_receiver(
-        self, name: str, basis: str, *, assumed: bool = False
+        self,
+        name: str,
+        basis: str,
+        *,
+        assumed: bool = False,
+        from_node: Optional[ast.AST] = None,
     ) -> LengthReceiver:
-        """Receiver evidence for a class this source defines under ``name``."""
-        class_def, reason = self._unique_source_class(name)
+        """Receiver evidence for a class this source defines under ``name``.
+
+        ``from_node`` is where the name was read, so that a class defined in a
+        scope that does not enclose it is not accepted as evidence.
+        """
+        class_def, reason = self._unique_source_class(name, from_node)
         if class_def is None:
             return LengthReceiver.unknown(reason)
         return LengthReceiver("class", class_def, basis, assumed=assumed)
@@ -2144,7 +2330,9 @@ class CostComposer:
         if name in SIZED_BUILTIN_TYPES:
             return self._named_builtin_receiver(name, f"'{name}()' constructor result")
         if self._classes_by_name().get(name):
-            receiver = self._class_receiver(name, f"'{name}(...)' constructor result")
+            receiver = self._class_receiver(
+                name, f"'{name}(...)' constructor result", from_node=call
+            )
             if receiver.kind == "class":
                 allocator = self._unestablished_allocator(receiver.detail)
                 if allocator is not None:
@@ -2179,6 +2367,17 @@ class CostComposer:
             return None
         visited.add(id(class_def))
 
+        # A class-body binding of __new__ that is not a plain method
+        # definition -- an assignment of another function, an import, a
+        # ``del`` -- is what ``cls(...)`` actually calls, and the indexed
+        # method definitions below never describe it.
+        verb = self._class_body_binds(class_def, "__new__")
+        if verb is not None:
+            return (
+                f"class '{class_def.name}' {verb} __new__ outside a plain method definition, "
+                "so what instantiating the class returns is not established"
+            )
+
         for method in self.index.name_to_funcs.get("__new__", []):
             owner = method.parent_scope_id or ""
             if not owner.startswith("class:") or not owner.endswith(f"@{class_def.lineno}"):
@@ -2193,7 +2392,7 @@ class CostComposer:
         for base in class_def.bases:
             if not isinstance(base, ast.Name):
                 continue
-            base_class, _ = self._unique_source_class(base.id)
+            base_class, _ = self._unique_source_class(base.id, class_def)
             if base_class is None:
                 continue
             inherited = self._unestablished_allocator(base_class, depth + 1, visited)
@@ -2269,7 +2468,10 @@ class CostComposer:
                 )
             if self._classes_by_name().get(annotation.id):
                 receiver = self._class_receiver(
-                    annotation.id, "parameter annotation", assumed=True
+                    annotation.id,
+                    "parameter annotation",
+                    assumed=True,
+                    from_node=annotation,
                 )
                 if receiver.kind == "class" and self._subclass_binds_length(receiver.detail):
                     return LengthReceiver.unknown(
