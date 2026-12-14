@@ -2244,7 +2244,7 @@ def with_inside_try_except(cm, flag):
         # 3. Multi-level nested try/finally chains cleanups in order before dispatching to outer handler
         nested_fin = cfgs["nested_try_finally_caught_by_outer@18"]
         rb_nf = next(b for b in nested_fin.nodes.values() if b.block_type == "raise_block")
-        fin_blocks = [b for b in nested_fin.nodes.values() if b.label == "Finally (except_dispatch (AssertionError))"]
+        fin_blocks = [b for b in nested_fin.nodes.values() if b.label == "Finally (except_dispatch (matched))"]
         outer_handler_nf = next(b for b in nested_fin.nodes.values() if b.block_type == "except_handler")
         assert len(fin_blocks) == 2
         fin_inner_b, fin_mid_b = fin_blocks[0], fin_blocks[1]
@@ -2258,7 +2258,7 @@ def with_inside_try_except(cm, flag):
         with_cfg = cfgs["with_inside_try_except@31"]
         rb_w = next(b for b in with_cfg.nodes.values() if b.block_type == "raise_block")
         handler_w = next(b for b in with_cfg.nodes.values() if b.block_type == "except_handler")
-        cleanup_w = next(b for b in with_cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (AssertionError))")
+        cleanup_w = next(b for b in with_cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (matched))")
         assert any(e.source == rb_w.block_id and e.target == cleanup_w.block_id and e.edge_type == "with_cleanup" for e in with_cfg.edges)
         assert any(e.source == cleanup_w.block_id and e.target == handler_w.block_id and e.edge_type == "except_dispatch" for e in with_cfg.edges)
         assert not any(e.source == rb_w.block_id and e.target == handler_w.block_id for e in with_cfg.edges)
@@ -2350,7 +2350,7 @@ def validate(flag):
             e.source == rb.block_id
             and e.target == second_handler.block_id
             and e.edge_type == "except_dispatch"
-            and e.label == "except_dispatch (AssertionError)"
+            and e.label == "except_dispatch (candidate)"
             for e in cfg.edges
         )
         assert not any(e.source == rb.block_id and e.target == cfg.exit_id for e in cfg.edges)
@@ -2506,6 +2506,7 @@ def validate(flag):
         rb_u = next(b for b in cfg_unbound.nodes.values() if b.block_type == "raise_block")
         assert any(e.source == rb_u.block_id and e.target == cfg_unbound.exit_id and e.edge_type == "raise" for e in cfg_unbound.edges)
 
+        # Verified unshadowed `import builtins` resolves `builtins.AssertionError` cleanly without escaping.
         real_builtins = """
 import builtins
 
@@ -2519,8 +2520,49 @@ def validate(flag):
         cfg_real = CFGBuilder.build_all(ast.parse(real_builtins))["validate@4"]
         rb_real = next(b for b in cfg_real.nodes.values() if b.block_type == "raise_block")
         h_real = next(b for b in cfg_real.nodes.values() if b.label == "except builtins.AssertionError")
-        assert any(e.source == rb_real.block_id and e.target == h_real.block_id and e.edge_type == "except_dispatch" for e in cfg_real.edges)
+        assert any(
+            e.source == rb_real.block_id
+            and e.target == h_real.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (matched)"
+            for e in cfg_real.edges
+        )
         assert not any(e.source == rb_real.block_id and e.target == cfg_real.exit_id for e in cfg_real.edges)
+
+        # Conditional import or setattr mutation on builtins remains conservative.
+        conditional_and_setattr = """
+if maybe():
+    import builtins
+
+def cond_imp(flag):
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+
+def setattr_mutated(flag):
+    import builtins
+    setattr(builtins, "AssertionError", ValueError)
+    try:
+        assert flag
+    except builtins.AssertionError:
+        return False
+    return True
+"""
+        cfgs_cs = CFGBuilder.build_all(ast.parse(conditional_and_setattr))
+        for name in ("cond_imp@5", "setattr_mutated@12"):
+            c_cs = cfgs_cs[name]
+            rb_cs = next(b for b in c_cs.nodes.values() if b.block_type == "raise_block")
+            h_cs = next(b for b in c_cs.nodes.values() if b.label == "except builtins.AssertionError")
+            assert any(
+                e.source == rb_cs.block_id
+                and e.target == h_cs.block_id
+                and e.edge_type == "except_dispatch"
+                and e.label == "except_dispatch (candidate)"
+                for e in c_cs.edges
+            )
+            assert any(e.source == rb_cs.block_id and e.target == c_cs.exit_id and e.edge_type == "raise" for e in c_cs.edges)
 
     def test_assert_wildcard_import_and_class_legb_scoping(self):
         wildcard_code = """

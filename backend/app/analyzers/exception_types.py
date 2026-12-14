@@ -21,6 +21,10 @@ _SIMPLE_CONSTRUCTORS = {
 }
 
 
+_BUILTINS_MODULE = object()
+_BUILTINS_ATTR = object()
+
+
 class _Scope(ast.NodeVisitor):
     def __init__(self, node, parent, index):
         self.parent = parent
@@ -78,10 +82,21 @@ class _Scope(ast.NodeVisitor):
         for alias in node.names:
             if alias.name == "*":
                 self.star_import = True
+            elif alias.name == "builtins":
+                marker = (_BUILTINS_MODULE, node) if node in self.direct else None
+                self.bindings[alias.asname or "builtins"].append(marker)
             else:
                 self.bindings[alias.asname or alias.name.split(".")[0]].append(None)
 
-    visit_ImportFrom = visit_Import
+    def visit_ImportFrom(self, node):
+        for alias in node.names:
+            if alias.name == "*":
+                self.star_import = True
+            elif node.level == 0 and node.module == "builtins":
+                marker = (_BUILTINS_ATTR, node, alias.name) if node in self.direct else None
+                self.bindings[alias.asname or alias.name].append(marker)
+            else:
+                self.bindings[alias.asname or alias.name].append(None)
 
     def visit_ExceptHandler(self, node):
         if node.name:
@@ -111,10 +126,73 @@ class ExceptionTypes:
             if isinstance(node, (ast.Global, ast.Nonlocal))
             for name in node.names
         }
+        self.mutated_builtins = self._collect_mutated_builtins(tree)
         _Scope(tree, None, self)
+
+    @staticmethod
+    def _collect_mutated_builtins(tree):
+        builtins_aliases = {"builtins"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "builtins":
+                        builtins_aliases.add(alias.asname or "builtins")
+
+        mutated = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and isinstance(node.value, ast.Name)
+                and node.value.id in builtins_aliases
+            ):
+                mutated.add(node.attr)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("setattr", "delattr")
+                and node.args
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in builtins_aliases
+            ):
+                attr_arg = node.args[1] if len(node.args) > 1 else None
+                if isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str):
+                    mutated.add(attr_arg.value)
+                else:
+                    mutated.add("*")
+        return mutated
+
+    def _resolve_builtin_class(self, name):
+        if "*" in self.mutated_builtins or name in self.mutated_builtins:
+            return None
+        cls = _BUILTINS.get(name)
+        if cls is None:
+            return None
+        return tuple(base for base in cls.__mro__ if issubclass(base, BaseException)), cls.__name__ in _SIMPLE_CONSTRUCTORS
 
     def resolve(self, expression, scope, lineno):
         """Return (ancestor identities, simple constructor) or None."""
+        if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
+            mod_name = expression.value.id
+            if mod_name in self.externally_bound:
+                return None
+            verified = False
+            curr = scope
+            while curr is not None:
+                if curr.star_import:
+                    return None
+                if mod_name in curr.bindings:
+                    bindings = curr.bindings[mod_name]
+                    if len(bindings) == 1 and isinstance(bindings[0], tuple) and bindings[0][0] is _BUILTINS_MODULE:
+                        imp_node = bindings[0][1]
+                        if imp_node.lineno < lineno:
+                            verified = True
+                    break
+                curr = curr.parent
+            if not verified:
+                return None
+            return self._resolve_builtin_class(expression.attr)
+
         if not isinstance(expression, ast.Name) or expression.id in self.externally_bound:
             return None
         name = expression.id
@@ -125,7 +203,15 @@ class ExceptionTypes:
                 bindings = scope.bindings[name]
                 if len(bindings) != 1 or bindings[0] is None:
                     return None
-                node = bindings[0]
+                binding = bindings[0]
+                if isinstance(binding, tuple):
+                    if binding[0] is _BUILTINS_ATTR:
+                        _, imp_node, attr_name = binding
+                        if imp_node.lineno >= lineno:
+                            return None
+                        return self._resolve_builtin_class(attr_name)
+                    return None
+                node = binding
                 if node.lineno >= lineno or node.decorator_list or node.keywords or len(node.bases) != 1:
                     return None
                 base = self.resolve(node.bases[0], scope, node.lineno)
@@ -139,7 +225,4 @@ class ExceptionTypes:
                 return (node, *base[0]), base[1]
             scope = scope.parent
 
-        cls = _BUILTINS.get(name)
-        if cls is None:
-            return None
-        return tuple(base for base in cls.__mro__ if issubclass(base, BaseException)), cls.__name__ in _SIMPLE_CONSTRUCTORS
+        return self._resolve_builtin_class(name)
