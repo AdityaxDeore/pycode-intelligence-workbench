@@ -269,7 +269,7 @@ Class creation can also run code the analyzer does not model. `FunctionIndex.cla
 - a `metaclass=` other than `type` or `abc.ABCMeta`, also checked by origin;
 - an `__init_subclass__` defined in the analysed source on a directly named base class. These hooks are indexed once per file in `FunctionIndex.init_subclass_hooks`.
 
-A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, or a call that is not a known O(1) built-in) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
+A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, a call that is not a known O(1) built-in, or a `len()` whose receiver is not established as described in §7.1) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
 
 The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_scopes()`. It analyses every scope separately and merges the results, so each scope's hints are reported exactly once.
 
@@ -293,6 +293,14 @@ BUILTIN_METHOD_COST_MODEL = {
     "index": O(n), "copy": O(n), "update": O(n)
 }
 ```
+
+`len()` is the one entry not read from this table. `len(obj)` dispatches through `type(obj).__len__`, which a user-defined class can implement with input-proportional work, so the constant cost is applied only to a receiver the source establishes (issue #125). `CostComposer._resolve_length_call_cost()` resolves one of three outcomes:
+
+- a receiver established as a built-in sized type (`list`, `tuple`, `dict`, `set`, `frozenset`, `str`, `bytes`, `bytearray`) — by expression form, by a parameter annotation, or because every binding the name has in its scope agrees — keeps the O(1) model;
+- a receiver identified as a class this source defines contributes that class's own composed `__len__` cost, followed through `type(obj).__len__` only (a plain `def` in the class body, inherited through source-defined bases);
+- any other receiver, a `len` the source may have rebound, and a `.len()` attribute call are reported through the usual unresolved-cost convention: the proven contribution stays in `known_time_complexity`, the total becomes `Unknown`, and the scope is `PARTIAL`.
+
+The same resolution applies inside a deferred lambda body (§7, above). A lambda body is its own scope, so a name the lambda binds is resolved there rather than in the enclosing scope: its `*args`/`**kwargs` start out as a fresh tuple and dict, while any other parameter carries no annotation (a lambda takes none) and is unproven. A `key=` callback invoked in a recognised way needs none of this — its body runs in the enclosing scope, so its `len()` is an ordinary call site.
 
 ### 7.2 Diagnosed Performance Pitfalls
 
