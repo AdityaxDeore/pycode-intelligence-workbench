@@ -1,6 +1,8 @@
+import ast
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
 
 
@@ -694,6 +696,209 @@ def f(n):
     assert res2.time_complexity == "O(log n)"
 
 
+# ========================================================
+# LEXICAL SCOPE BOUNDARIES IN RECURSION ANALYZER (ISSUE #115)
+# ========================================================
+
+ISSUE_115_REPRO_SOURCE = """
+def outer(n):
+    def dormant_callback():
+        return outer(n - 1)
+    return 1
+"""
+
+
+def test_dormant_nested_callback_does_not_make_outer_recursive(analyzer, parser):
+    """Unused nested function calling outer must not mark outer recursive."""
+    tree, err = parser.parse_code(ISSUE_115_REPRO_SOURCE)
+    assert err is None
+
+    assert RecursionAnalyzer().analyze(tree) == []
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+    assert res.space_complexity == "O(1)"
+    assert res.recurrence.present is False
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["outer"]["is_recursive"] is False
+    assert fa["outer"]["time_complexity"] == "O(1)"
+    assert fa["dormant_callback"]["is_recursive"] is False
+    assert fa["dormant_callback"]["time_complexity"] == "O(1)"
+
+
+def test_nested_recursive_function_isolated_from_outer_unless_called(analyzer, parser):
+    """Nested function's own recursion stays isolated and reaches outer only via resolved calls."""
+    unused_inner = """
+def outer(n):
+    def inner(k):
+        if k <= 0:
+            return 0
+        return inner(k - 1) + inner(k - 1)
+    return 1
+"""
+    tree1, err1 = parser.parse_code(unused_inner)
+    assert err1 is None
+    rels1 = RecursionAnalyzer().analyze(tree1)
+    assert len(rels1) == 1
+    assert rels1[0].func_name == "inner"
+    assert rels1[0].branching_factor == 2
+
+    res1 = analyzer.analyze(tree1)
+    fa1 = {f["name"]: f for f in res1.function_analyses}
+    assert fa1["outer"]["is_recursive"] is False
+    assert fa1["outer"]["time_complexity"] == "O(1)"
+    assert fa1["inner"]["is_recursive"] is True
+    assert fa1["inner"]["time_complexity"] == "O(2^k)"
+
+    called_inner = """
+def outer(n):
+    def inner(k):
+        if k <= 0:
+            return 0
+        return inner(k - 1)
+    return inner(n)
+"""
+    tree2, err2 = parser.parse_code(called_inner)
+    assert err2 is None
+    rels2 = RecursionAnalyzer().analyze(tree2)
+    assert len(rels2) == 1
+    assert rels2[0].func_name == "inner"
+
+    res2 = analyzer.analyze(tree2)
+    fa2 = {f["name"]: f for f in res2.function_analyses}
+    assert fa2["inner"]["is_recursive"] is True
+    assert fa2["inner"]["time_complexity"] == "O(k)"
+    assert fa2["outer"]["is_recursive"] is False
+    assert fa2["outer"]["time_complexity"] == "O(k)"
+
+
+def test_nested_class_method_does_not_leak_recursion_to_outer(analyzer, parser):
+    """Methods inside a nested class belong to their own scopes, not the enclosing function."""
+    code = """
+def outer(n):
+    class Box:
+        @staticmethod
+        def rec(k):
+            if k <= 0:
+                return 0
+            return rec(k - 1)
+
+        def call_outer(self, k):
+            return outer(k - 1)
+    return 1
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert [r.func_name for r in rels] == ["rec"]
+
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["outer"]["is_recursive"] is False
+    assert fa["outer"]["time_complexity"] == "O(1)"
+    assert fa["rec"]["is_recursive"] is True
+    assert fa["call_outer"]["is_recursive"] is False
+
+
+def test_deferred_vs_immediate_lambda_scope_boundaries(analyzer, parser):
+    """Deferred lambdas do not trigger recursion on outer; immediately invoked lambdas do."""
+    deferred = """
+def outer(n):
+    cb = lambda k: outer(k - 1)
+    return 1
+"""
+    tree1, err1 = parser.parse_code(deferred)
+    assert err1 is None
+    assert RecursionAnalyzer().analyze(tree1) == []
+    res1 = analyzer.analyze(tree1)
+    fa1 = {f["name"]: f for f in res1.function_analyses}
+    assert fa1["outer"]["is_recursive"] is False
+    assert res1.recurrence.present is False
+
+    immediate = """
+def outer(n):
+    if n <= 0:
+        return 0
+    return (lambda k: outer(k - 1))(n)
+"""
+    tree2, err2 = parser.parse_code(immediate)
+    assert err2 is None
+    rels2 = RecursionAnalyzer().analyze(tree2)
+    assert len(rels2) == 1
+    assert rels2[0].func_name == "outer"
+    assert rels2[0].solved_complexity.big_o == "O(n)"
+
+
+def test_nested_helpers_do_not_pollute_outer_recurrence_properties(analyzer, parser):
+    """Loop, memoization, leaf-copy, and argument-halving scans ignore nested scopes."""
+    code = """
+def outer(n):
+    if n <= 0:
+        return 0
+
+    def unused_helper(x):
+        memo = {}
+        memo[x] = x
+        mid = x // 2
+        result = []
+        result.append(list(result))
+        for _ in range(x):
+            outer(x - 1)
+        return mid
+
+    cb = lambda k: outer(k - 1)
+    return outer(n - 1)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    rel = rels[0]
+    assert rel.func_name == "outer"
+    assert rel.total_call_sites == 1
+    assert rel.branching_factor == 1
+    assert rel.reduction_type == "linear_decrement"
+    assert rel.has_memoization is False
+    assert rel.retains_all_outputs is False
+    assert rel.leaf_output_work is None
+    assert rel.solved_complexity.big_o == "O(n)"
+
+
+def test_shadowed_function_name_is_not_treated_as_self_recursion(analyzer, parser):
+    """If func_name is shadowed locally inside its own scope, calling it is not self-recursion."""
+    code = """
+def outer(n):
+    def outer(k):
+        return k + 1
+    return outer(n - 1)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    assert RecursionAnalyzer().analyze(tree) == []
+    res = analyzer.analyze(tree)
+    assert res.recurrence.present is False
+    fa = [f for f in res.function_analyses if f["name"] == "outer"]
+    assert all(f["is_recursive"] is False for f in fa)
+
+
+def test_issue_115_dormant_callback_via_analyze_endpoint():
+    """Confirm POST /api/analyze does not mark outer recursive when only a dormant callback calls it."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post("/api/analyze", json={"title": "Issue 115", "code": ISSUE_115_REPRO_SOURCE})
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["time_complexity"] == "O(1)"
+    assert data["space_complexity"] == "O(1)"
+    assert data["recurrence"]["present"] is False
+    assert data["functions"] == []
+    fa = {f["name"]: f for f in data["function_analyses"]}
+    assert fa["outer"]["is_recursive"] is False
+    assert fa["outer"]["time_complexity"] == "O(1)"
 def test_memoization_decorator_provenance_verified(analyzer, parser):
     """Only functools.cache / functools.lru_cache with proven origin enable memoized
     recurrence solving; local or unimported cache-named decorators must not (issue #117).
