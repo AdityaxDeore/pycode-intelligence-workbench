@@ -3,6 +3,11 @@ import re
 from typing import Dict, Any, Optional, Tuple, Set, List
 
 
+# Categories whose growth is exactly n^p log^q n, so a product adds both
+# exponents. ``logarithmic`` belongs here with p = 0.
+_POWER_LOG_CATEGORIES = frozenset({"linear", "polynomial", "linearithmic", "logarithmic"})
+
+
 class ComplexityClass:
     """Mathematical representation of asymptotic growth classes.
 
@@ -45,12 +50,29 @@ class ComplexityClass:
         return cls("linearithmic", poly_degree=1.0, log_degree=1.0, variables=(var,))
 
     @classmethod
-    def polynomial(cls, degree: float, var: str = "n") -> "ComplexityClass":
+    def polynomial(
+        cls, degree: float, var: str = "n", *, log_degree: float = 0.0
+    ) -> "ComplexityClass":
+        """``n^degree log^log_degree n``, normalized to the narrowest category.
+
+        The ``polynomial`` category already carries ``log_degree`` through
+        rendering, ranking, dominance and multiplication; only this factory
+        discarded it. Normalizing here keeps every existing bound in the exact
+        category it had before -- ``polynomial(1)`` is still ``linear`` and
+        ``polynomial(1, log_degree=1)`` is still ``linearithmic`` -- so no
+        consumer sees a new category for a result it already handled.
+        """
+        if log_degree <= 0:
+            if degree == 0:
+                return cls.constant()
+            if degree == 1:
+                return cls.linear(var)
+            return cls("polynomial", poly_degree=degree, log_degree=0.0, variables=(var,))
         if degree == 0:
-            return cls.constant()
-        if degree == 1:
-            return cls.linear(var)
-        return cls("polynomial", poly_degree=degree, log_degree=0.0, variables=(var,))
+            return cls.logarithmic(log_degree)
+        if degree == 1 and log_degree == 1:
+            return cls.linearithmic(var)
+        return cls("polynomial", poly_degree=degree, log_degree=log_degree, variables=(var,))
 
     @classmethod
     def exponential(cls, base: float = 2.0, poly_factor: float = 0.0, *, var: str = "n") -> "ComplexityClass":
@@ -249,11 +271,25 @@ class ComplexityClass:
 
         if self.category == "polynomial":
             deg = int(self.poly_degree) if self.poly_degree.is_integer() else self.poly_degree
-            base = f"{var}²" if deg == 2 else (f"{var}³" if deg == 3 else f"{var}^{deg}")
+            log_str = ""
             if self.log_degree > 0:
-                log_str = f"log {var}" if self.log_degree == 1.0 else f"log^{int(self.log_degree)} {var}"
-                return f"{base} {log_str}"
-            return base
+                log_str = (
+                    f"log {var}"
+                    if self.log_degree == 1.0
+                    else f"log^{int(self.log_degree)} {var}"
+                )
+            if deg == 0:
+                # n^0 is 1; the logarithmic factor is the whole term.
+                return log_str or "1"
+            if deg == 1:
+                base = var
+            elif deg == 2:
+                base = f"{var}²"
+            elif deg == 3:
+                base = f"{var}³"
+            else:
+                base = f"{var}^{deg}"
+            return f"{base} {log_str}" if log_str else base
 
         if self.category == "exponential":
             b = int(self.exp_base) if self.exp_base.is_integer() else round(self.exp_base, 2)
@@ -624,15 +660,18 @@ class ComplexityClass:
                 is_tight=exponential.is_tight and polynomial.is_tight,
             )
 
-        # Linear/Polynomial * Linearithmic: O(n) * O(n log n) = O(n² log n)
-        if c1.category in ("linear", "polynomial") and c2.category == "linearithmic":
-            new_poly = c1.poly_degree + c2.poly_degree
-            new_log = c1.log_degree + c2.log_degree
-            return cls("polynomial", poly_degree=new_poly, log_degree=new_log, variables=c1.variables)
-        if c2.category in ("linear", "polynomial") and c1.category == "linearithmic":
-            new_poly = c2.poly_degree + c1.poly_degree
-            new_log = c2.log_degree + c1.log_degree
-            return cls("polynomial", poly_degree=new_poly, log_degree=new_log, variables=c2.variables)
+        # Every n^p log^q n term multiplies by adding both exponents:
+        # O(n) * O(n log n) = O(n² log n), O(log n) * O(n²) = O(n² log n),
+        # O(log n) * O(log n) = O(log² n). Handling the logarithmic category
+        # here is what keeps a logarithmic factor from being dropped when it
+        # is the whole of one operand rather than part of a polynomial one.
+        if c1.category in _POWER_LOG_CATEGORIES and c2.category in _POWER_LOG_CATEGORIES:
+            variables = c1.variables if c1.variables else c2.variables
+            return cls.polynomial(
+                c1.poly_degree + c2.poly_degree,
+                variables[0] if variables else "n",
+                log_degree=c1.log_degree + c2.log_degree,
+            )
 
         # Polynomial * Polynomial with same variable:
         if c1.category in ("linear", "polynomial") and c2.category in ("linear", "polynomial"):

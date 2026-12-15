@@ -5,6 +5,18 @@ from app.analyzers.complexity_classes import ComplexityClass
 LoopBranching = int | Literal["input_size"] | None
 
 
+# Local-work shapes the Master Theorem is stated for: f(n) = n^d log^k n.
+# Anything else (exponential, factorial, multi-variable sums, unresolved
+# costs) has no (d, k) for the case comparison to use.
+_MASTER_THEOREM_WORK_CATEGORIES = frozenset(
+    {"constant", "logarithmic", "linear", "linearithmic", "polynomial"}
+)
+
+# Largest integer local-work degree for which a == c**d is evaluated exactly.
+# Well above any degree the analyzer derives, and keeps the power bounded.
+_MAX_EXACT_DEGREE = 64
+
+
 class RecurrenceRelation:
     """Holds structural recurrence parameters, derivation steps, and solved complexities."""
 
@@ -384,24 +396,128 @@ class RecurrenceSolver:
             rel.confidence_reasons = ["Master Theorem Case 1: p = 2 dominates linear work."]
             return
 
-        # General Master Theorem evaluation
-        d = rel.local_work.poly_degree
-        if p > d:
-            rel.solved_complexity = ComplexityClass.polynomial(p, var)
-        elif abs(p - d) < 1e-6:
-            rel.solved_complexity = ComplexityClass.linearithmic(var) if p == 1 else ComplexityClass.polynomial(p, var)
-        else:
-            rel.solved_complexity = ComplexityClass.polynomial(d, var)
+        # General Master Theorem evaluation.
+        #
+        # Every case of the theorem is stated for local work of the form
+        # f(n) = n^d log^k n, and compares d with p = log_c(a). Local work the
+        # analyzer models as exponential, factorial, a multi-variable sum or an
+        # unresolved cost has no such (d, k), so the recurrence is reported
+        # unsolved rather than forced into a polynomial answer it does not have.
+        if rel.local_work.category not in _MASTER_THEOREM_WORK_CATEGORIES:
+            reason = (
+                f"Local work {rel.local_work.big_o} is not of the form n^d log^k n, so the "
+                "Master Theorem does not determine this recurrence."
+            )
+            unknown = ComplexityClass.unknown(
+                f"local work {rel.local_work.big_o} is not polynomially bounded"
+            )
+            rel.solved_complexity = rel.traversal_complexity = unknown
+            rel.is_solved = False
+            rel.confidence = "LOW"
+            rel.derivation_steps = [
+                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
+                f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}.",
+                reason,
+            ]
+            rel.confidence_reasons = [reason]
+            return
 
+        d = rel.local_work.poly_degree
+        k = rel.local_work.log_degree
+        work_str = f"{var}^{d:g}" + (f" log^{k:g} {var}" if k else "")
+        case = cls._compare_master_exponent(a, c, d)
+
+        if case == "greater":
+            # Case 1: the leaves dominate. f is polynomially smaller than n^p,
+            # and a log^k factor does not close a polynomial gap.
+            solved = ComplexityClass.polynomial(p, var)
+            case_step = (
+                f"Master Theorem Case 1: p = {p:.2f} > d = {d:g}, so the recursion tree's "
+                f"leaves dominate and T({var}) = {solved.tight_bound}."
+            )
+        elif case == "equal":
+            # Case 2: every level of the tree costs the same and there are
+            # log_c(n) levels, so f(n) = Θ(n^p log^k n) yields
+            # Θ(n^p log^(k+1) n). k = 0 recovers the familiar Θ(n^p log n),
+            # and p = d = 1 recovers Θ(n log n) exactly as before.
+            solved = ComplexityClass.polynomial(d, var, log_degree=k + 1.0)
+            case_step = (
+                f"Master Theorem Case 2: p = {p:.2f} equals d = {d:g} with f({var}) = "
+                f"Θ({work_str}), so each of the log_{c_int}({var}) levels contributes "
+                f"equally and the solution gains one logarithmic factor: "
+                f"T({var}) = {solved.tight_bound}."
+            )
+        else:
+            # Case 3: the root work dominates, so T(n) = Θ(f(n)) and f's own
+            # logarithmic factor is carried through. The regularity condition
+            # a*f(n/c) <= q*f(n) for some q < 1 holds for every f admitted
+            # here: for f = n^d log^k n it reduces to a / c^d < 1, which is
+            # exactly p < d.
+            solved = ComplexityClass.polynomial(d, var, log_degree=k)
+            case_step = (
+                f"Master Theorem Case 3: p = {p:.2f} < d = {d:g}, so the root work dominates "
+                f"and T({var}) = Θ({work_str}). Regularity holds because f is polynomially "
+                f"bounded and a / {c_int}^d < 1 follows from p < d."
+            )
+
+        # A solution is only as tight as the local work it was derived from: an
+        # f(n) known only as an upper bound yields an upper bound, never a
+        # proven Θ. This mirrors the Fibonacci bound's handling of tightness.
+        if not rel.local_work.is_tight:
+            solved = ComplexityClass(
+                solved.category,
+                poly_degree=solved.poly_degree,
+                log_degree=solved.log_degree,
+                exp_base=solved.exp_base,
+                variables=solved.variables,
+                is_tight=False,
+            )
+            case_step += (
+                f" The local work is known only as an upper bound, so this is reported as "
+                f"{solved.big_o} without claiming tightness."
+            )
+
+        rel.solved_complexity = solved
         rel.traversal_complexity = rel.solved_complexity
         rel.is_solved = True
         rel.confidence = "HIGH"
         rel.derivation_steps = [
             f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-            f"Master Theorem evaluation with log_{c_int}({a}) = {p:.2f} and local work degree {d}.",
-            f"Derived asymptotic solution: {rel.solved_complexity.tight_bound}.",
+            f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}; local work f({var}) = "
+            f"Θ({work_str}).",
+            case_step,
         ]
-        rel.confidence_reasons = ["Master Theorem criteria verified."]
+        rel.confidence_reasons = [
+            f"Master Theorem applied with p = {p:.2f} and polynomially bounded local work "
+            f"Θ({work_str})."
+        ]
+
+    @staticmethod
+    def _compare_master_exponent(a: int, c: float, d: float) -> str:
+        """Compare p = log_c(a) with d, exactly whenever the comparison can be.
+
+        Returns ``"greater"``, ``"equal"`` or ``"less"`` for p against d.
+
+        For c > 1 the comparison of log_c(a) with d is the comparison of a with
+        c**d, and for an integer d that is exact in the arithmetic available
+        here. The float logarithm is not consulted at all, which matters
+        because it is not reliable at the boundary: ``math.log(243, 3)`` is
+        ``4.999999999999999``, not ``5``. A fractional degree has no exact
+        form, so it falls back to the computed exponent compared with the
+        module's existing tolerance -- tight enough not to merge genuinely
+        different exponents such as log_2(3) = 1.585 and 1.5.
+        """
+        if c <= 1 or a <= 0:
+            return "less"
+        if float(d).is_integer() and 0 <= d <= _MAX_EXACT_DEGREE:
+            threshold = c ** int(d)
+            if threshold == a:
+                return "equal"
+            return "greater" if a > threshold else "less"
+        p = math.log(a, c)
+        if abs(p - d) < 1e-9:
+            return "equal"
+        return "greater" if p > d else "less"
 
     @classmethod
     def _solve_in_loop(cls, rel: RecurrenceRelation, var: str):

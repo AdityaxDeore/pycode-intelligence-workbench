@@ -246,6 +246,26 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 | **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
 | **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
 
+### 6.3 Master Theorem Cases for Divide-and-Conquer Recurrences
+
+Divide-and-conquer recurrences that do not match one of the named families above are resolved by the general Master Theorem branch of `RecurrenceSolver._solve_divide_and_conquer()`. For $T(n) = a\,T(n/c) + f(n)$ with $p = \log_c a$ and local work $f(n) = \Theta(n^d \log^k n)$:
+
+| Case | Condition | Result |
+|---|---|---|
+| 1 | $p > d$ | $\Theta(n^p)$ — the leaves dominate |
+| 2 | $p = d$ | $\Theta(n^d \log^{k+1} n)$ — every level costs the same across $\log_c n$ levels |
+| 3 | $p < d$ | $\Theta(n^d \log^k n)$ — the root work dominates |
+
+Case 2 adds one logarithmic factor at **every** degree, so $T(n) = 2T(n/2) + \Theta(n)$ is $\Theta(n \log n)$ and $T(n) = 4T(n/2) + \Theta(n^2)$ is $\Theta(n^2 \log n)$ (issue #183). A logarithmic factor already present in $f$ is incremented rather than discarded: $T(n) = 4T(n/2) + \Theta(n^2 \log n)$ is $\Theta(n^2 \log^2 n)$.
+
+The result is carried in `ComplexityClass` as a polynomial degree together with a logarithmic degree, so the factor participates in comparison, dominance, sequential composition and multiplication rather than being a display label. $n^2 \log n$ ranks above $n^2$ and below $n^3$, and a product adds both exponents.
+
+**Applicability.** The cases are stated for local work of the form $n^d \log^k n$. Work the analyzer models as exponential, factorial, a multi-variable sum or an unresolved cost has no such $(d, k)$, so the recurrence is reported unsolved with LOW confidence instead of being forced into a polynomial answer. Case 3's regularity condition $a\,f(n/c) \le q\,f(n)$ for some $q < 1$ holds for every $f$ admitted here, because for $f = n^d \log^k n$ it reduces to $a / c^{\,d} < 1$, which is exactly $p < d$.
+
+**Tightness.** A solution is only as tight as the local work it was derived from. When $f$ is known only as an upper bound, the result is reported as $O(\cdot)$ with no tight bound, following the same convention as the Fibonacci upper bound.
+
+**Exponent comparison.** $p = d$ is decided as $a = c^{\,d}$ for integer $d$ rather than by comparing floating-point logarithms, which are not reliable at the boundary — `math.log(243, 3)` is `4.999999999999999`, not `5`. A fractional degree falls back to the computed exponent with a tolerance narrow enough not to merge genuinely different exponents such as $\log_2 3 = 1.585$ and $1.5$.
+
 The loop recurrence solver uses a proven iteration count for a single `range` loop with straight-line recursive calls that decrement the first parameter by one. A nonempty fixed-size loop requires a terminating base case. An empty range leaves only local work. The analyzer reports a partial result for loop bounds or recursive call paths it cannot prove, including independent bounds such as `range(m)` when recursion decrements `n`.
 
 ---

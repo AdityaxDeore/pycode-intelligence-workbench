@@ -1,0 +1,539 @@
+"""Regression tests: the Master Theorem equality case keeps its log factor (issue #183).
+
+``RecurrenceSolver._solve_divide_and_conquer()`` resolved the equality case
+``p == d`` to ``Θ(n log n)`` only when ``p == 1``, and to a bare ``Θ(n^p)``
+otherwise. ``T(n) = 4T(n/2) + Θ(n²)`` was therefore reported as ``Θ(n²)`` with
+HIGH confidence, dropping the logarithmic factor case 2 requires.
+
+Case 2 is stated for ``f(n) = Θ(n^d log^k n)`` with ``k >= 0`` and yields
+``Θ(n^d log^(k+1) n)``, so the correction adds one logarithmic factor at every
+degree rather than special-casing ``p == 1``.
+
+The solver tests drive ``RecurrenceRelation`` directly so that each case is
+exercised at a known ``(a, c, f)`` without depending on what the detector
+extracts, and separate tests drive the issue's snippet end to end to confirm
+the detector does reach this branch.
+
+No test here executes, imports or instantiates the analysed source.
+"""
+
+import ast
+import textwrap
+
+import pytest
+
+from app.analyzers.ast_parser import SafeASTParser
+from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
+
+
+@pytest.fixture
+def analyzer():
+    return ComplexityAnalyzer()
+
+
+@pytest.fixture
+def parser():
+    return SafeASTParser()
+
+
+def _solve(a, c, local_work, var="n") -> RecurrenceRelation:
+    """Solve T(var) = a T(var / c) + local_work without going through the detector."""
+    return RecurrenceSolver.solve(
+        RecurrenceRelation(
+            func_name="recurse",
+            branching_factor=a,
+            total_call_sites=a,
+            reduction_type="divide_and_conquer",
+            step_size=float(c),
+            local_work=local_work,
+            parameter_names=[var],
+        )
+    )
+
+
+def _poly_log(degree, log_degree=0.0, var="n") -> ComplexityClass:
+    """``n^degree log^log_degree n`` as local work."""
+    return ComplexityClass.polynomial(degree, var, log_degree=log_degree)
+
+
+def _analyze(analyzer, parser, source):
+    tree, err = parser.parse_code(textwrap.dedent(source))
+    assert err is None, err
+    return analyzer.analyze(tree)
+
+
+# ------------------------------------------------------------------------------
+# Case 2: p == d, at every supported degree
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("a, c, degree, expected", [
+    (2, 2, 1.0, "Θ(n log n)"),      # the behaviour that already worked
+    (4, 2, 2.0, "Θ(n² log n)"),     # the issue's recurrence
+    (8, 2, 3.0, "Θ(n³ log n)"),
+    (16, 2, 4.0, "Θ(n^4 log n)"),   # a degree beyond the issue's example
+    (9, 3, 2.0, "Θ(n² log n)"),     # a reduction factor other than two
+    (27, 3, 3.0, "Θ(n³ log n)"),
+    (3, 3, 1.0, "Θ(n log n)"),
+])
+def test_equality_case_gains_one_logarithmic_factor(a, c, degree, expected):
+    """p == d yields Θ(n^d log n) at every degree, not only at d = 1."""
+    rel = _solve(a, c, _poly_log(degree))
+    assert rel.solved_complexity.tight_bound == expected
+    assert rel.solved_complexity.poly_degree == degree
+    assert rel.solved_complexity.log_degree == 1.0
+    assert rel.is_solved is True
+
+
+@pytest.mark.parametrize("a, c, degree", [(2, 2, 1.0), (4, 2, 2.0), (8, 2, 3.0)])
+def test_equality_case_result_is_strictly_above_the_plain_polynomial(a, c, degree):
+    """The added factor is a real increase in the model, not a display string."""
+    solved = _solve(a, c, _poly_log(degree)).solved_complexity
+    assert solved.rank_score() > ComplexityClass.polynomial(degree).rank_score()
+    assert solved > ComplexityClass.polynomial(degree)
+
+
+@pytest.mark.parametrize("a, c, degree", [(4, 2, 2.0), (9, 3, 2.0), (8, 2, 3.0)])
+def test_equality_case_traversal_matches_solved(a, c, degree):
+    rel = _solve(a, c, _poly_log(degree))
+    assert rel.traversal_complexity.tight_bound == rel.solved_complexity.tight_bound
+
+
+def test_equality_case_big_o_and_tight_bound_agree(analyzer):
+    """Both serialized forms carry the factor."""
+    solved = _solve(4, 2, _poly_log(2.0)).solved_complexity
+    assert solved.big_o == "O(n² log n)"
+    assert solved.tight_bound == "Θ(n² log n)"
+
+
+def test_equality_case_derivation_states_the_reasoning():
+    rel = _solve(4, 2, _poly_log(2.0))
+    derivation = " ".join(rel.derivation_steps)
+    assert "Case 2" in derivation
+    assert "logarithmic factor" in derivation
+    assert "T(n) = 4T(n / 2) + Θ(n²)" in derivation
+    assert "Θ(n² log n)" in derivation
+    assert rel.confidence == "HIGH"
+    assert rel.confidence_reasons
+
+
+def test_equality_case_preserves_a_non_default_variable():
+    rel = _solve(4, 2, _poly_log(2.0, var="m"), var="m")
+    assert rel.solved_complexity.tight_bound == "Θ(m² log m)"
+    assert rel.solved_complexity.variables == ("m",)
+
+
+# ------------------------------------------------------------------------------
+# Local work that already carries a logarithmic factor
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("a, c, degree, log_degree, expected", [
+    (2, 2, 1.0, 1.0, "Θ(n log^2 n)"),    # 2T(n/2) + n log n
+    (4, 2, 2.0, 1.0, "Θ(n² log^2 n)"),   # 4T(n/2) + n² log n
+    (1, 2, 0.0, 1.0, "Θ(log^2 n)"),      # T(n/2) + log n
+])
+def test_equality_case_increments_an_existing_log_factor(a, c, degree, log_degree, expected):
+    """f(n) = Θ(n^d log^k n) gives Θ(n^d log^(k+1) n); the k is not discarded."""
+    solved = _solve(a, c, _poly_log(degree, log_degree)).solved_complexity
+    assert solved.tight_bound == expected
+    assert solved.log_degree == log_degree + 1.0
+
+
+def test_constant_work_equality_boundary_is_logarithmic():
+    """p = d = 0 with Θ(1) work is the binary-search boundary: Θ(log n)."""
+    solved = _solve(1, 2, ComplexityClass.constant()).solved_complexity
+    assert solved.tight_bound == "Θ(log n)"
+    assert solved.category == "logarithmic"
+
+
+# ------------------------------------------------------------------------------
+# Case 1 (p > d) and case 3 (p < d)
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("a, c, work, expected", [
+    (4, 2, ComplexityClass.linear(), "Θ(n²)"),   # p = 2 > d = 1
+    (8, 2, _poly_log(2.0), "Θ(n³)"),             # p = 3 > d = 2
+    (2, 2, ComplexityClass.constant(), "Θ(n)"),  # p = 1 > d = 0
+    (9, 3, ComplexityClass.linear(), "Θ(n²)"),
+])
+def test_greater_than_case_adds_no_logarithmic_factor(a, c, work, expected):
+    """Case 1 is Θ(n^p); a log factor here would be wrong."""
+    solved = _solve(a, c, work).solved_complexity
+    assert solved.tight_bound == expected
+    assert solved.log_degree == 0.0
+
+
+@pytest.mark.parametrize("a, c, degree, log_degree, expected", [
+    (2, 2, 2.0, 0.0, "Θ(n²)"),           # p = 1 < d = 2
+    (2, 2, 3.0, 0.0, "Θ(n³)"),           # p = 1 < d = 3
+    (3, 2, 3.0, 0.0, "Θ(n³)"),           # p = 1.58 < d = 3
+    (2, 4, 2.0, 1.0, "Θ(n² log n)"),     # f's own log factor survives
+])
+def test_less_than_case_returns_the_local_work(a, c, degree, log_degree, expected):
+    solved = _solve(a, c, _poly_log(degree, log_degree)).solved_complexity
+    assert solved.tight_bound == expected
+    assert solved.log_degree == log_degree
+
+
+def test_case_derivations_name_their_case():
+    assert "Case 1" in " ".join(_solve(8, 2, _poly_log(2.0)).derivation_steps)
+    assert "Case 3" in " ".join(_solve(2, 2, _poly_log(2.0)).derivation_steps)
+    # Case 3 needs the regularity condition, so the derivation says why it holds.
+    assert "Regularity" in " ".join(_solve(2, 2, _poly_log(2.0)).derivation_steps)
+
+
+# ------------------------------------------------------------------------------
+# Exponent comparison: exact where it can be, never merging unequal exponents
+# ------------------------------------------------------------------------------
+
+def test_equality_is_detected_where_the_float_logarithm_is_inexact():
+    """``math.log(243, 3)`` is 4.999999999999999; the comparison must still be exact."""
+    import math
+
+    assert math.log(243, 3) != 5.0
+    solved = _solve(243, 3, _poly_log(5.0)).solved_complexity
+    assert solved.tight_bound == "Θ(n^5 log n)"
+    assert solved.log_degree == 1.0
+
+
+@pytest.mark.parametrize("a, c, degree, expected", [
+    # log_2(3) = 1.585 is close to, but not, 1 or 2.
+    (3, 2, 1.0, "greater"),
+    (3, 2, 2.0, "less"),
+    # log_2(5) = 2.32
+    (5, 2, 2.0, "greater"),
+])
+def test_near_but_unequal_exponents_are_not_treated_as_equal(a, c, degree, expected):
+    """A tolerance must not merge genuinely different exponents."""
+    assert RecurrenceSolver._compare_master_exponent(a, float(c), degree) == expected
+    solved = _solve(a, c, _poly_log(degree)).solved_complexity
+    assert solved.log_degree == 0.0, "no equality-case factor for unequal exponents"
+
+
+@pytest.mark.parametrize("a, c, degree, expected", [
+    (4, 2, 2.0, "equal"),
+    (8, 2, 3.0, "equal"),
+    (9, 3, 2.0, "equal"),
+    (1024, 2, 10.0, "equal"),
+    (4, 2, 1.0, "greater"),
+    (4, 2, 3.0, "less"),
+])
+def test_exponent_comparison_is_exact_for_integer_degrees(a, c, degree, expected):
+    assert RecurrenceSolver._compare_master_exponent(a, float(c), degree) == expected
+
+
+# ------------------------------------------------------------------------------
+# Applicability: the theorem is stated for f(n) = n^d log^k n
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("work", [
+    ComplexityClass.exponential(2.0),
+    ComplexityClass.factorial(),
+    ComplexityClass.unknown("unresolved local work"),
+    ComplexityClass.from_big_o("O(n^2 + m)"),
+])
+def test_local_work_outside_the_model_is_reported_unsolved(work):
+    """No (d, k) means no case comparison, so no confident tight bound."""
+    rel = _solve(3, 2, work)
+    assert rel.is_solved is False
+    assert rel.confidence == "LOW"
+    assert rel.solved_complexity.category == "unknown"
+    assert "does not determine this recurrence" in " ".join(rel.derivation_steps)
+
+
+def test_local_work_inside_the_model_is_still_solved():
+    for work in (
+        ComplexityClass.constant(),
+        ComplexityClass.logarithmic(),
+        ComplexityClass.linear(),
+        ComplexityClass.linearithmic(),
+        _poly_log(2.0),
+    ):
+        assert _solve(3, 2, work).is_solved is True
+
+
+def test_upper_bound_local_work_does_not_claim_a_tight_result():
+    """A Θ cannot be derived from an f(n) known only as O(n^d)."""
+    upper = ComplexityClass("polynomial", poly_degree=2.0, variables=("n",), is_tight=False)
+    solved = _solve(4, 2, upper).solved_complexity
+    assert solved.big_o == "O(n² log n)"
+    assert solved.is_tight is False
+    assert solved.tight_bound == "Unknown"
+
+
+@pytest.mark.parametrize("a, c", [
+    (4, 1.0),    # a reduction factor of one never shrinks the input
+    (4, 0.5),    # a reduction factor below one grows it
+    (0, 2.0),    # no recursive branch
+])
+def test_invalid_recurrence_parameters_do_not_produce_a_tight_bound(a, c):
+    """Degenerate parameters must not be fed to the theorem as if they were valid."""
+    rel = _solve(a, c, _poly_log(2.0))
+    assert rel.solved_complexity.log_degree == 0.0 or rel.is_solved is False
+
+
+# ------------------------------------------------------------------------------
+# Specialised branches above the general one keep their published bounds
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("a, c, work, expected", [
+    (1, 2, ComplexityClass.constant(), "Θ(log n)"),   # binary search
+    (2, 2, ComplexityClass.constant(), "Θ(n)"),       # halving traversal
+    (2, 2, ComplexityClass.linear(), "Θ(n log n)"),   # merge sort
+    (4, 2, ComplexityClass.constant(), "Θ(n²)"),
+    (4, 2, ComplexityClass.linear(), "Θ(n²)"),
+])
+def test_specialised_recurrence_forms_are_unchanged(a, c, work, expected):
+    assert _solve(a, c, work).solved_complexity.tight_bound == expected
+
+
+# ------------------------------------------------------------------------------
+# Complexity representation: the factor is in the model, not only the label
+# ------------------------------------------------------------------------------
+
+def test_polynomial_factory_normalizes_a_logarithmic_factor():
+    """Existing bounds keep their exact category; only new combinations are new."""
+    assert ComplexityClass.polynomial(1.0, log_degree=1.0).category == "linearithmic"
+    assert ComplexityClass.polynomial(0.0, log_degree=1.0).category == "logarithmic"
+    assert ComplexityClass.polynomial(0.0, log_degree=0.0).category == "constant"
+    assert ComplexityClass.polynomial(1.0).category == "linear"
+    assert ComplexityClass.polynomial(2.0).category == "polynomial"
+    assert ComplexityClass.polynomial(2.0, log_degree=1.0).category == "polynomial"
+
+
+@pytest.mark.parametrize("degree, log_degree, expected", [
+    (2.0, 1.0, "Θ(n² log n)"),
+    (3.0, 1.0, "Θ(n³ log n)"),
+    (1.0, 2.0, "Θ(n log^2 n)"),
+    (0.0, 2.0, "Θ(log^2 n)"),
+    (4.0, 1.0, "Θ(n^4 log n)"),
+])
+def test_polynomial_logarithmic_formatting(degree, log_degree, expected):
+    """A degree-one or degree-zero term must not render as n^1 or n^0."""
+    assert ComplexityClass.polynomial(degree, log_degree=log_degree).tight_bound == expected
+
+
+def test_polynomial_logarithmic_dominance():
+    n2l = ComplexityClass.polynomial(2.0, log_degree=1.0)
+    assert n2l > ComplexityClass.polynomial(2.0)
+    assert ComplexityClass.polynomial(3.0) > n2l
+    assert ComplexityClass.polynomial(2.0, log_degree=2.0) > n2l
+    assert ComplexityClass.linearithmic() > ComplexityClass.linear()
+    assert ComplexityClass.polynomial(2.0) > ComplexityClass.linearithmic()
+
+
+def test_polynomial_logarithmic_sequential_composition():
+    n2l = ComplexityClass.polynomial(2.0, log_degree=1.0)
+    assert ComplexityClass.dominant_of(n2l, ComplexityClass.polynomial(2.0)).tight_bound == "Θ(n² log n)"
+    assert ComplexityClass.dominant_of(n2l, ComplexityClass.polynomial(3.0)).tight_bound == "Θ(n³)"
+
+
+@pytest.mark.parametrize("left, right, expected", [
+    (ComplexityClass.linear(), ComplexityClass.polynomial(2.0, log_degree=1.0), "Θ(n³ log n)"),
+    (ComplexityClass.logarithmic(), ComplexityClass.polynomial(2.0, log_degree=1.0), "Θ(n² log^2 n)"),
+    (ComplexityClass.logarithmic(), ComplexityClass.polynomial(2.0), "Θ(n² log n)"),
+    (ComplexityClass.linearithmic(), ComplexityClass.linearithmic(), "Θ(n² log^2 n)"),
+    (ComplexityClass.constant(), ComplexityClass.polynomial(2.0, log_degree=1.0), "Θ(n² log n)"),
+])
+def test_polynomial_logarithmic_multiplication(left, right, expected):
+    """A product adds both exponents; a log factor is never dropped."""
+    assert ComplexityClass.multiply(left, right).tight_bound == expected
+
+
+@pytest.mark.parametrize("notation", ["O(n^2 log n)", "O(n² log n)", "O(n log n)", "O(n^3 log n)"])
+def test_polynomial_logarithmic_round_trips_through_notation(notation):
+    parsed = ComplexityClass.from_big_o(notation)
+    assert parsed.log_degree >= 1.0
+    assert ComplexityClass.from_big_o(parsed.big_o).log_degree == parsed.log_degree
+
+
+def test_multiplication_preserves_a_non_default_variable():
+    m2 = ComplexityClass.polynomial(2.0, "m", log_degree=1.0)
+    assert ComplexityClass.multiply(ComplexityClass.constant(), m2).tight_bound == "Θ(m² log m)"
+
+
+# ------------------------------------------------------------------------------
+# Integration: the issue's snippet, end to end
+# ------------------------------------------------------------------------------
+
+ISSUE_SNIPPET = """
+def recurse(n):
+    if n <= 1:
+        return 1
+    total = 0
+    for i in range(n):
+        for j in range(n):
+            total += i + j
+    return (
+        recurse(n // 2)
+        + recurse(n // 2)
+        + recurse(n // 2)
+        + recurse(n // 2)
+        + total
+    )
+"""
+
+
+def test_issue_snippet_extracts_the_expected_recurrence(analyzer, parser):
+    """The detector must recognise four calls at n // 2 with quadratic local work."""
+    recurrence = _analyze(analyzer, parser, ISSUE_SNIPPET).recurrence
+    assert recurrence.present is True
+    assert recurrence.branching_factor == 4
+    assert recurrence.total_call_sites == 4
+    assert recurrence.expression == "T(n) = 4T(n / 2) + Θ(n²)"
+    assert recurrence.is_solved is True
+
+
+def test_issue_snippet_reports_the_logarithmic_factor(analyzer, parser):
+    result = _analyze(analyzer, parser, ISSUE_SNIPPET)
+    assert result.time_complexity == "O(n² log n)"
+    assert result.tight_bound == "Θ(n² log n)"
+    assert result.analysis_status == "COMPLETE"
+    assert result.confidence == "HIGH"
+    scope = next(fa for fa in result.function_analyses if fa["name"] == "recurse")
+    assert scope["time_complexity"] == "O(n² log n)"
+
+
+def test_issue_snippet_derivation_reaches_the_caller(analyzer, parser):
+    derivation = " ".join(_analyze(analyzer, parser, ISSUE_SNIPPET).recurrence.derivation_steps)
+    assert "Case 2" in derivation
+    assert "Θ(n² log n)" in derivation
+
+
+def test_caller_of_the_corrected_helper_keeps_the_factor(analyzer, parser):
+    """Interprocedural composition must not drop the logarithmic factor."""
+    result = _analyze(analyzer, parser, """
+        def helper(n):
+            if n <= 1:
+                return 1
+            total = 0
+            for i in range(n):
+                for j in range(n):
+                    total += i + j
+            return (helper(n // 2) + helper(n // 2) + helper(n // 2) + helper(n // 2) + total)
+
+        def caller(n):
+            return helper(n)
+    """)
+    caller = next(fa for fa in result.function_analyses if fa["name"] == "caller")
+    assert caller["time_complexity"] == "O(n² log n)"
+
+
+def test_halving_loop_over_a_quadratic_body_keeps_the_factor(analyzer, parser):
+    """Loop composition multiplies a logarithmic loop by its body without losing a log."""
+    result = _analyze(analyzer, parser, """
+        def run(n, arr):
+            total = 0
+            while n > 1:
+                for i in range(len(arr)):
+                    for j in range(len(arr)):
+                        total += 1
+                n = n // 2
+            return total
+    """)
+    assert result.time_complexity == "O(n² log n)"
+
+
+@pytest.mark.parametrize("source, expected", [
+    # A degree-one control: merge sort must stay exactly as it was.
+    ("""
+     def merge_sort(arr):
+         if len(arr) <= 1:
+             return arr
+         mid = len(arr) // 2
+         left = merge_sort(arr[:mid])
+         right = merge_sort(arr[mid:])
+         out = []
+         for item in left:
+             out.append(item)
+         return out
+     """, "O(n log n)"),
+    # Unrelated analyzer behaviour.
+    ("""
+     def pairs(arr):
+         total = 0
+         for i in range(len(arr)):
+             for j in range(len(arr)):
+                 total += 1
+         return total
+     """, "O(n²)"),
+    ("""
+     def fact(n):
+         if n <= 1:
+             return 1
+         return n * fact(n - 1)
+     """, "O(n)"),
+])
+def test_unrelated_analyzer_behaviour_is_preserved(analyzer, parser, source, expected):
+    assert _analyze(analyzer, parser, source).time_complexity == expected
+
+
+def test_analyze_endpoint_returns_the_corrected_bound():
+    """The corrected result survives serialization through the API."""
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/analyze",
+            json={"title": "Issue 183 Master Theorem equality", "code": ISSUE_SNIPPET},
+        )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["time_complexity"] == "O(n² log n)"
+    assert payload["tight_bound"] == "Θ(n² log n)"
+    assert payload["confidence"] == "HIGH"
+    assert payload["recurrence"]["expression"] == "T(n) = 4T(n / 2) + Θ(n²)"
+    scope = next(fa for fa in payload["function_analyses"] if fa["name"] == "recurse")
+    assert scope["time_complexity"] == "O(n² log n)"
+
+
+# ------------------------------------------------------------------------------
+# Static-analysis boundary
+# ------------------------------------------------------------------------------
+
+def test_analysis_is_deterministic_across_repeated_runs(analyzer, parser):
+    results = {_analyze(analyzer, parser, ISSUE_SNIPPET).time_complexity for _ in range(5)}
+    assert results == {"O(n² log n)"}
+
+
+def test_analysis_does_not_mutate_the_ast(analyzer, parser):
+    tree, err = parser.parse_code(textwrap.dedent(ISSUE_SNIPPET))
+    assert err is None
+    before = ast.dump(tree, include_attributes=True)
+    analyzer.analyze(tree)
+    assert ast.dump(tree, include_attributes=True) == before
+
+
+def test_analysis_never_executes_the_recursive_source(analyzer, parser, tmp_path):
+    """A recursive body with side effects must leave no trace."""
+    marker = tmp_path / "executed.txt"
+    source = f"""
+        import os
+
+        def recurse(n):
+            open({str(marker)!r}, 'w').write('executed')
+            os.environ['ISSUE_183_EXECUTED'] = '1'
+            if n <= 1:
+                return 1
+            total = 0
+            for i in range(n):
+                for j in range(n):
+                    total += i + j
+            return (recurse(n // 2) + recurse(n // 2) + recurse(n // 2) + recurse(n // 2) + total)
+    """
+    import os as _os
+
+    _os.environ.pop("ISSUE_183_EXECUTED", None)
+    result = _analyze(analyzer, parser, source)
+    assert marker.exists() is False
+    assert "ISSUE_183_EXECUTED" not in _os.environ
+    # The recurrence is still derived from the structure. The scope's total is
+    # not asserted here: the injected I/O calls are unresolved operations in
+    # their own right, which is a separate part of the model.
+    assert result.recurrence.present is True
+    assert result.recurrence.branching_factor == 4
+    assert "Case 2" in " ".join(result.recurrence.derivation_steps)
