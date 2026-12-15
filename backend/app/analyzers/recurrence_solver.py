@@ -396,6 +396,31 @@ class RecurrenceSolver:
             rel.confidence_reasons = ["Master Theorem Case 1: p = 2 dominates linear work."]
             return
 
+        # The theorem describes T(n) = a T(n/c) + f(n) for at least one
+        # subproblem that is strictly smaller than its parent. A branching
+        # factor below one, a reduction factor that does not shrink the input,
+        # or a non-finite parameter is not such a recurrence, and the
+        # comparison below would otherwise fall through to case 3 and state a
+        # tight bound for it with HIGH confidence.
+        if not (a >= 1 and c > 1 and math.isfinite(a) and math.isfinite(c)):
+            reason = (
+                f"Recurrence parameters a={a}, c={c_int} do not describe a divide-and-conquer "
+                "recurrence with a strictly smaller subproblem, so the Master Theorem does not "
+                "apply."
+            )
+            unresolved = ComplexityClass.unknown(
+                f"unsupported divide-and-conquer parameters a={a}, c={c_int}"
+            )
+            rel.solved_complexity = rel.traversal_complexity = unresolved
+            rel.is_solved = False
+            rel.confidence = "LOW"
+            rel.derivation_steps = [
+                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
+                reason,
+            ]
+            rel.confidence_reasons = [reason]
+            return
+
         # General Master Theorem evaluation.
         #
         # Every case of the theorem is stated for local work of the form
@@ -460,10 +485,18 @@ class RecurrenceSolver:
                 f"bounded and a / {c_int}^d < 1 follows from p < d."
             )
 
-        # A solution is only as tight as the local work it was derived from: an
-        # f(n) known only as an upper bound yields an upper bound, never a
-        # proven Θ. This mirrors the Fibonacci bound's handling of tightness.
-        if not rel.local_work.is_tight:
+        # Tightness depends on the case, not only on f.
+        #
+        # Case 1 concludes Θ(n^p) from f(n) = O(n^(p-ε)): the bound comes from
+        # the leaf count a^(log_c n) = n^p, which a and c fix exactly, so an
+        # upper bound on f is enough and the result stays tight.
+        #
+        # Cases 2 and 3 read f's own growth into the answer -- case 2 needs
+        # f = Θ(n^d log^k n) for the per-level argument, and case 3 concludes
+        # Θ(f(n)) directly -- so an f known only as an upper bound yields an
+        # upper bound, never a proven Θ. This mirrors the Fibonacci bound's
+        # handling of tightness.
+        if case != "greater" and not rel.local_work.is_tight:
             solved = ComplexityClass(
                 solved.category,
                 poly_degree=solved.poly_degree,

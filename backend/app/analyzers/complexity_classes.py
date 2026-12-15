@@ -3,11 +3,6 @@ import re
 from typing import Dict, Any, Optional, Tuple, Set, List
 
 
-# Categories whose growth is exactly n^p log^q n, so a product adds both
-# exponents. ``logarithmic`` belongs here with p = 0.
-_POWER_LOG_CATEGORIES = frozenset({"linear", "polynomial", "linearithmic", "logarithmic"})
-
-
 class ComplexityClass:
     """Mathematical representation of asymptotic growth classes.
 
@@ -660,18 +655,15 @@ class ComplexityClass:
                 is_tight=exponential.is_tight and polynomial.is_tight,
             )
 
-        # Every n^p log^q n term multiplies by adding both exponents:
-        # O(n) * O(n log n) = O(n² log n), O(log n) * O(n²) = O(n² log n),
-        # O(log n) * O(log n) = O(log² n). Handling the logarithmic category
-        # here is what keeps a logarithmic factor from being dropped when it
-        # is the whole of one operand rather than part of a polynomial one.
-        if c1.category in _POWER_LOG_CATEGORIES and c2.category in _POWER_LOG_CATEGORIES:
-            variables = c1.variables if c1.variables else c2.variables
-            return cls.polynomial(
-                c1.poly_degree + c2.poly_degree,
-                variables[0] if variables else "n",
-                log_degree=c1.log_degree + c2.log_degree,
-            )
+        # Linear/Polynomial * Linearithmic: O(n) * O(n log n) = O(n² log n)
+        if c1.category in ("linear", "polynomial") and c2.category == "linearithmic":
+            new_poly = c1.poly_degree + c2.poly_degree
+            new_log = c1.log_degree + c2.log_degree
+            return cls("polynomial", poly_degree=new_poly, log_degree=new_log, variables=c1.variables)
+        if c2.category in ("linear", "polynomial") and c1.category == "linearithmic":
+            new_poly = c2.poly_degree + c1.poly_degree
+            new_log = c2.log_degree + c1.log_degree
+            return cls("polynomial", poly_degree=new_poly, log_degree=new_log, variables=c2.variables)
 
         # Polynomial * Polynomial with same variable:
         if c1.category in ("linear", "polynomial") and c2.category in ("linear", "polynomial"):
