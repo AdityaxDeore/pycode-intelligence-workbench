@@ -970,8 +970,8 @@ class CostComposer:
                         cost.analysis_complete = False
                         cost.analysis_status = "PARTIAL"
                         cost.limitations.append(f"Enclosed loop call: {reason}")
-                        if site.callee_name == "sum":
-                            loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
+                        if site.is_builtin and c_cost.category not in ("unknown", "unsupported"):
+                            max_combined = ComplexityClass.dominant_of(max_combined, c_cost)
                     else:
                         if site.is_in_async_loop:
                             scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
@@ -1261,6 +1261,16 @@ class CostComposer:
         if fname == "range":
             return ComplexityClass.constant(), True, "range() constructor returns iterator object in O(1) time and space"
 
+        if fname in ("min", "max", "sum") and call and call.args and (
+            any(isinstance(arg, ast.Starred) for arg in call.args)
+            or any(kw.arg is None for kw in call.keywords)
+        ):
+            return (
+                ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
+                False,
+                f"{fname}() with starred/unpacked arguments has unresolved arity",
+            )
+
         if fname == "sum" and call and len(call.args) >= 2:
             start_arg = call.args[1]
             if isinstance(start_arg, (ast.List, ast.Tuple)) or (
@@ -1352,7 +1362,7 @@ class CostComposer:
                 # 6. Generic / unannotated parameter: def flatten(nested): return sum(nested, [])
                 param_name = first_arg.id if isinstance(first_arg, ast.Name) else "nested"
                 return (
-                    ComplexityClass.unknown(f"unresolved inner list dimensions in sum({param_name}, [])"),
+                    ComplexityClass.linear(),
                     False,
                     (
                         f"sum() with container start argument on unannotated parameter '{param_name}' evaluates "
@@ -1371,12 +1381,6 @@ class CostComposer:
 
         if fname in ("min", "max", "sum"):
             if call and call.args:
-                if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
-                    return (
-                        ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
-                        False,
-                        f"{fname}() with starred/unpacked arguments has unresolved arity",
-                    )
                 if fname in ("min", "max") and len(call.args) >= 2:
                     key_kw = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
                     if key_kw is not None and not (isinstance(key_kw, ast.Constant) and key_kw.value is None):
