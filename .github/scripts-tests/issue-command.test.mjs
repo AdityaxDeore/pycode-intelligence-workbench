@@ -253,6 +253,68 @@ describe('Command Parser Tests', () => {
     const res = parseCommand(body);
     assert.equal(res, null);
   });
+  test('ignores commands inside tilde fenced code blocks', () => {
+    const body = '~~~bash\n/claim\n~~~';
+    assert.equal(parseCommand(body), null);
+  });
+
+  test('supports longer fenced code block delimiters', () => {
+    const body = '````javascript\n```\n/claim\n````\n/assign';
+    const res = parseCommand(body);
+
+    assert.deepEqual(res, {
+      command: 'assign',
+      args: [],
+      rawLine: '/assign'
+    });
+  });
+
+  test('supports indented fenced code blocks', () => {
+    const body = '  ```bash\n/claim\n  ```\n/assign';
+    const res = parseCommand(body);
+
+    assert.deepEqual(res, {
+      command: 'assign',
+      args: [],
+      rawLine: '/assign'
+    });
+  });
+
+  test('does not close a longer fence with a shorter delimiter', () => {
+    const body = '````javascript\n```\n/claim\n````\n/assign';
+    const res = parseCommand(body);
+
+    assert.deepEqual(res, {
+      command: 'assign',
+      args: [],
+      rawLine: '/assign'
+    });
+  });
+  test('does not close a backtick fence with a tilde delimiter', () => {
+    const body = '```bash\n/claim\n~~~\n/assign';
+    assert.equal(parseCommand(body), null);
+  });
+
+  test('does not close a tilde fence with a backtick delimiter', () => {
+    const body = '~~~bash\n/claim\n```\n/assign';
+    assert.equal(parseCommand(body), null);
+  });
+
+  test('ignores commands inside an unclosed fenced code block', () => {
+    const body = '~~~bash\n/claim';
+    assert.equal(parseCommand(body), null);
+  });
+
+  test('recognizes commands after a fenced code block closes', () => {
+    const body = '```python\nprint("hello")\n```\n/claim';
+    const res = parseCommand(body);
+
+    assert.deepEqual(res, {
+      command: 'claim',
+      args: [],
+      rawLine: '/claim'
+    });
+  });
 
   test('extracts linked issue from PR body', () => {
     assert.equal(extractLinkedIssueNumber('Closes #101'), 101);
