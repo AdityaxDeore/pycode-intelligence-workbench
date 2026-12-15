@@ -14,7 +14,7 @@ def test_health_endpoint(client: TestClient):
 def test_analyze_valid_code(client: TestClient):
     payload = {
         "title": "Pair Finder",
-        "code": """def find_pairs(arr):
+        "code": """def find_pairs(arr: list[int]):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):

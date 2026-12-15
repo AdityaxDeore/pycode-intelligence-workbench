@@ -93,11 +93,20 @@ def print_scalar(n):
     assert res1.time_complexity == "O(1)"
 
     code_container = """
-def print_container(arr):
+def print_container(arr: list[int]):
     print(arr)
 """
     res2 = parse_and_analyze(code_container)
     assert res2.time_complexity == "O(n)"
+    assert res2.analysis_complete is True
+
+    code_unknown = """
+def print_unknown(value):
+    print(value)
+"""
+    res3 = parse_and_analyze(code_unknown)
+    assert res3.analysis_complete is False
+    assert res3.analysis_status == "PARTIAL"
 
 
 # ==============================================================================
@@ -446,3 +455,181 @@ def caller(n):
     res2 = parse_and_analyze(code_aliased_space)
     fa = {f["name"]: f for f in res2.function_analyses}
     assert fa["caller"]["space_complexity"] == "O(n²)"
+
+# ==============================================================================
+# 21. Input-sized string construction in call arguments
+# ==============================================================================
+
+def test_21_input_sized_string_call_arguments():
+    examples = [
+        (
+            """
+def display(n):
+    print("x" * n)
+""",
+            "O(n)",
+            "O(n)",
+        ),
+        (
+            """
+def display(n: int):
+    print("prefix" + ("x" * n))
+""",
+            "O(n)",
+            "O(n)",
+        ),
+        (
+            """
+def display(n: int):
+    print(f"value={n}")
+""",
+            "O(1)",
+            "O(1)",
+        ),
+        (
+            """
+def display(n: int):
+    print("x" * n, end="")
+""",
+            "O(n)",
+            "O(n)",
+        ),
+        (
+            """
+def display():
+    print("hello")
+""",
+            "O(1)",
+            "O(1)",
+        ),
+    ]
+
+    for code, expected_time, expected_space in examples:
+        result = parse_and_analyze(code)
+        assert result.time_complexity == expected_time
+        assert result.space_complexity == expected_space
+        assert result.analysis_complete is True
+        assert result.unresolved_costs == []
+
+
+# ==============================================================================
+# 22. Deferred call arguments are not eagerly evaluated
+# ==============================================================================
+
+def test_22_deferred_call_argument_expressions():
+    examples = [
+        """
+def register(callback):
+    pass
+
+def process(n):
+    register(lambda: "x" * n)
+""",
+        """
+def register(items):
+    pass
+
+def process(n):
+    register("x" * i for i in range(n))
+""",
+    ]
+
+    for code in examples:
+        result = parse_and_analyze(code)
+        process = next(
+            item for item in result.function_analyses
+            if item["name"] == "process"
+        )
+        assert process["time_complexity"] == "O(1)"
+        assert process["analysis_complete"] is True
+
+
+# ==============================================================================
+# 23. Nested scopes do not contaminate scalar type inference
+# ==============================================================================
+
+def test_23_nested_scope_scalar_type_isolation():
+    examples = [
+        """
+def process():
+    text = "hello"
+
+    def helper():
+        text = 10
+
+    print(f"{text}")
+""",
+        """
+def process():
+    text = "hello"
+
+    class Helper:
+        text = 10
+
+    print(f"{text}")
+""",
+    ]
+
+    for code in examples:
+        result = parse_and_analyze(code)
+        process = next(
+            item for item in result.function_analyses
+            if item["name"] == "process"
+        )
+        assert process["time_complexity"] == "O(n)"
+        assert process["space_complexity"] == "O(n)"
+        assert process["analysis_complete"] is True
+        assert process["unresolved_costs"] == []
+
+# ==============================================================================
+# 24. F-string !s and !r conversions preserve conservative cost analysis
+# ==============================================================================
+
+def test_24_fstring_string_and_custom_object_conversions():
+    string_examples = [
+        """
+def display(text: str):
+    print(f"{text!r}")
+""",
+        """
+def display(text: str):
+    print(f"{text!s}")
+""",
+    ]
+
+    for code in string_examples:
+        result = parse_and_analyze(code)
+        assert result.time_complexity == "O(n)"
+        assert result.space_complexity == "O(n)"
+        assert result.analysis_complete is True
+        assert result.unresolved_costs == []
+
+    custom_object_examples = [
+        """
+class Item:
+    def __repr__(self):
+        return "item"
+
+def display(item: Item):
+    print(f"{item!r}")
+""",
+        """
+class Item:
+    def __str__(self):
+        return "item"
+
+def display(item: Item):
+    print(f"{item!s}")
+""",
+    ]
+
+    for code in custom_object_examples:
+        result = parse_and_analyze(code)
+        display = next(
+            item for item in result.function_analyses
+            if item["name"] == "display"
+        )
+        assert display["analysis_complete"] is False
+        assert display["time_complexity"].startswith("Unknown")
+        assert display["space_complexity"].startswith("Unknown")
+        assert display["unresolved_costs"]

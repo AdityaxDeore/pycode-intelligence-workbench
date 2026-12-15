@@ -45,7 +45,7 @@ def sum_array(arr):
 
 def test_nested_loops_quadratic(analyzer, parser):
     code = """
-def find_pairs(arr):
+def find_pairs(arr: list[int]):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):
