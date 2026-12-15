@@ -265,6 +265,7 @@ The database engine is configured through the DATABASE_URL setting in backend/ap
 - DATABASE_URL can be supplied through an environment variable or the configured .env file to select another SQLAlchemy database URL.
 - The settings configuration specifies env_file=".env"; this relative path is resolved from the process working directory, not automatically from the backend directory.
 - The SQLAlchemy engine is configured with pool_pre_ping enabled. SQLite connections use check_same_thread=False.
+- For SQLite, a connect event listener runs PRAGMA foreign_keys=ON on every new DBAPI connection, so declared foreign keys and their ON DELETE CASCADE / SET NULL actions are enforced locally as they are on PostgreSQL. An insert with a non-existent project_id or submission_id is rejected.
 - Database sessions use autocommit=False, autoflush=False, and expire_on_commit=False.
 
 The database session dependency closes the session after the request. See backend/app/db/database.py for the engine, session factory, and dependency implementation.
