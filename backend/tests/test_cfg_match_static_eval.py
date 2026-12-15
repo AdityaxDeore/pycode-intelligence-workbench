@@ -100,3 +100,33 @@ def nested(x):
     labels = _reachable_labels(cfg)
     assert "Match case 1 body" in labels
     assert "Match case 2 body" in labels
+
+
+def test_incompatible_guard_comparison_does_not_crash():
+    code = """
+def cmp_err(value):
+    match value:
+        case 1 if "a" < 2:
+            return "maybe"
+        case _:
+            return "fallback"
+"""
+    cfg = CFGBuilder.build_all(ast.parse(code))["cmp_err@2"]
+    labels = _reachable_labels(cfg)
+    assert "Match case 1 body" in labels
+    assert "Match case 2 body" in labels
+
+
+def test_statically_false_guard_prunes_case_body_even_when_subject_unknown():
+    code = """
+def false_guard(value):
+    match value:
+        case 1 if False:
+            return "unreachable"
+        case _:
+            return "reachable"
+"""
+    cfg = CFGBuilder.build_all(ast.parse(code))["false_guard@2"]
+    labels = _reachable_labels(cfg)
+    assert "Match case 1 body" not in labels
+    assert "Match case 2 body" in labels

@@ -843,23 +843,26 @@ class CFGBuilder:
                 right_ok, right_val = cls._extract_static_literal(comp)
                 if not right_ok:
                     return None
-                if isinstance(op, ast.Eq):
-                    res = curr == right_val
-                elif isinstance(op, ast.NotEq):
-                    res = curr != right_val
-                elif isinstance(op, ast.Lt):
-                    res = curr < right_val
-                elif isinstance(op, ast.LtE):
-                    res = curr <= right_val
-                elif isinstance(op, ast.Gt):
-                    res = curr > right_val
-                elif isinstance(op, ast.GtE):
-                    res = curr >= right_val
-                elif isinstance(op, ast.Is):
-                    res = curr is right_val
-                elif isinstance(op, ast.IsNot):
-                    res = curr is not right_val
-                else:
+                try:
+                    if isinstance(op, ast.Eq):
+                        res = curr == right_val
+                    elif isinstance(op, ast.NotEq):
+                        res = curr != right_val
+                    elif isinstance(op, ast.Lt):
+                        res = curr < right_val
+                    elif isinstance(op, ast.LtE):
+                        res = curr <= right_val
+                    elif isinstance(op, ast.Gt):
+                        res = curr > right_val
+                    elif isinstance(op, ast.GtE):
+                        res = curr >= right_val
+                    elif isinstance(op, ast.Is):
+                        res = curr is right_val
+                    elif isinstance(op, ast.IsNot):
+                        res = curr is not right_val
+                    else:
+                        return None
+                except TypeError:
                     return None
                 if not res:
                     return False
@@ -975,7 +978,9 @@ class CFGBuilder:
                 self._build_statements(case.body, current_block=case_body)
                 continue
 
-            if pat_outcome is True and guard_outcome is False:
+            if guard_outcome is False:
+                if not is_irrefutable and pat_outcome is None:
+                    self._record_decision("match_case", 1)
                 self._add_edge(
                     pattern_block.block_id,
                     next_case_id,
