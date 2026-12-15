@@ -483,6 +483,83 @@ else:
 
 
 # ==============================================================================
+# Group 1b: Cross-version f-string operand normalization (PEP 701 regression)
+# ==============================================================================
+
+class TestFStringEmptyConstantNormalization:
+    """Pins skipping of empty-string ast.Constant operands inside f-strings.
+
+    Python 3.12+ PEP 701 emits empty-string Constant nodes in f-string format
+    specs; without skipping them operand counts diverge across Python versions
+    and test_case_13 fails. CPython 3.12 parses the format spec of
+    ``f"{value!r:>{width}}"`` as ``[Constant('>'), FormattedValue(width),
+    Constant('')]`` while 3.11/3.13/3.14 emit no trailing empty Constant —
+    the analyzer must normalize both shapes to one operand inventory.
+    """
+
+    @pytest.fixture
+    def analyzer(self):
+        return HalsteadAnalyzer()
+
+    def test_format_spec_empty_constant_is_not_counted(self, analyzer):
+        """Empty-string Constants in a nested format spec never count as operands.
+
+        Expected counts derived by running HalsteadAnalyzer on Python
+        3.11/3.12/3.13/3.14 with the empty-string skip in place: all four
+        versions report the identical inventory below. Without the skip,
+        Python 3.12 reports an extra ``lit:str:""`` operand (distinct 3,
+        total 3) because PEP 701 adds a trailing empty Constant to the
+        format spec.
+        """
+        code = """def f():
+    f"{value:{width}}" """
+        tree = ast.parse(code)
+        scopes = discover_scopes(tree)
+        f_scope = get_scope_by_id(scopes, "f@1")
+        m = analyzer.analyze(f_scope)
+
+        assert m.operand_inventory == {
+            "id:value": 1,
+            "id:width": 1,
+        }
+        assert m.distinct_operands == 2
+        assert m.total_operands == 2
+        assert 'lit:str:""' not in m.operand_inventory
+
+    def test_synthetic_empty_constant_shape_is_skipped_on_any_version(self, analyzer):
+        """Inject the CPython 3.12 PEP 701 AST shape on every Python version.
+
+        The CI matrix (3.11/3.13/3.14) never emits trailing empty-string
+        Constants in f-string format specs, so a parser-produced tree cannot
+        exercise the skip there. Synthesize that exact shape by appending
+        empty Constants to the format-spec and outer JoinedStr values, then
+        assert the inventory is identical to the clean parse.
+        """
+        code = """def f():
+    f"{value:{width}}" """
+        tree = ast.parse(code)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FormattedValue) and isinstance(node.format_spec, ast.JoinedStr):
+                empty = ast.copy_location(ast.Constant(value=""), node.format_spec)
+                node.format_spec.values.append(empty)
+            if isinstance(node, ast.JoinedStr):
+                empty = ast.copy_location(ast.Constant(value=""), node)
+                node.values.append(empty)
+
+        scopes = discover_scopes(tree)
+        f_scope = get_scope_by_id(scopes, "f@1")
+        m = analyzer.analyze(f_scope)
+
+        assert m.operand_inventory == {
+            "id:value": 1,
+            "id:width": 1,
+        }
+        assert m.distinct_operands == 2
+        assert m.total_operands == 2
+        assert 'lit:str:""' not in m.operand_inventory
+
+
+# ==============================================================================
 # Group 2: Mandatory Generic Class Ownership Fixture (Container[T])
 # ==============================================================================
 
