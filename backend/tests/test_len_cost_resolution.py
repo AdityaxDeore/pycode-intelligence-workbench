@@ -1732,17 +1732,20 @@ def test_alias_cycle_terminates_and_stays_conservative(analyzer):
     assert "Container.__len__" in entry["reason"]
 
 
-def test_alias_cycle_touching_no_class_leaves_the_class_alone(analyzer):
-    """A cycle between names that never reach Container does not mark it."""
+def test_alias_cycle_touching_no_class_is_reported_conservatively(analyzer):
+    """A cycle whose names are never bound to anything cannot be placed.
+
+    The walk must terminate, and the rebinding must not be waved through: ``A``
+    is only ever assigned from ``B`` and vice versa, so nothing establishes
+    what it holds and ``Container`` is a candidate like any other class.
+    """
     binding = (
         "        A = B\n"
         "        B = A\n"
         "        A.__len__ = slow_length"
     )
-    result = _analyze(analyzer, _chain_source(binding))
-    measure = _scope(result, "measure")
-    assert _len_costs(measure) == []
-    assert measure["analysis_status"] == "COMPLETE"
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "cannot attribute to a class" in entry["reason"]
 
 
 def test_reassigned_alias_marks_every_candidate_class(analyzer):
@@ -2026,6 +2029,251 @@ def test_long_alias_chain_analysis_stays_bounded(analyzer):
     assert _scope(result, "measure")["analysis_status"] == "PARTIAL"
     # Generous: the point is that the walk is cached and bounded, not a benchmark.
     assert elapsed < 20.0
+
+
+# ------------------------------------------------------------------------------
+# Review follow-up: what a rebinding target actually is
+#
+# Tracing the alias chain answers "which class", but a target the chain cannot
+# place was previously left alone, so `A = factory(); A.__len__ = f` kept every
+# class's constant-time claim even though `factory()` may well return one. The
+# target is now classified as the classes it reaches, a proven instance, or
+# unplaceable -- and only a proven instance is waved through, because an
+# attribute written on an instance lands in its __dict__ and never changes
+# what `type(obj).__len__` reaches.
+# ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("binding", [
+    # a call result may be a class
+    "        A = factory()\n        A.__len__ = slow_length",
+    # an attribute path may be a class
+    "        A = Holder.Ref\n        A.__len__ = slow_length",
+    # a name this source never binds may be anything
+    "        A.__len__ = slow_length",
+    # the name 'self' is not evidence on its own
+    "        self = factory()\n        self.__len__ = slow_length",
+])
+def test_unplaceable_rebinding_target_withholds_every_claim(analyzer, binding):
+    """A target that cannot be placed could be any class, including this one."""
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "cannot attribute to a class" in entry["reason"]
+
+
+@pytest.mark.parametrize("definition", [
+    # the bound receiver of a method is an instance, whatever it is called
+    "            def install(self, func):\n                self.__len__ = func",
+    "            def install(this, func):\n                this.__len__ = func",
+    # async methods, properties and generator methods have receivers too
+    "            async def install(self, func):\n                self.__len__ = func",
+    "            @property\n            def view(self):\n                self.__len__ = None\n                return 1",
+    "            def walk(self):\n                self.__len__ = None\n                yield 1",
+])
+def test_instance_receiver_rebinding_keeps_the_class_resolved(analyzer, definition):
+    """Writing through a bound receiver sets an instance attribute, not the type."""
+    result = _analyze(analyzer, f"""
+        class Container:
+            def __len__(self):
+                return 1
+
+{definition}
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+    assert measure["known_time_complexity"] == "O(1)"
+
+
+def test_classmethod_receiver_is_the_class_and_withholds_the_claim(analyzer):
+    """``cls`` is the class object, so a rebinding on it does change dispatch."""
+    _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+            @classmethod
+            def install(cls, func):
+                cls.__len__ = func
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+
+
+def test_staticmethod_first_parameter_is_not_a_receiver(analyzer):
+    """A static method has no bound receiver, so its first parameter proves nothing."""
+    _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+            @staticmethod
+            def install(target, func):
+                target.__len__ = func
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+
+
+def test_parameter_named_self_in_a_plain_function_is_not_evidence(analyzer):
+    """The spelling of a parameter is never what makes it an instance."""
+    _assert_unresolved_len(_analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        def install(self, func):
+            self.__len__ = func
+
+
+        def measure(value: Container):
+            return len(value)
+    """))
+
+
+@pytest.mark.parametrize("binding", [
+    # constructed from a class this source defines
+    "        obj = Container()\n        obj.__len__ = slow_length",
+    # constructed from a built-in type
+    "        obj = list()\n        obj.__len__ = slow_length",
+    # deletion through a proven instance is equally harmless
+    "        obj = Container()\n        del obj.__len__",
+])
+def test_constructed_instance_rebinding_keeps_the_class_resolved(analyzer, binding):
+    result = _analyze(analyzer, _chain_source(binding))
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_annotated_parameter_is_an_established_instance(analyzer):
+    """An annotation naming a class establishes the parameter holds an instance."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        def install(target: Container, func):
+            target.__len__ = func
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    assert _len_costs(_scope(result, "measure")) == []
+
+
+def test_a_name_that_is_both_an_alias_and_an_instance_stays_conservative(analyzer):
+    """If the name may hold the class itself, the class cannot keep its claim."""
+    binding = (
+        "        A = Container\n"
+        "        A = Container()\n"
+        "        A.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+# ------------------------------------------------------------------------------
+# Review follow-up: alias edges are per scope
+# ------------------------------------------------------------------------------
+
+def test_unrelated_local_alias_does_not_reach_another_scopes_name(analyzer):
+    """A local ``Helper`` in one function does not answer for ``Helper`` in another."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        def unrelated():
+            Helper = Container
+            return Helper
+
+
+        def other():
+            Helper = Container()
+            Helper.__len__ = slow_length
+
+
+        def measure(value: Container):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_local_alias_of_the_class_in_its_own_scope_still_counts(analyzer):
+    """Scope keying must not lose a chain that genuinely reaches the class."""
+    binding = (
+        "        def other():\n"
+        "            Helper = Container\n"
+        "            Helper.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_nested_function_reading_an_enclosing_alias_is_followed(analyzer):
+    """A closure reads the enclosing binding, so the chain continues outward."""
+    binding = (
+        "        def outer():\n"
+        "            A = Container\n"
+        "            def inner():\n"
+        "                A.__len__ = slow_length\n"
+        "            return inner"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_global_declaration_retargets_the_binding(analyzer):
+    """``global A`` makes the write bind the module name, not a local one."""
+    binding = (
+        "        def install():\n"
+        "            global A\n"
+        "            A = Container\n"
+        "\n"
+        "        A.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_nonlocal_declaration_retargets_the_binding(analyzer):
+    """``nonlocal A`` binds the enclosing function's name."""
+    binding = (
+        "        def outer():\n"
+        "            A = None\n"
+        "            def inner():\n"
+        "                nonlocal A\n"
+        "                A = Container\n"
+        "            inner()\n"
+        "            A.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
 
 
 def test_rebinding_another_class_does_not_affect_this_one(analyzer):

@@ -477,6 +477,12 @@ class CostComposer:
         self._module_uncertain: Optional[bool] = None
         self._scope_parent_cache: Optional[Dict[int, ast.AST]] = None
         self._length_mutation_cache: Optional[Tuple[Set[str], bool]] = None
+        self._alias_bindings_cache: Optional[
+            Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]
+        ] = None
+        self._scope_declarations_cache: Dict[int, Dict[str, Set[str]]] = {}
+        self._scope_by_id: Dict[int, ast.AST] = {}
+        self._func_id_by_node: Optional[Dict[int, str]] = None
         # Costs of __len__ methods composed outside the call-graph order, plus
         # the guard that keeps that composition from re-entering itself.
         self._length_method_costs: Dict[str, Optional[FunctionCost]] = {}
@@ -2120,30 +2126,52 @@ class CostComposer:
             "definition, so the object the built-in would call is not established"
         )
 
-    @staticmethod
-    def _alias_sources(module_node: ast.Module) -> Dict[str, Set[str]]:
-        """``name -> names it may have been bound from`` across the module.
+    def _alias_bindings(
+        self, module_node: ast.Module
+    ) -> Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]:
+        """Per-scope bindings of every name, split by whether the value is a bare name.
 
-        Only bindings whose right-hand side is a bare name are edges: those
-        are the ones that can make a second name refer to the same class
-        object. A name bound from several places contributes an edge for each,
-        so reassignment (``Alias = Container`` then ``Alias = Other``) and
-        conditional binding both keep every candidate rather than letting the
-        last one win -- the analysis has no flow sensitivity to choose
-        between them, and dropping one would silently trust a class the
-        rebinding may have changed.
+        Keys are ``(id(scope), name)``. The first map holds the names a name
+        was assigned from -- the edges the alias walk follows. The second
+        holds every other right-hand side, which carries no alias edge but is
+        still evidence about what the name holds: a constructor call makes it
+        an instance, a call to something unknown makes it anything at all.
 
-        Every scope is walked, because a function-local alias of a
-        module-level class rebinds that same class object. The cost is that a
-        local name shadowing a class name is attributed to the class as well;
-        that direction only ever withholds a constant-time claim, so it is
-        the safe way to be wrong.
+        Keying by scope is what keeps a local ``Helper = Container`` in one
+        function from answering for an unrelated ``Helper`` in another. A
+        ``global``/``nonlocal`` declaration re-targets the binding to the
+        scope that owns the name, so the declaration's scope is recorded
+        instead of the writing one.
         """
-        edges: Dict[str, Set[str]] = {}
+        parents = self._scope_parents()
+        names: Dict[Tuple[int, str], Set[str]] = {}
+        others: Dict[Tuple[int, str], List[ast.AST]] = {}
 
-        def link(target: ast.AST, value: ast.AST) -> None:
-            if isinstance(target, ast.Name) and isinstance(value, ast.Name):
-                edges.setdefault(target.id, set()).add(value.id)
+        def owning_scope(node: ast.AST, name: str) -> ast.AST:
+            scope = parents.get(id(node), module_node)
+            for _ in range(_MAX_SCOPE_DEPTH):
+                if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    return scope
+                declared = self._scope_name_declarations(scope)
+                if name in declared["global"]:
+                    return module_node
+                if name in declared["nonlocal"]:
+                    outer = parents.get(id(scope))
+                    while outer is not None and not isinstance(
+                        outer, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ):
+                        outer = parents.get(id(outer))
+                    return outer if outer is not None else module_node
+                return scope
+            return scope
+
+        def link(target: ast.AST, value: ast.AST, site: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                key = (id(owning_scope(site, target.id)), target.id)
+                if isinstance(value, ast.Name):
+                    names.setdefault(key, set()).add(value.id)
+                else:
+                    others.setdefault(key, []).append(value)
                 return
             # ``a, b = first, second`` binds element-wise when both sides are
             # displays of the same length; anything else carries no per-name
@@ -2155,43 +2183,214 @@ class CostComposer:
                     isinstance(elt, ast.Starred) for elt in target.elts + value.elts
                 ):
                     for sub_target, sub_value in zip(target.elts, value.elts):
-                        link(sub_target, sub_value)
+                        link(sub_target, sub_value, site)
 
         for node in ast.walk(module_node):
             if isinstance(node, ast.Assign):
                 for target in node.targets:
-                    link(target, node.value)
+                    link(target, node.value, node)
             elif isinstance(node, ast.AnnAssign):
                 # ``AugAssign`` is deliberately absent: ``a += b`` is
                 # ``a = a + b``, which does not make ``a`` refer to ``b``.
                 if node.value is not None:
-                    link(node.target, node.value)
+                    link(node.target, node.value, node)
             elif isinstance(node, ast.NamedExpr):
-                link(node.target, node.value)
-        return edges
+                link(node.target, node.value, node)
+        return names, others
+
+    def _scope_name_declarations(self, scope: ast.AST) -> Dict[str, Set[str]]:
+        """``global`` and ``nonlocal`` names declared directly in ``scope``."""
+        cached = self._scope_declarations_cache.get(id(scope))
+        if cached is not None:
+            return cached
+        declared: Dict[str, Set[str]] = {"global": set(), "nonlocal": set()}
+        body = getattr(scope, "body", None)
+        if isinstance(body, list):
+            for node in iter_scope_nodes(body):
+                if isinstance(node, ast.Global):
+                    declared["global"].update(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    declared["nonlocal"].update(node.names)
+        self._scope_declarations_cache[id(scope)] = declared
+        return declared
+
+    def _instance_binding_evidence(
+        self, scope: ast.AST, name: str, others: Dict[Tuple[int, str], List[ast.AST]]
+    ) -> str:
+        """Whether ``name`` in ``scope`` provably holds an instance.
+
+        Returns ``"instance"``, ``"class"`` or ``"unknown"``. Setting an
+        attribute on an instance writes the instance's own ``__dict__`` and
+        never changes what ``type(obj).__len__`` reaches, so a rebinding on a
+        proven instance is not a class mutation at all. The evidence is
+        structural, never the spelling of the name: a parameter called
+        ``self`` in a plain function proves nothing, while the first
+        positional parameter of a method is the bound receiver whatever it is
+        called.
+        """
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            info = self.index.functions.get(self._scope_id_of(scope))
+            if info is not None and info.positional_parameters:
+                if info.positional_parameters[0] == name:
+                    owner = info.parent_scope_id or ""
+                    if owner.startswith("class:"):
+                        if info.func_type == "class_method":
+                            # ``cls`` is the class itself, so a rebinding on
+                            # it does change dispatch.
+                            return "class"
+                        if info.func_type != "static_method":
+                            # The bound receiver of anything else a class body
+                            # defines -- method, async method, property,
+                            # generator -- is an instance. Keyed on ownership
+                            # rather than ``func_type == "method"`` so that an
+                            # async method is not mistaken for a plain
+                            # function, and never on the parameter's name.
+                            return "instance"
+            annotation = _receiver_annotation(scope, name)
+            if annotation is not None:
+                inferred = LocalTypeInference.infer_annotation_type(annotation)
+                if inferred in SIZED_BUILTIN_TYPES:
+                    return "instance"
+                if isinstance(annotation, ast.Name) and self._classes_by_name().get(
+                    annotation.id
+                ):
+                    return "instance"
+
+        bindings = others.get((id(scope), name), [])
+        if not bindings:
+            return "unknown"
+        for value in bindings:
+            if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)):
+                return "unknown"
+            callee = value.func.id
+            if callee in SIZED_BUILTIN_TYPES:
+                continue
+            if self._classes_by_name().get(callee):
+                continue
+            return "unknown"
+        return "instance"
+
+    def _scope_id_of(self, scope: ast.AST) -> str:
+        """The ``FunctionIndex`` id of a function scope.
+
+        Built once as a reverse map keyed by node identity; scanning the index
+        per lookup would be linear in the file's function count on every step
+        of the alias walk.
+        """
+        if self._func_id_by_node is None:
+            self._func_id_by_node = {
+                id(info.node): func_id
+                for func_id, info in self.index.functions.items()
+                if info.node is not None
+            }
+        return self._func_id_by_node.get(id(scope), "")
+
+    def _mutation_disposition(
+        self, target: ast.Name, mutation_site: ast.AST
+    ) -> Tuple[str, Set[str]]:
+        """What a ``__len__`` rebinding on ``target`` can be attributed to.
+
+        ``("classes", names)`` when the alias chain reaches classes this
+        source defines, ``("instance", set())`` when every name it reaches
+        provably holds an instance, and ``("unknown", set())`` when it reaches
+        something this analysis cannot place -- a call result, an attribute
+        path, or a name never bound here -- any of which could be a class.
+        """
+        module_node = self.index.module_func.node if self.index.module_func else None
+        if not isinstance(module_node, ast.Module):
+            return "unknown", set()
+        names, others = self._alias_bindings_cached(module_node)
+        parents = self._scope_parents()
+
+        def lookup(start: ast.AST, name: str) -> ast.AST:
+            """The scope a name read at ``start`` is bound in, module last."""
+            scope: Optional[ast.AST] = start
+            for _ in range(_MAX_SCOPE_DEPTH):
+                if scope is None:
+                    return module_node
+                if (id(scope), name) in names or (id(scope), name) in others:
+                    return scope
+                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    info = self.index.functions.get(self._scope_id_of(scope))
+                    if info is not None and name in info.positional_parameters:
+                        return scope
+                if isinstance(scope, ast.Module):
+                    return scope
+                scope = parents.get(id(scope))
+            return module_node
+
+        origin = parents.get(id(mutation_site), module_node)
+        seen: Set[Tuple[int, str]] = set()
+        reached: Set[str] = set()
+        frontier = [(lookup(origin, target.id), target.id)]
+        while frontier:
+            scope, name = frontier.pop()
+            key = (id(scope), name)
+            if key in seen:
+                continue
+            if len(seen) >= _MAX_ALIAS_NAMES:
+                return "unknown", set()
+            seen.add(key)
+            reached.add(name)
+            for source in names.get(key, ()):
+                frontier.append((lookup(scope, source), source))
+
+        class_names = {n for n in reached if self._classes_by_name().get(n)}
+        if class_names:
+            return "classes", class_names
+
+        dispositions = set()
+        for scope_key in seen:
+            scope = self._scope_by_id.get(scope_key[0], module_node)
+            dispositions.add(
+                self._instance_binding_evidence(scope, scope_key[1], others)
+            )
+        if "class" in dispositions:
+            # A classmethod receiver is the class; without knowing which one,
+            # no class keeps its claim.
+            return "unknown", set()
+        if dispositions == {"instance"}:
+            return "instance", set()
+        return "unknown", set()
+
+    def _alias_bindings_cached(
+        self, module_node: ast.Module
+    ) -> Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]:
+        if self._alias_bindings_cache is None:
+            self._alias_bindings_cache = self._alias_bindings(module_node)
+            self._scope_by_id = {
+                id(scope): scope
+                for scope in [module_node]
+                + [
+                    node
+                    for node in ast.walk(module_node)
+                    if isinstance(
+                        node,
+                        (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+                    )
+                ]
+            }
+        return self._alias_bindings_cache
 
     def _length_attribute_mutations(self) -> Tuple[Set[str], bool]:
-        """Names whose ``__len__`` the source rebinds, and whether any rebinding is opaque.
+        """Classes whose ``__len__`` the source rebinds, and whether any rebinding is opaque.
 
-        ``Container.__len__ = f`` and ``del Container.__len__`` change what
-        ``type(obj).__len__`` reaches, and a class body cannot contain them
-        under that spelling, so they are invisible to
-        ``_class_body_binds_length``. Collected once per module.
+        ``Container.__len__ = f``, ``del Container.__len__`` and the
+        ``setattr``/``delattr`` equivalents change what ``type(obj).__len__``
+        reaches, and a class body cannot contain them under that spelling, so
+        they are invisible to ``_class_body_binds_length``. Collected once per
+        module.
 
-        The first element holds the names written to directly together with
-        every name reachable from them through the alias graph, so a chain of
-        any length -- ``Alias1 = Container; Alias2 = Alias1;
-        Alias2.__len__ = f`` -- is attributed back to ``Container``. An alias
-        assigned from more than one name contributes all of them, because
-        reassignment and conditional binding leave more than one possible
-        class and marking only one would pick arbitrarily.
-
-        The second element is set when a rebinding cannot be attributed to a
-        name at all -- the target is a subscript, a call result or an
-        attribute path, ``setattr``/``delattr`` is used with a computed
-        attribute, or the alias chain exceeds its traversal cap -- in which
-        case no source class can be trusted to dispatch to the method its
-        body defines.
+        Every rebinding whose target is a name is classified by
+        ``_mutation_disposition``: the classes its alias chain reaches, a
+        proven instance (whose ``__dict__`` the write lands in, leaving
+        dispatch untouched), or something unplaceable. The first element of
+        the result holds the class names; the second is set when any
+        rebinding is unplaceable -- a target that is not a name at all, a
+        computed ``setattr`` attribute, a name reached through a call result
+        or attribute path, or an alias chain past its cap -- in which case no
+        source class can be trusted to dispatch to the method its body
+        defines.
         """
         if self._length_mutation_cache is None:
             direct: Set[str] = set()
@@ -2200,46 +2399,15 @@ class CostComposer:
             if not isinstance(module_node, ast.Module):
                 opaque = True
             else:
-                aliases = self._alias_sources(module_node)
-                closures: Dict[str, Optional[Set[str]]] = {}
-
-                def chain_of(name: str) -> Optional[Set[str]]:
-                    """Every name ``name`` may stand for, or ``None`` if unresolved.
-
-                    Breadth-first over the alias graph from the rebound name
-                    back towards the names it was assigned from, so
-                    ``Alias2 = Alias1; Alias1 = Container`` attributes a
-                    rebinding of ``Alias2`` to ``Container``. ``seen`` makes a
-                    cycle terminate on its second visit, and the cap bounds a
-                    long or widely branching chain; reaching it returns
-                    ``None`` so the caller reports the rebinding as
-                    unattributable instead of trusting a truncated walk.
-                    """
-                    if name in closures:
-                        return closures[name]
-                    seen: Set[str] = set()
-                    frontier = [name]
-                    while frontier:
-                        current = frontier.pop()
-                        if current in seen:
-                            continue
-                        if len(seen) >= _MAX_ALIAS_NAMES:
-                            closures[name] = None
-                            return None
-                        seen.add(current)
-                        frontier.extend(aliases.get(current, ()))
-                    closures[name] = seen
-                    return seen
-
-                def record(target: ast.AST) -> None:
+                def record(target: ast.AST, site: ast.AST) -> None:
                     nonlocal opaque
-                    if isinstance(target, ast.Name):
-                        chain = chain_of(target.id)
-                        if chain is None:
-                            opaque = True
-                        else:
-                            direct.update(chain)
-                    else:
+                    if not isinstance(target, ast.Name):
+                        opaque = True
+                        return
+                    kind, class_names = self._mutation_disposition(target, site)
+                    if kind == "classes":
+                        direct.update(class_names)
+                    elif kind == "unknown":
                         opaque = True
 
                 for node in ast.walk(module_node):
@@ -2248,7 +2416,7 @@ class CostComposer:
                         and node.attr == "__len__"
                         and isinstance(node.ctx, (ast.Store, ast.Del))
                     ):
-                        record(node.value)
+                        record(node.value, node)
                     elif (
                         isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Name)
@@ -2260,7 +2428,7 @@ class CostComposer:
                             attribute.value, str
                         ):
                             if attribute.value == "__len__":
-                                record(node.args[0])
+                                record(node.args[0], node)
                         else:
                             opaque = True
             self._length_mutation_cache = (direct, opaque)
