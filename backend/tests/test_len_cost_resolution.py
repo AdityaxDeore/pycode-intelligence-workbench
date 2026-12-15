@@ -22,6 +22,7 @@ No test here executes, imports or instantiates the analysed source.
 import ast
 import os
 import textwrap
+import time
 
 import pytest
 
@@ -1650,6 +1651,381 @@ def test_len_rebound_on_a_base_class_is_unresolved(analyzer):
     """))
     assert "outside the class body" in entry["reason"]
     assert "Base.__len__" in entry["reason"]
+
+
+# ------------------------------------------------------------------------------
+# Review follow-up: the alias chain is followed to the class it started from
+#
+# The rebinding map recorded direct assignments and ``record()`` added only a
+# name's immediate aliases, so ``Alias1 = Container; Alias2 = Alias1;
+# Alias2.__len__ = f`` attributed the rebinding to ``Alias2`` and ``Alias1``
+# but never reached ``Container``, leaving its constant-time ``__len__``
+# trusted. The chain is now walked breadth-first with a visited set and a
+# traversal cap.
+# ------------------------------------------------------------------------------
+
+def _chain_source(binding: str, *, receiver: str = "Container", extra: str = "") -> str:
+    """A Container with a constant __len__, a slow replacement, and ``binding``."""
+    return f"""
+        class Container:
+            def __len__(self):
+                return 1
+
+{extra}
+
+        def slow_length(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+{binding}
+
+
+        def measure(value: {receiver}):
+            return len(value)
+    """
+
+
+@pytest.mark.parametrize("hops, binding", [
+    (2, "        Alias1 = Container\n        Alias2 = Alias1\n        Alias2.__len__ = slow_length"),
+    (3, "        A1 = Container\n        A2 = A1\n        A3 = A2\n        A3.__len__ = slow_length"),
+    (4, "        A1 = Container\n        A2 = A1\n        A3 = A2\n        A4 = A3\n        A4.__len__ = slow_length"),
+])
+def test_multi_hop_alias_rebinding_is_attributed_to_the_class(analyzer, hops, binding):
+    """A rebinding reached through N aliases still names the original class."""
+    result = _analyze(analyzer, _chain_source(binding))
+    entry = _assert_unresolved_len(result)
+    assert "Container.__len__" in entry["reason"]
+    assert "outside the class body" in entry["reason"]
+    measure = _scope(result, "measure")
+    assert measure["known_time_complexity"] == "O(1)"
+    assert measure["confidence"] == "LOW"
+
+
+def test_long_alias_chain_is_followed_to_the_class(analyzer):
+    """A chain well past the hand-written cases still resolves within the cap."""
+    links = "\n".join(f"        A{i} = A{i - 1}" for i in range(1, 25))
+    binding = f"        A0 = Container\n{links}\n        A24.__len__ = slow_length"
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_alias_chain_beyond_the_cap_is_reported_unattributable(analyzer):
+    """Exceeding the traversal bound is disclosed, not silently truncated."""
+    links = "\n".join(f"        A{i} = A{i - 1}" for i in range(1, 200))
+    binding = f"        A0 = Container\n{links}\n        A199.__len__ = slow_length"
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "cannot attribute to a class" in entry["reason"]
+
+
+def test_alias_cycle_terminates_and_stays_conservative(analyzer):
+    """A cycle among alias names must not hang, and must still reach the class."""
+    binding = (
+        "        A = Container\n"
+        "        B = A\n"
+        "        A = B\n"
+        "        B.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_alias_cycle_touching_no_class_leaves_the_class_alone(analyzer):
+    """A cycle between names that never reach Container does not mark it."""
+    binding = (
+        "        A = B\n"
+        "        B = A\n"
+        "        A.__len__ = slow_length"
+    )
+    result = _analyze(analyzer, _chain_source(binding))
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_reassigned_alias_marks_every_candidate_class(analyzer):
+    """Without flow sensitivity, both classes the alias may hold are unproven."""
+    extra = "        class Other:\n            def __len__(self):\n                return 1\n"
+    binding = (
+        "        Alias = Container\n"
+        "        Alias = Other\n"
+        "        Alias.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding, extra=extra)))
+    assert "outside the class body" in entry["reason"]
+
+
+def test_conditionally_bound_alias_marks_every_candidate_class(analyzer):
+    """Neither branch can be ruled out, so neither class keeps its claim."""
+    extra = "        class Other:\n            def __len__(self):\n                return 1\n"
+    binding = (
+        "        if flag:\n"
+        "            Alias = Container\n"
+        "        else:\n"
+        "            Alias = Other\n"
+        "        Alias.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding, extra=extra)))
+    assert "outside the class body" in entry["reason"]
+
+
+def test_alias_chain_inside_a_function_still_rebinds_the_class(analyzer):
+    """A local name assigned from a module-level class rebinds that class object."""
+    binding = (
+        "        def install():\n"
+        "            A1 = Container\n"
+        "            A2 = A1\n"
+        "            A2.__len__ = slow_length"
+    )
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "setattr(A2, '__len__', slow_length)",
+    "delattr(A2, '__len__')",
+    "del A2.__len__",
+    "A2.__len__ = slow_length",
+])
+def test_every_mutation_form_follows_the_alias_chain(analyzer, mutation):
+    """The chain is resolved regardless of how the rebinding is spelled."""
+    binding = f"        A1 = Container\n        A2 = A1\n        {mutation}"
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+@pytest.mark.parametrize("binding", [
+    # walrus-bound alias
+    "        A1 = Container\n        (A2 := A1)\n        A2.__len__ = slow_length",
+    # annotated alias
+    "        A1 = Container\n        A2: type = A1\n        A2.__len__ = slow_length",
+    # element-wise tuple unpacking
+    "        A1, _unused = Container, None\n        A2 = A1\n        A2.__len__ = slow_length",
+])
+def test_alias_binding_forms_build_the_chain(analyzer, binding):
+    """Walrus, annotated and destructured bindings all alias the class."""
+    entry = _assert_unresolved_len(_analyze(analyzer, _chain_source(binding)))
+    assert "Container.__len__" in entry["reason"]
+
+
+def test_augmented_assignment_is_not_an_alias(analyzer):
+    """``a += b`` is ``a = a + b``; it does not make ``a`` refer to ``b``."""
+    binding = (
+        "        A1 = Container\n"
+        "        counter = 0\n"
+        "        counter += A1"
+    )
+    result = _analyze(analyzer, _chain_source(binding))
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_alias_chain_on_a_base_class_invalidates_the_inherited_method(analyzer):
+    """A subclass inheriting the rebound method must not keep the old cost."""
+    entry = _assert_unresolved_len(_analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                return 1
+
+
+        class Child(Base):
+            pass
+
+
+        def slow_length(self):
+            total = 0
+            for item in self.items:
+                total += 1
+            return total
+
+
+        A1 = Base
+        A2 = A1
+        A2.__len__ = slow_length
+
+
+        def measure(value: Child):
+            return len(value)
+    """))
+    assert "Base.__len__" in entry["reason"]
+
+
+def test_subclass_with_its_own_length_is_unaffected_by_a_base_alias_rebinding(analyzer):
+    """An established override is what len() reaches, so the base rebinding is moot."""
+    result = _analyze(analyzer, """
+        class Base:
+            def __len__(self):
+                return 1
+
+
+        class Child(Base):
+            def __len__(self):
+                return 2
+
+
+        def slow_length(self):
+            return 1
+
+
+        A1 = Base
+        A2 = A1
+        A2.__len__ = slow_length
+
+
+        def measure(value: Child):
+            return len(value)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(1)"
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_alias_chain_to_an_unrelated_class_leaves_this_one_resolved(analyzer):
+    """Only the class the chain actually reaches loses its evidence."""
+    extra = "        class Other:\n            def __len__(self):\n                return 1\n"
+    binding = (
+        "        A1 = Other\n"
+        "        A2 = A1\n"
+        "        A2.__len__ = slow_length"
+    )
+    result = _analyze(analyzer, _chain_source(binding, extra=extra))
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["known_time_complexity"] == "O(1)"
+    assert measure["analysis_status"] == "COMPLETE"
+    assert measure["confidence"] == "HIGH"
+
+
+def test_alias_without_any_rebinding_keeps_the_class_resolved(analyzer):
+    """Aliasing a class is not by itself a mutation."""
+    binding = "        A1 = Container\n        A2 = A1"
+    result = _analyze(analyzer, _chain_source(binding))
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_alias_rebinding_does_not_disturb_a_builtin_receiver(analyzer):
+    """A proven built-in receiver keeps its constant model regardless."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        Alias1 = Container
+        Alias2 = Alias1
+        Alias2.__len__ = slow_length
+
+
+        def measure(values: list):
+            return len(values)
+    """)
+    measure = _scope(result, "measure")
+    assert _len_costs(measure) == []
+    assert measure["time_complexity"] == "O(1)"
+    assert measure["analysis_status"] == "COMPLETE"
+
+
+def test_alias_rebinding_reaches_a_deferred_callback_receiver(analyzer):
+    """The deferred-lambda path uses the same resolver, so it sees the rebinding."""
+    result = _analyze(analyzer, """
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        Alias1 = Container
+        Alias2 = Alias1
+        Alias2.__len__ = slow_length
+
+
+        def measure(value: Container):
+            callback = lambda: len(value)
+            return callback
+    """)
+    measure = _scope(result, "measure")
+    assert measure["analysis_status"] == "PARTIAL"
+    assert measure["known_time_complexity"] == "O(1)"
+    assert any("deferred_callback" == u["context"] for u in measure["unresolved_costs"])
+
+
+def test_alias_rebinding_is_reported_once_per_call(analyzer):
+    """The chain walk must not duplicate the disclosure or the known cost."""
+    binding = (
+        "        A1 = Container\n"
+        "        A2 = A1\n"
+        "        A3 = A2\n"
+        "        A3.__len__ = slow_length"
+    )
+    result = _analyze(analyzer, _chain_source(binding))
+    measure = _scope(result, "measure")
+    assert len(_len_costs(measure)) == 1
+    assert measure["known_time_complexity"] == "O(1)"
+
+
+def test_alias_resolution_is_deterministic_across_runs(analyzer):
+    """Set-based traversal must not let ordering leak into the reported reason."""
+    binding = (
+        "        A1 = Container\n"
+        "        A2 = A1\n"
+        "        A3 = A2\n"
+        "        A3.__len__ = slow_length"
+    )
+    source = _chain_source(binding)
+    reasons = {
+        _assert_unresolved_len(_analyze(analyzer, source))["reason"] for _ in range(5)
+    }
+    assert len(reasons) == 1
+
+
+def test_long_alias_chain_analysis_stays_bounded(analyzer):
+    """A long chain is answered from one cached walk, not one per len() call."""
+    links = "\n".join(f"        A{i} = A{i - 1}" for i in range(1, 40))
+    calls = "\n".join(f"            len(value{i})" for i in range(30))
+    source = f"""
+        class Container:
+            def __len__(self):
+                return 1
+
+
+        def slow_length(self):
+            return 1
+
+
+        A0 = Container
+{links}
+        A39.__len__ = slow_length
+
+
+        def measure(value: Container):
+            value0 = value1 = value2 = value3 = value4 = value
+            value5 = value6 = value7 = value8 = value9 = value
+            value10 = value11 = value12 = value13 = value14 = value
+            value15 = value16 = value17 = value18 = value19 = value
+            value20 = value21 = value22 = value23 = value24 = value
+            value25 = value26 = value27 = value28 = value29 = value
+{calls}
+            return len(value)
+    """
+    started = time.perf_counter()
+    result = _analyze(analyzer, source)
+    elapsed = time.perf_counter() - started
+    assert _scope(result, "measure")["analysis_status"] == "PARTIAL"
+    # Generous: the point is that the walk is cached and bounded, not a benchmark.
+    assert elapsed < 20.0
 
 
 def test_rebinding_another_class_does_not_affect_this_one(analyzer):

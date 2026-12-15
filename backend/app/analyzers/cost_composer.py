@@ -98,6 +98,12 @@ _MAX_RECEIVER_DEPTH = 4
 # Bounds the work per resolution and terminates on any shape of nesting.
 _MAX_SCOPE_DEPTH = 64
 
+# How many names one ``__len__`` rebinding may be attributed to while the
+# alias chain is followed back to the class it started from. Reaching the cap
+# means the chain was not resolved conclusively, which is reported as an
+# unattributable rebinding rather than silently truncated.
+_MAX_ALIAS_NAMES = 64
+
 # Names whose presence means a binding could be introduced without a visible
 # binding statement, so the recorded name origins are no longer exhaustive.
 _NAMESPACE_OPAQUE_NAMES: Set[str] = {
@@ -1796,6 +1802,56 @@ class CostComposer:
             "definition, so the object the built-in would call is not established"
         )
 
+    @staticmethod
+    def _alias_sources(module_node: ast.Module) -> Dict[str, Set[str]]:
+        """``name -> names it may have been bound from`` across the module.
+
+        Only bindings whose right-hand side is a bare name are edges: those
+        are the ones that can make a second name refer to the same class
+        object. A name bound from several places contributes an edge for each,
+        so reassignment (``Alias = Container`` then ``Alias = Other``) and
+        conditional binding both keep every candidate rather than letting the
+        last one win -- the analysis has no flow sensitivity to choose
+        between them, and dropping one would silently trust a class the
+        rebinding may have changed.
+
+        Every scope is walked, because a function-local alias of a
+        module-level class rebinds that same class object. The cost is that a
+        local name shadowing a class name is attributed to the class as well;
+        that direction only ever withholds a constant-time claim, so it is
+        the safe way to be wrong.
+        """
+        edges: Dict[str, Set[str]] = {}
+
+        def link(target: ast.AST, value: ast.AST) -> None:
+            if isinstance(target, ast.Name) and isinstance(value, ast.Name):
+                edges.setdefault(target.id, set()).add(value.id)
+                return
+            # ``a, b = first, second`` binds element-wise when both sides are
+            # displays of the same length; anything else carries no per-name
+            # evidence.
+            if isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                value, (ast.Tuple, ast.List)
+            ):
+                if len(target.elts) == len(value.elts) and not any(
+                    isinstance(elt, ast.Starred) for elt in target.elts + value.elts
+                ):
+                    for sub_target, sub_value in zip(target.elts, value.elts):
+                        link(sub_target, sub_value)
+
+        for node in ast.walk(module_node):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    link(target, node.value)
+            elif isinstance(node, ast.AnnAssign):
+                # ``AugAssign`` is deliberately absent: ``a += b`` is
+                # ``a = a + b``, which does not make ``a`` refer to ``b``.
+                if node.value is not None:
+                    link(node.target, node.value)
+            elif isinstance(node, ast.NamedExpr):
+                link(node.target, node.value)
+        return edges
+
     def _length_attribute_mutations(self) -> Tuple[Set[str], bool]:
         """Names whose ``__len__`` the source rebinds, and whether any rebinding is opaque.
 
@@ -1804,14 +1860,20 @@ class CostComposer:
         under that spelling, so they are invisible to
         ``_class_body_binds_length``. Collected once per module.
 
-        The first element holds the names written to directly, together with
-        any name a plain assignment aliases to one of them, so
-        ``Alias = Container; Alias.__len__ = f`` is attributed to
-        ``Container``. The second is set when a rebinding cannot be attributed
-        to a name at all -- the target is a subscript, a call result or an
-        attribute path, or ``setattr``/``delattr`` is used with a computed
-        attribute -- in which case no source class can be trusted to dispatch
-        to the method its body defines.
+        The first element holds the names written to directly together with
+        every name reachable from them through the alias graph, so a chain of
+        any length -- ``Alias1 = Container; Alias2 = Alias1;
+        Alias2.__len__ = f`` -- is attributed back to ``Container``. An alias
+        assigned from more than one name contributes all of them, because
+        reassignment and conditional binding leave more than one possible
+        class and marking only one would pick arbitrarily.
+
+        The second element is set when a rebinding cannot be attributed to a
+        name at all -- the target is a subscript, a call result or an
+        attribute path, ``setattr``/``delattr`` is used with a computed
+        attribute, or the alias chain exceeds its traversal cap -- in which
+        case no source class can be trusted to dispatch to the method its
+        body defines.
         """
         if self._length_mutation_cache is None:
             direct: Set[str] = set()
@@ -1820,18 +1882,45 @@ class CostComposer:
             if not isinstance(module_node, ast.Module):
                 opaque = True
             else:
-                aliases: Dict[str, Set[str]] = {}
-                for node in ast.walk(module_node):
-                    if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
-                        for target in node.targets:
-                            if isinstance(target, ast.Name):
-                                aliases.setdefault(target.id, set()).add(node.value.id)
+                aliases = self._alias_sources(module_node)
+                closures: Dict[str, Optional[Set[str]]] = {}
+
+                def chain_of(name: str) -> Optional[Set[str]]:
+                    """Every name ``name`` may stand for, or ``None`` if unresolved.
+
+                    Breadth-first over the alias graph from the rebound name
+                    back towards the names it was assigned from, so
+                    ``Alias2 = Alias1; Alias1 = Container`` attributes a
+                    rebinding of ``Alias2`` to ``Container``. ``seen`` makes a
+                    cycle terminate on its second visit, and the cap bounds a
+                    long or widely branching chain; reaching it returns
+                    ``None`` so the caller reports the rebinding as
+                    unattributable instead of trusting a truncated walk.
+                    """
+                    if name in closures:
+                        return closures[name]
+                    seen: Set[str] = set()
+                    frontier = [name]
+                    while frontier:
+                        current = frontier.pop()
+                        if current in seen:
+                            continue
+                        if len(seen) >= _MAX_ALIAS_NAMES:
+                            closures[name] = None
+                            return None
+                        seen.add(current)
+                        frontier.extend(aliases.get(current, ()))
+                    closures[name] = seen
+                    return seen
 
                 def record(target: ast.AST) -> None:
                     nonlocal opaque
                     if isinstance(target, ast.Name):
-                        direct.add(target.id)
-                        direct.update(aliases.get(target.id, set()))
+                        chain = chain_of(target.id)
+                        if chain is None:
+                            opaque = True
+                        else:
+                            direct.update(chain)
                     else:
                         opaque = True
 
