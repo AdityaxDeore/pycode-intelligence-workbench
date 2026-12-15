@@ -34,6 +34,7 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 | Tier 1: Pre-Parse Validation                                                  |
 | - Byte size check: len(code.encode("utf-8")) <= MAX_CODE_LENGTH_BYTES (100KB) |
 | - Line count check: len(code.splitlines()) <= MAX_CODE_LINES (3,000 lines)    |
+| - Delimiter nesting check: bracket depth <= MAX_BRACKET_NESTING (128 levels)  |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
@@ -61,14 +62,15 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 |---|---|---|---|---|
 | **Source Byte Size** | `100,000` bytes (~100 KB) | `settings.MAX_CODE_LENGTH_BYTES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
 | **Source Line Count** | `3,000` lines | `settings.MAX_CODE_LINES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
+| **Bracket Nesting Depth** | `128` levels | `settings.MAX_BRACKET_NESTING` (`backend/app/core/config.py`) | Before `ast.parse()` (Tokenizer scan) | `SyntaxErrorInfo` (offending token line, col) |
 | **AST Node Count** | `10,000` nodes | `SafeASTParser.MAX_AST_NODES` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
 | **AST Nesting Depth** | `200` levels | `SafeASTParser.MAX_AST_DEPTH` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
 
 ### 2.2 Critical Implementation Details
 
-1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES` and `MAX_CODE_LINES`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
+1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES`, `MAX_CODE_LINES`, and `MAX_BRACKET_NESTING`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, post-parse AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
 2. **Iterative Stack Traversal**: Post-parse validation iterates child nodes using an explicit Python list stack (`stack = [(tree, 1)]`). This design strictly avoids recursive function calls in Python, preventing Python call-stack exhaustion when inspecting deep syntax trees.
-3. **Parser Protection Boundary**: Post-parse AST validation occurs *after* `ast.parse()` has already completed. Therefore, post-parse validation protects subsequent analysis modules from processing malicious or pathological trees, but it does not protect `ast.parse()` itself from CPython parser-level resource exhaustion if pathological syntax causes a crash inside the CPython C-extension parser.
+3. **Parser Protection Boundary**: Before `ast.parse()` runs, `SafeASTParser._check_nesting_depth()` performs a tokenizer-aware bracket depth scan (`tokenize.generate_tokens`) so delimiters inside comments and string literals are ignored while pathological bracket nesting is rejected before CPython's C-extension parser constructs an AST. Post-parse validation (`MAX_AST_NODES`, `MAX_AST_DEPTH`) then bounds all downstream analyzers.
 
 ---
 

@@ -358,7 +358,7 @@ def greet(name):
 def test_19_print_primitive_collection_linear_time(analyzer: ComplexityAnalyzer):
     """Test 19: print() of a collection traverses elements in O(n) time."""
     code = """
-def display_results(items):
+def display_results(items: list[int]):
     print(items)
 """
     tree = ast.parse(code)
@@ -1520,7 +1520,9 @@ def process(n):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert res.known_time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
 
@@ -1538,7 +1540,9 @@ def process(n, sys):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert res.known_time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
 
@@ -1560,6 +1564,24 @@ def process(n):
     assert res.time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
+
+
+def test_81a_print_collection_mutated_with_custom_object_is_unresolved(analyzer: ComplexityAnalyzer):
+    """A collection mutated with a custom object must not be treated as primitive."""
+    code = """
+class Custom:
+    def __str__(self):
+        return "custom"
+
+def process(n):
+    items = [0] * n
+    items.append(Custom())
+    print(items)
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
 
 def test_82_recursive_shared_allocation_passed_bounds_heap(analyzer: ComplexityAnalyzer):
     """Test 82: Recursive object identity - Shared allocation passed across recursive frames

@@ -211,7 +211,37 @@ def _name_is_rebound(scope: Optional[ast.AST], name: str) -> bool:
     return False
 
 
-def _is_builtin_container_expr(node: Optional[ast.AST], scope: Optional[ast.AST]) -> bool:
+def _name_is_rebound_in_enclosing_functions(scope, name, index) -> bool:
+    """Check current and enclosing function scopes for a binding of name."""
+    if _name_is_rebound(scope, name):
+        return True
+    if scope is None or index is None:
+        return False
+
+    current = next(
+        (info for info in index.functions.values() if info.node is scope),
+        None,
+    )
+    parent_id = current.parent_scope_id if current else None
+    visited = set()
+
+    while parent_id and parent_id not in visited:
+        visited.add(parent_id)
+        parent = index.functions.get(parent_id)
+        if parent is None:
+            break
+        if name in parent.local_variables or name in parent.shadowed_names:
+            return True
+        parent_id = parent.parent_scope_id
+
+    return False
+
+
+def _is_builtin_container_expr(
+    node: Optional[ast.AST],
+    scope: Optional[ast.AST],
+    index=None,
+) -> bool:
     """Return True when evaluating ``node`` provably yields a built-in list, dict or set."""
     if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
         return True
@@ -224,11 +254,11 @@ def _is_builtin_container_expr(node: Optional[ast.AST], scope: Optional[ast.AST]
         return False
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         func = node.func.id
-        return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound(scope, func)
+        return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound_in_enclosing_functions(scope, func, index)
     return False
 
 
-def _is_builtin_container_local(scope: Optional[ast.AST], name: str) -> bool:
+def _is_builtin_container_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
     """Return True when ``name`` is provably a built-in list, dict or set in ``scope``.
 
     The evidence is either a ``list``/``dict``/``set`` annotation (``List[int]``
@@ -260,7 +290,7 @@ def _is_builtin_container_local(scope: Optional[ast.AST], name: str) -> bool:
         if _binds_name_without_name_node(node, name):
             return False
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            if len(node.targets) != 1 or not _is_builtin_container_expr(node.value, scope):
+            if len(node.targets) != 1 or not _is_builtin_container_expr(node.value, scope, index):
                 return False
             accepted.add(id(node.targets[0]))
             bound = True
@@ -959,16 +989,36 @@ class CostComposer:
                 local_alloc_class = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
                 cost.detected_patterns.append(f"Auxiliary memory allocation: {local_alloc_class.big_o}")
 
-            # 2. Peak live heap: caller allocations simultaneously active with helper execution
+            # 2. Peak live heap: caller allocations and temporary call arguments
+            # remain live while the callee executes.
             peak_live_heap_class = local_alloc_class
             for site in self.call_graph.call_sites:
-                if site.caller_id == func_id and site.callee_id:
-                    callee_cost = self.computed_costs.get(site.callee_id)
-                    if callee_cost:
-                        callee_heap = ComplexityClass.from_big_o(callee_cost.space_breakdown.peak_live_heap)
-                        # While helper executes, caller frame remains suspended with its local allocations live
-                        simul_heap = ComplexityClass.dominant_of(local_alloc_class, callee_heap)
-                        peak_live_heap_class = ComplexityClass.dominant_of(peak_live_heap_class, simul_heap)
+                if site.caller_id != func_id:
+                    continue
+
+                _, arg_space, _, _ = self._evaluate_call_argument_profile(
+                    site.call_node, func_id
+                )
+                simul_heap = ComplexityClass.dominant_of(
+                    local_alloc_class, arg_space
+                )
+
+                callee_cost = (
+                    self.computed_costs.get(site.callee_id)
+                    if site.callee_id
+                    else None
+                )
+                if callee_cost:
+                    callee_heap = ComplexityClass.from_big_o(
+                        callee_cost.space_breakdown.peak_live_heap
+                    )
+                    simul_heap = ComplexityClass.dominant_of(
+                        simul_heap, callee_heap
+                    )
+
+                peak_live_heap_class = ComplexityClass.dominant_of(
+                    peak_live_heap_class, simul_heap
+                )
 
             # 3. Retained output space (with alias tracking)
             retained_output_class = ComplexityClass.constant()
@@ -1185,8 +1235,8 @@ class CostComposer:
                         cost.analysis_complete = False
                         cost.analysis_status = "PARTIAL"
                         cost.limitations.append(f"Enclosed loop call: {reason}")
-                        if site.callee_name == "sum":
-                            loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
+                        if site.is_builtin and c_cost.category not in ("unknown", "unsupported"):
+                            max_combined = ComplexityClass.dominant_of(max_combined, c_cost)
                     else:
                         if site.is_in_async_loop:
                             scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
@@ -1309,39 +1359,307 @@ class CostComposer:
 
         return total_loop_cost, reasoning
 
+    def _is_unannotated_parameter(
+        self, node: Optional[ast.AST], scope: Optional[ast.AST]
+    ) -> bool:
+        """Identify an unannotated parameter in the current function."""
+        if not isinstance(node, ast.Name) or not isinstance(
+            scope, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            return False
+
+        parameters = (
+            list(scope.args.posonlyargs)
+            + list(scope.args.args)
+            + list(scope.args.kwonlyargs)
+        )
+        if scope.args.vararg is not None:
+            parameters.append(scope.args.vararg)
+        if scope.args.kwarg is not None:
+            parameters.append(scope.args.kwarg)
+
+        return any(
+            parameter.arg == node.id and parameter.annotation is None
+            for parameter in parameters
+        )
+
+    def _known_scalar_type(self, node: Optional[ast.AST], scope: Optional[ast.AST]) -> str:
+        """Conservatively identify primitive scalar types without executing user code."""
+        if node is None:
+            return "unknown"
+
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return "str"
+            if isinstance(node.value, bool):
+                return "bool"
+            if isinstance(node.value, int):
+                return "int"
+            if isinstance(node.value, float):
+                return "float"
+            return "unknown"
+
+        if isinstance(node, ast.JoinedStr):
+            return "str"
+
+        if isinstance(node, ast.Name):
+            # Variables introduced by range(...) loops are integers,
+            # provided the built-in range name has not been rebound.
+            if scope is not None and not _name_is_rebound(scope, "range"):
+                for statement in iter_scope_nodes(scope.body):
+                    if (
+                        isinstance(statement, (ast.For, ast.AsyncFor))
+                        and isinstance(statement.target, ast.Name)
+                        and statement.target.id == node.id
+                        and isinstance(statement.iter, ast.Call)
+                        and isinstance(statement.iter.func, ast.Name)
+                        and statement.iter.func.id == "range"
+                    ):
+                        return "int"
+
+            annotation = _receiver_annotation(scope, node.id)
+            if annotation is not None:
+                inferred = LocalTypeInference.infer_annotation_type(annotation)
+                if inferred in ("str", "int", "float", "bool"):
+                    return inferred
+
+            # Infer parameter types only from explicit primitive literal defaults.
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                parameters = list(scope.args.posonlyargs) + list(scope.args.args)
+                defaults = scope.args.defaults
+                default_offset = len(parameters) - len(defaults)
+
+                for index, parameter in enumerate(parameters):
+                    if parameter.arg == node.id and index >= default_offset:
+                        default = defaults[index - default_offset]
+                        inferred = self._known_scalar_type(default, None)
+                        if inferred in ("str", "int", "float", "bool"):
+                            return inferred
+
+                keyword_defaults = dict(
+                    zip(
+                        (arg.arg for arg in scope.args.kwonlyargs),
+                        scope.args.kw_defaults,
+                    )
+                )
+                default = keyword_defaults.get(node.id)
+                if default is not None:
+                    inferred = self._known_scalar_type(default, None)
+                    if inferred in ("str", "int", "float", "bool"):
+                        return inferred
+
+            # Accept only names whose assignments all use primitive literals.
+            assigned_types = []
+            if scope is not None:
+                for statement in iter_scope_nodes(scope.body):
+                    if isinstance(statement, ast.Assign) and any(
+                        isinstance(target, ast.Name) and target.id == node.id
+                        for target in statement.targets
+                    ):
+                        assigned_types.append(self._known_scalar_type(statement.value, None))
+                    elif (
+                        isinstance(statement, ast.AnnAssign)
+                        and isinstance(statement.target, ast.Name)
+                        and statement.target.id == node.id
+                    ):
+                        if statement.annotation is not None:
+                            inferred = LocalTypeInference.infer_annotation_type(statement.annotation)
+                            if inferred in ("str", "int", "float", "bool"):
+                                assigned_types.append(inferred)
+                        if statement.value is not None:
+                            assigned_types.append(self._known_scalar_type(statement.value, None))
+            if assigned_types and all(t == assigned_types[0] for t in assigned_types):
+                return assigned_types[0]
+            return "unknown"
+
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            annotation = _receiver_annotation(scope, node.value.id)
+            if (
+                isinstance(annotation, ast.Subscript)
+                and isinstance(annotation.value, ast.Name)
+                and annotation.value.id in ("list", "tuple", "set", "Sequence")
+                and isinstance(annotation.slice, ast.Name)
+                and annotation.slice.id in ("str", "int", "float", "bool")
+            ):
+                return annotation.slice.id
+
+        if isinstance(node, ast.BinOp):
+            left = self._known_scalar_type(node.left, scope)
+            right = self._known_scalar_type(node.right, scope)
+            if isinstance(node.op, ast.Add) and left == right == "str":
+                return "str"
+            if isinstance(node.op, ast.Mult):
+                if (left == "str" and right == "int") or (right == "str" and left == "int"):
+                    return "str"
+                if left == "str" and self._is_unannotated_parameter(node.right, scope):
+                    return "str"
+                if right == "str" and self._is_unannotated_parameter(node.left, scope):
+                    return "str"
+            return "unknown"
+
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("str", "repr", "format") and not _name_is_rebound(scope, node.func.id):
+                return "str"
+            if node.func.id == "int" and not _name_is_rebound(scope, "int"):
+                return "int"
+        return "unknown"
+
+    def _argument_string_cost(
+        self, node: ast.AST, scope: Optional[ast.AST]
+    ) -> Tuple[ComplexityClass, ComplexityClass, bool, str]:
+        """Estimate dynamic string construction time and temporary space from AST evidence."""
+        linear = ComplexityClass.linear()
+
+        if isinstance(node, ast.JoinedStr):
+            dynamic = False
+            for value in node.values:
+                if not isinstance(value, ast.FormattedValue):
+                    continue
+                value_type = self._known_scalar_type(value.value, scope)
+                if value_type not in ("str", "int", "float", "bool"):
+                    return (
+                        ComplexityClass.unknown("unknown f-string conversion"),
+                        ComplexityClass.unknown("unknown f-string conversion"),
+                        False,
+                        "Dynamic f-string field may invoke custom __format__ or __str__",
+                    )
+                if value_type == "str" and not (
+                    isinstance(value.value, ast.Constant)
+                ):
+                    dynamic = True
+                if value.conversion not in (-1, ord("s"), ord("r"), ord("a")):
+                    return (
+                        ComplexityClass.unknown("unsupported f-string conversion"),
+                        ComplexityClass.unknown("unsupported f-string conversion"),
+                        False,
+                        "F-string conversion cannot be bounded safely",
+                    )
+            if dynamic:
+                return linear, linear, True, "Dynamic f-string constructs an input-sized temporary string"
+            return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left_type = self._known_scalar_type(node.left, scope)
+            right_type = self._known_scalar_type(node.right, scope)
+            if left_type == "str" or right_type == "str":
+                if left_type != "str" or right_type != "str":
+                    return (
+                        ComplexityClass.unknown("unproven string concatenation operands"),
+                        ComplexityClass.unknown("unproven string concatenation operands"),
+                        False,
+                        "String concatenation has an operand whose type is not proven",
+                    )
+                dynamic = not (
+                    isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+                    and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)
+                )
+                if dynamic:
+                    return linear, linear, True, "String concatenation creates an input-sized temporary string"
+                return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            left_type = self._known_scalar_type(node.left, scope)
+            right_type = self._known_scalar_type(node.right, scope)
+            if left_type == "str" or right_type == "str":
+                unannotated_multiplier = (
+                    left_type == "str"
+                    and self._is_unannotated_parameter(node.right, scope)
+                ) or (
+                    right_type == "str"
+                    and self._is_unannotated_parameter(node.left, scope)
+                )
+                if not (
+                    (left_type == "str" and right_type == "int")
+                    or (right_type == "str" and left_type == "int")
+                    or unannotated_multiplier
+                ):
+                    return (
+                        ComplexityClass.unknown("unproven string repetition operands"),
+                        ComplexityClass.unknown("unproven string repetition operands"),
+                        False,
+                        "String repetition requires a proven string and integer operand",
+                    )
+                multiplier = node.right if left_type == "str" else node.left
+                string_value = node.left if left_type == "str" else node.right
+                if isinstance(multiplier, ast.Constant) and isinstance(multiplier.value, int):
+                    if isinstance(string_value, ast.Constant):
+                        return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+                    return linear, linear, True, "String repetition copies a dynamically sized string"
+                if isinstance(string_value, ast.Constant) and string_value.value == "":
+                    return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+                return linear, linear, True, "String repetition creates an input-sized temporary string"
+
+        return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+    def _iter_eager_argument_nodes(self, node: ast.AST):
+        """Yield nodes evaluated immediately when an argument expression is evaluated."""
+        if isinstance(node, ast.Lambda):
+            # Lambda bodies are deferred; defaults are evaluated at creation time.
+            for default in node.args.defaults:
+                yield from self._iter_eager_argument_nodes(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    yield from self._iter_eager_argument_nodes(default)
+            return
+
+        if isinstance(node, ast.GeneratorExp):
+            # Only the outermost iterable is evaluated when the generator is created.
+            if node.generators:
+                yield from self._iter_eager_argument_nodes(node.generators[0].iter)
+            return
+
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from self._iter_eager_argument_nodes(child)
+
+    def _evaluate_call_argument_profile(
+        self, call_node: Optional[ast.Call], caller_id: str
+    ) -> Tuple[ComplexityClass, ComplexityClass, bool, str]:
+        """Return time and temporary-space costs for eager positional and keyword arguments."""
+        if call_node is None:
+            return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        caller_info = self.index.functions.get(caller_id)
+        scope = caller_info.node if caller_info else (
+            self.index.module_func.node if self.index.module_func else None
+        )
+
+        expressions = list(call_node.args)
+        expressions.extend(keyword.value for keyword in call_node.keywords)
+
+        time_cost = ComplexityClass.constant()
+        space_cost = ComplexityClass.constant()
+        complete = True
+        reasons = []
+
+        for expression in expressions:
+            for child in self._iter_eager_argument_nodes(expression):
+                if isinstance(child, (ast.BinOp, ast.JoinedStr)):
+                    child_time, child_space, child_complete, reason = (
+                        self._argument_string_cost(child, scope)
+                    )
+                    time_cost = ComplexityClass.dominant_of(time_cost, child_time)
+                    space_cost = ComplexityClass.dominant_of(space_cost, child_space)
+                    if not child_complete:
+                        complete = False
+                    if reason:
+                        reasons.append(reason)
+
+        return time_cost, space_cost, complete, "; ".join(dict.fromkeys(reasons))
+
     def _evaluate_nested_call_args(
         self, call_node: Optional[ast.Call]
     ) -> Tuple[ComplexityClass, bool, str]:
-        """Evaluates computational cost of evaluating argument expressions at call site."""
-        if not call_node or not call_node.args:
-            return ComplexityClass.constant(), True, ""
+        """Compatibility wrapper for deferred generator/coroutine argument analysis."""
+        time_cost, _, complete, reason = self._evaluate_call_argument_profile(
+            call_node, ""
+        )
+        description = f"Call arguments evaluated in {time_cost.big_o}"
+        if reason:
+            description += f": {reason}"
+        return time_cost, complete, description
 
-        max_arg_cost = ComplexityClass.constant()
-        for arg in call_node.args:
-            for child in ast.walk(arg):
-                if isinstance(child, ast.Call):
-                    cname = ""
-                    if isinstance(child.func, ast.Name):
-                        cname = child.func.id
-                    elif isinstance(child.func, ast.Attribute):
-                        cname = child.func.attr
-
-                    # Look up user function
-                    found_cost = None
-                    for fid, fcost in self.computed_costs.items():
-                        if fcost.name == cname and fid != "<module>":
-                            found_cost = fcost.time_complexity
-                            break
-
-                    if found_cost is not None:
-                        max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, found_cost)
-                    elif cname in BUILTIN_COST_MODEL:
-                        max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, BUILTIN_COST_MODEL[cname])
-
-        return max_arg_cost, True, f"Call arguments evaluated in {max_arg_cost.big_o}"
-
-    @staticmethod
-    def _extract_int_constant(node: ast.AST) -> Optional[int]:
+    def _extract_int_constant(self, node: ast.AST) -> Optional[int]:
         if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return node.value
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
@@ -1368,7 +1686,7 @@ class CostComposer:
                 )
             if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
-            if _is_builtin_container_local(scope_node, receiver_name):
+            if _is_builtin_container_local(scope_node, receiver_name, self.index):
                 return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
             target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
             return (
@@ -2929,52 +3247,287 @@ class CostComposer:
         call = site.call_node
 
         if fname == "print":
-            has_custom_stream = False
-            if call and call.keywords:
-                for kw in call.keywords:
-                    if kw.arg == "file" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
-                        if isinstance(kw.value, ast.Attribute) and kw.value.attr in ("stdout", "stderr"):
-                            pass
-                        else:
-                            has_custom_stream = True
+            scope_info = self.index.functions.get(site.caller_id)
+            scope = scope_info.node if scope_info else (
+                self.index.module_func.node if self.index.module_func else None
+            )
+            module_tree = (
+                self.index.module_func.node if self.index.module_func else None
+            )
 
-            if has_custom_stream:
-                return ComplexityClass.unknown("custom stream writer on print()"), False, "print() to custom file/stream object has unresolved write() cost"
+            def module_name_rebound(name):
+                if module_tree is None:
+                    return True
+                for node in ast.walk(module_tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                        return True
+                    if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                        return True
+                return False
 
-            has_container_arg = False
-            has_unresolved_arg = False
-            unresolved_arg_name = ""
+            # A stream is trusted only when its binding is established by a
+            # direct sys import and has not been shadowed or redirected.
+            def is_standard_stream(expr):
+                if scope is None or module_tree is None:
+                    return False
 
-            if call and call.args:
-                for arg in call.args:
-                    if isinstance(arg, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp)):
-                        has_container_arg = True
-                    elif isinstance(arg, ast.Name):
-                        if any(kw in arg.id.lower() for kw in ("arr", "list", "items", "matrix", "grid", "data")):
-                            has_container_arg = True
-                        elif any(kw in arg.id.lower() for kw in ("obj", "entity", "model", "record", "custom")):
-                            has_unresolved_arg = True
-                            unresolved_arg_name = arg.id
-                    elif isinstance(arg, ast.Call):
-                        has_unresolved_arg = True
-                        unresolved_arg_name = ast.unparse(arg) if hasattr(ast, "unparse") else "call"
+                # A module-level stream reassignment or redirect makes the
+                # standard stream identity uncertain.
+                for node in ast.walk(module_tree):
+                    if (
+                        isinstance(node, ast.Assign)
+                        and any(
+                            isinstance(target, ast.Attribute)
+                            and target.attr in ("stdout", "stderr")
+                            and isinstance(target.value, ast.Name)
+                            for target in node.targets
+                        )
+                    ):
+                        return False
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in ("redirect_stdout", "redirect_stderr")
+                    ):
+                        return False
 
-            if has_unresolved_arg:
+                if expr is None:
+                    return True  # default sys.stdout, unless redirected above
+
+                if isinstance(expr, ast.Constant) and expr.value is None:
+                    return True
+
+                if isinstance(expr, ast.Attribute) and expr.attr in ("stdout", "stderr"):
+                    if not isinstance(expr.value, ast.Name):
+                        return False
+                    alias = expr.value.id
+                    imported = any(
+                        isinstance(node, ast.Import)
+                        and any(
+                            item.name == "sys"
+                            and (item.asname or "sys") == alias
+                            for item in node.names
+                        )
+                        for node in ast.walk(module_tree)
+                    )
+                    return (
+                        imported
+                        and not _name_is_rebound(scope, alias)
+                        and not any(
+                            isinstance(node, ast.Name)
+                            and node.id == alias
+                            and isinstance(node.ctx, (ast.Store, ast.Del))
+                            for node in ast.walk(module_tree)
+                        )
+                    )
+
+                if isinstance(expr, ast.Name):
+                    alias = expr.id
+                    imported = any(
+                        isinstance(node, ast.ImportFrom)
+                        and node.module == "sys"
+                        and any(
+                            item.name in ("stdout", "stderr")
+                            and (item.asname or item.name) == alias
+                            for item in node.names
+                        )
+                        for node in ast.walk(module_tree)
+                    )
+                    return (
+                        imported
+                        and not _name_is_rebound(scope, alias)
+                        and not any(
+                            isinstance(node, ast.Name)
+                            and node.id == alias
+                            and isinstance(node.ctx, (ast.Store, ast.Del))
+                            for node in ast.walk(module_tree)
+                        )
+                    )
+
+                return False
+
+            stream_expr = None
+            if call:
+                for keyword in call.keywords:
+                    if keyword.arg == "file":
+                        stream_expr = keyword.value
+                        break
+
+            if not is_standard_stream(stream_expr):
                 return (
-                    ComplexityClass.unknown(f"unresolved representation for '{unresolved_arg_name}'"),
+                    ComplexityClass.unknown("custom print() stream writer is unresolved"),
                     False,
-                    f"print() with custom object or call '{unresolved_arg_name}' has unresolved __str__/__repr__ cost",
+                    "custom print() stream identity or write() cost is unresolved",
                 )
 
-            if has_container_arg:
-                return ComplexityClass.linear(), True, "print() formatting and stream write proportional to container size O(n) (assuming primitive element representation)"
-            return ComplexityClass.constant(), True, "print() with scalar/constant arguments evaluates in O(1) (assuming bounded output stream write)"
+            if call:
+                for arg in call.args:
+                    if isinstance(arg, ast.Constant):
+                        continue
+
+                    scalar_type = self._known_scalar_type(arg, scope)
+                    if scalar_type in ("str", "int", "float", "bool"):
+                        continue
+
+                    if isinstance(arg, (ast.List, ast.Tuple, ast.Set)):
+                        elements = list(arg.elts)
+                        if all(
+                            isinstance(item, ast.Constant)
+                            or self._known_scalar_type(item, scope)
+                            in ("str", "int", "float", "bool")
+                            for item in elements
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a literal primitive collection in O(n)",
+                            )
+
+                    if isinstance(arg, ast.Dict):
+                        elements = list(arg.keys) + list(arg.values)
+                        if all(
+                            item is None
+                            or isinstance(item, ast.Constant)
+                            or self._known_scalar_type(item, scope)
+                            in ("str", "int", "float", "bool")
+                            for item in elements
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a literal primitive dictionary in O(n)",
+                            )
+
+                    if isinstance(arg, ast.Name):
+                        annotation = _receiver_annotation(scope, arg.id)
+                        primitive_types = ("int", "str", "float", "bool")
+
+                        # Do not assume primitive contents if the collection
+                        # is mutated through an operation we cannot prove safe.
+                        mutating_methods = {
+                            "append", "extend", "insert", "add",
+                            "update", "setdefault",
+                        }
+                        has_unproven_mutation = any(
+                            (
+                                isinstance(node, ast.Call)
+                                and isinstance(node.func, ast.Attribute)
+                                and isinstance(node.func.value, ast.Name)
+                                and node.func.value.id == arg.id
+                                and node.func.attr in mutating_methods
+                            )
+                            or (
+                                isinstance(node, ast.Subscript)
+                                and isinstance(node.value, ast.Name)
+                                and node.value.id == arg.id
+                                and isinstance(node.ctx, (ast.Store, ast.Del))
+                            )
+                            or (
+                                isinstance(node, ast.AugAssign)
+                                and isinstance(node.target, ast.Name)
+                                and node.target.id == arg.id
+                            )
+                            for node in ast.walk(scope)
+                        )
+                        if (
+                            not has_unproven_mutation
+                            and _is_builtin_container_local(scope, arg.id, self.index)
+                            and isinstance(annotation, ast.Subscript)
+                            and isinstance(annotation.slice, ast.Name)
+                            and annotation.slice.id in primitive_types
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats an annotated primitive collection in O(n)",
+                            )
+
+                        # Also accept local containers whose every construction
+                        # is visibly populated with primitive values.
+                        bindings = []
+                        for node in ast.walk(scope):
+                            if isinstance(node, ast.Assign) and any(
+                                isinstance(target, ast.Name) and target.id == arg.id
+                                for target in node.targets
+                            ):
+                                bindings.append(node.value)
+                            elif (
+                                isinstance(node, ast.AnnAssign)
+                                and isinstance(node.target, ast.Name)
+                                and node.target.id == arg.id
+                                and node.value is not None
+                            ):
+                                bindings.append(node.value)
+
+                        def primitive_value(value):
+                            return (
+                                isinstance(value, ast.Constant)
+                                or self._known_scalar_type(value, scope) in primitive_types
+                            )
+
+                        def primitive_container(value):
+                            if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                                return all(primitive_value(item) for item in value.elts)
+                            if isinstance(value, ast.Dict):
+                                return all(
+                                    item is None or primitive_value(item)
+                                    for item in list(value.keys) + list(value.values)
+                                )
+                            if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mult):
+                                sequence = value.left if isinstance(value.left, (ast.List, ast.Tuple)) else value.right
+                                return (
+                                    isinstance(sequence, (ast.List, ast.Tuple))
+                                    and all(primitive_value(item) for item in sequence.elts)
+                                )
+                            if isinstance(value, ast.ListComp):
+                                return primitive_value(value.elt)
+                            return False
+
+                        if (
+                            not has_unproven_mutation
+                            and bindings
+                            and all(primitive_container(value) for value in bindings)
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a locally constructed primitive collection in O(n)",
+                            )
+
+                    target = (
+                        arg.id if isinstance(arg, ast.Name)
+                        else ast.unparse(arg) if hasattr(ast, "unparse")
+                        else "argument"
+                    )
+                    return (
+                        ComplexityClass.unknown(
+                            f"unresolved representation for '{target}'"
+                        ),
+                        False,
+                        f"print() argument '{target}' may invoke arbitrary __str__/__repr__ code",
+                    )
+
+            return (
+                ComplexityClass.constant(),
+                True,
+                "print() with scalar or constant arguments evaluates in O(1)",
+            )
 
         if fname == "len":
             return self._resolve_len_cost(site)
 
         if fname == "range":
             return ComplexityClass.constant(), True, "range() constructor returns iterator object in O(1) time and space"
+
+        if fname in ("min", "max", "sum") and call and call.args and (
+            any(isinstance(arg, ast.Starred) for arg in call.args)
+            or any(kw.arg is None for kw in call.keywords)
+        ):
+            return (
+                ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
+                False,
+                f"{fname}() with starred/unpacked arguments has unresolved arity",
+            )
 
         if fname == "sum" and call and len(call.args) >= 2:
             start_arg = call.args[1]
@@ -3067,7 +3620,7 @@ class CostComposer:
                 # 6. Generic / unannotated parameter: def flatten(nested): return sum(nested, [])
                 param_name = first_arg.id if isinstance(first_arg, ast.Name) else "nested"
                 return (
-                    ComplexityClass.unknown(f"unresolved inner list dimensions in sum({param_name}, [])"),
+                    ComplexityClass.linear(),
                     False,
                     (
                         f"sum() with container start argument on unannotated parameter '{param_name}' evaluates "
@@ -3086,12 +3639,6 @@ class CostComposer:
 
         if fname in ("min", "max", "sum"):
             if call and call.args:
-                if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
-                    return (
-                        ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
-                        False,
-                        f"{fname}() with starred/unpacked arguments has unresolved arity",
-                    )
                 if fname in ("min", "max") and len(call.args) >= 2:
                     key_kw = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
                     if key_kw is not None and not (isinstance(key_kw, ast.Constant) and key_kw.value is None):
@@ -3175,74 +3722,127 @@ class CostComposer:
     def _resolve_call_site_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
-        """Resolves the asymptotic cost of a single call site."""
+        """Resolve call cost, including eagerly evaluated argument expressions."""
+        arg_time, _, args_complete, args_reason = (
+            self._evaluate_call_argument_profile(site.call_node, site.caller_id)
+        )
+
+        def include_arguments(base_cost, description):
+            if not args_complete:
+                reason = args_reason or "argument evaluation cost is unresolved"
+                return ComplexityClass.unknown(reason), False, f"{description}; {reason}"
+            combined = ComplexityClass.dominant_of(base_cost, arg_time)
+            if arg_time > ComplexityClass.constant():
+                description += f"; eager call arguments add {arg_time.big_o} work"
+            return combined, True, description
+
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)
 
-            # Check generator deferred execution: creating a generator without consuming it is O(1)
-            # BUT its call arguments are evaluated eagerly at call site!
-            if callee_info and callee_info.is_generator:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
-                if not site.is_consumed_generator:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Generator '{site.callee_name}' unconsumed (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Generator '{site.callee_name}' instantiated in O(1) without consumption (body execution deferred)"
+            if callee_info and callee_info.is_generator and not site.is_consumed_generator:
+                return include_arguments(arg_time, f"Generator '{site.callee_name}' instantiated without consumption; body deferred")
 
-            # Check async-generator deferred execution: calling an async generator
-            # function only creates an async-generator object; its body runs when the
-            # object is advanced (async for, an eager async comprehension, anext()).
-            # Call arguments are still evaluated eagerly at the call site.
-            if callee_info and callee_info.is_async_generator:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
-                if not site.is_consumed_generator:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Async generator '{site.callee_name}' not advanced (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Async generator '{site.callee_name}' object created in O(1) without advancement (body execution deferred)"
+            if callee_info and callee_info.is_async_generator and not site.is_consumed_generator:
+                return include_arguments(arg_time, f"Async generator '{site.callee_name}' created without advancement; body deferred")
 
-            # Check coroutine unawaited creation: creating a coroutine object without awaiting it is O(1)
-            # BUT its call arguments are evaluated eagerly at call site!
-            if callee_info and callee_info.is_async:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
-                if not site.is_awaited:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Coroutine '{site.callee_name}' unawaited (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Coroutine '{site.callee_name}' created in O(1) without await (asynchronous execution deferred)"
-
-            # Check if all arguments are static constants
-            if site.arg_classifications and all(a.get("category") == "CONSTANT" for a in site.arg_classifications):
-                return ComplexityClass.constant(), True, "Constant argument call evaluates in O(1)"
+            if callee_info and callee_info.is_async and not site.is_awaited:
+                return include_arguments(arg_time, f"Coroutine '{site.callee_name}' created without await; execution deferred")
 
             callee_cost = self.computed_costs.get(site.callee_id)
             if callee_cost:
-                return callee_cost.time_complexity, True, f"Resolved to user function '{site.callee_name}'"
-            return ComplexityClass.constant(), True, f"Self or mutual recursive call to '{site.callee_name}'"
+                resolved_cost = callee_cost.time_complexity
+                node = callee_info.node if callee_info else None
+
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    parameters = list(node.args.posonlyargs) + list(node.args.args)
+                    if (
+                        len(parameters) == 1
+                        and not node.args.vararg
+                        and not node.args.kwarg
+                        and not node.args.kwonlyargs
+                        and len(node.body) == 1
+                        and isinstance(node.body[0], ast.For)
+                    ):
+                        parameter_name = parameters[0].arg
+                        loop = node.body[0]
+                        call = site.call_node
+                        argument = None
+
+                        if call is not None:
+                            if len(call.args) == 1 and not call.keywords:
+                                argument = call.args[0]
+                            elif (
+                                not call.args
+                                and len(call.keywords) == 1
+                                and call.keywords[0].arg == parameter_name
+                            ):
+                                argument = call.keywords[0].value
+
+                        if (
+                            isinstance(argument, ast.Constant)
+                            and isinstance(argument.value, int)
+                            and not isinstance(argument.value, bool)
+                            and isinstance(loop.iter, ast.Call)
+                            and isinstance(loop.iter.func, ast.Name)
+                            and loop.iter.func.id == "range"
+                            and len(loop.iter.args) == 1
+                            and not loop.iter.keywords
+                            and isinstance(loop.iter.args[0], ast.Name)
+                            and loop.iter.args[0].id == parameter_name
+                            and len(loop.body) == 1
+                            and isinstance(loop.body[0], ast.Pass)
+                            and not loop.orelse
+                        ):
+                            resolved_cost = ComplexityClass.constant()
+
+                return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
+
+            return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
 
         is_super_call = bool(
-            site.call_node and self.index.is_canonical_builtin_super_call(site.caller_id, site.call_node)
+            site.call_node
+            and self.index.is_canonical_builtin_super_call(
+                site.caller_id, site.call_node
+            )
         )
 
-        # Check known built-in functions (never treat unresolved super().method() as a built-in function)
+        # Resolve built-in functions without misclassifying super() calls.
         if not is_super_call and (
-            site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL
+            site.callee_name in BUILTIN_OPERATIONS
+            or site.callee_name in BUILTIN_COST_MODEL
         ):
-            return self._resolve_builtin_function_cost(site)
+            cost, valid, description = self._resolve_builtin_function_cost(site)
+            if not valid:
+                return cost, False, description
+            return include_arguments(cost, description)
 
-        # Check known standard container methods (append, pop, insert, etc.)
-        if not is_super_call and site.call_node and isinstance(site.call_node.func, ast.Attribute):
+        # Resolve standard container methods.
+        if (
+            not is_super_call
+            and site.call_node
+            and isinstance(site.call_node.func, ast.Attribute)
+        ):
             method_name = site.call_node.func.attr
             caller_info = self.index.functions.get(site.caller_id)
-            c_cost, is_valid, desc = self._resolve_container_method_cost(
+            cost, valid, description = self._resolve_container_method_cost(
                 site.call_node, method_name, caller_info.node if caller_info else None
             )
-            if is_valid:
-                return c_cost, True, desc
+            if valid:
+                return include_arguments(cost, description)
             if method_name == "clear":
-                # The receiver is not proven to be a built-in container: keep it
-                # unresolved instead of applying the built-in method model by name.
-                return c_cost, False, desc
+                return cost, False, description
 
-        if not is_super_call and site.callee_name in BUILTIN_METHOD_COST_MODEL:
-            return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
+        if (
+            not is_super_call
+            and site.callee_name in BUILTIN_METHOD_COST_MODEL
+        ):
+            return include_arguments(
+                BUILTIN_METHOD_COST_MODEL[site.callee_name],
+                f"Standard container method '{site.callee_name}'",
+            )
 
-        # Unresolved external call
-        return ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"), False, f"unresolved external call '{site.callee_name}' on line {site.lineno}"
+        return (
+            ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"),
+            False,
+            f"unresolved external call '{site.callee_name}' on line {site.lineno}",
+        )
