@@ -3,9 +3,6 @@ from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import (
     FunctionIndex,
-    _function_annotations,
-    annotations_evaluated_eagerly,
-    iter_execution_nodes,
     _extract_parameters,
     _function_annotations,
     annotations_evaluated_eagerly,
@@ -96,9 +93,6 @@ class RecursionAnalyzer:
         module_node: Optional[ast.AST] = None,
         function_index: Optional[FunctionIndex] = None,
     ) -> Optional[RecurrenceRelation]:
-        eager = annotations_evaluated_eagerly(module_node) if isinstance(module_node, ast.Module) else True
-
-        # 1. Collect all recursive calls in this function's own execution scope
         if self._is_func_name_shadowed(func_node, func_name):
             return None
 
@@ -142,8 +136,7 @@ class RecursionAnalyzer:
             function_index=function_index,
         )
 
-        # 4. Check if any recursive call executes repeatedly inside a loop
-        # 4. Check if any recursive call is enclosed inside a loop (e.g. for i in range(n): f(n-1))
+        # 4. Check if any recursive call executes repeatedly inside a loop (e.g. for i in range(n): f(n-1))
         in_loop, loop_bound = self._check_recursion_in_loop(
             func_node, func_name, eager_annotations=eager
         )
@@ -217,10 +210,6 @@ class RecursionAnalyzer:
         )
 
         return rel
-
-    @staticmethod
-    def _is_recursive_call(node: ast.AST, func_name: str) -> bool:
-        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == func_name
 
     @staticmethod
     def _loop_repeated_nodes(loop_node: ast.AST) -> List[ast.AST]:
@@ -330,16 +319,6 @@ class RecursionAnalyzer:
                     default=0,
                 )
                 calls_on_path += subj_calls + case_max
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                # If a loop has a recursive call, it will execute repeatedly per frame
-                loop_calls = self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
-                if loop_calls > 0:
-                    # Enclosed in loop, will be handled by in_loop flag
-                    calls_on_path += loop_calls
-                else:
-                    calls_on_path += 0
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -347,8 +326,6 @@ class RecursionAnalyzer:
             elif isinstance(stmt, ast.AnnAssign):
                 if stmt.value:
                     calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
             elif isinstance(stmt, ast.Expr):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -374,15 +351,6 @@ class RecursionAnalyzer:
                     stmt.body, func_name, eager_annotations=eager_annotations
                 )
                 calls_on_path += header_calls + body_calls
-            elif isinstance(stmt, ast.ClassDef):
-                header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
-                calls_on_path += sum(
-                    self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
-                    for expr in header_exprs
-                )
-                calls_on_path += self._calculate_worst_case_branches(
-                    stmt.body, func_name, eager_annotations=eager_annotations
-                )
 
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_exprs = (
@@ -418,7 +386,6 @@ class RecursionAnalyzer:
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 repeated = self._loop_repeated_nodes(node)
                 for child in iter_execution_nodes(repeated, scope="function", eager_annotations=eager_annotations):
-                for child in iter_execution_nodes([node], scope="function", eager_annotations=eager_annotations):
                     if self._is_recursive_call(child, func_name):
                         # Extract loop bound
                         bound = "n"

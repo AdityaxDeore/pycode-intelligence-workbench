@@ -780,6 +780,20 @@ def descend_body(n):
     for _ in range(n):
         descend_body(n - 1)
     return 0
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+
+    rels = RecursionAnalyzer().analyze(tree)
+    assert len(rels) == 1
+    assert rels[0].reduction_type == "in_loop"
+    assert rels[0].solved_complexity.big_o == "O(n!)"
+
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n!)"
+
+
+# ========================================================
 # LEXICAL SCOPE BOUNDARIES IN RECURSION ANALYZER (ISSUE #115)
 # ========================================================
 
@@ -874,12 +888,14 @@ def outer(n):
     assert err is None
 
     rels = RecursionAnalyzer().analyze(tree)
-    assert len(rels) == 1
-    assert rels[0].reduction_type == "in_loop"
-    assert rels[0].solved_complexity.big_o == "O(n!)"
+    assert [r.func_name for r in rels] == ["rec"]
 
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n!)"
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["outer"]["is_recursive"] is False
+    assert fa["outer"]["time_complexity"] == "O(1)"
+    assert fa["rec"]["is_recursive"] is True
+    assert fa["call_outer"]["is_recursive"] is False
 
 
 def test_nested_function_inside_loop_body_is_not_repeated_recursion(analyzer, parser):
@@ -1299,16 +1315,6 @@ def descend(n):
     assert "Unknown" in break_res["time_complexity"]
     assert break_res["recurrence"]["is_solved"] is False
     assert "n!" not in break_res["recurrence"]["expression"]
-
-
-    assert [r.func_name for r in rels] == ["rec"]
-
-    res = analyzer.analyze(tree)
-    fa = {f["name"]: f for f in res.function_analyses}
-    assert fa["outer"]["is_recursive"] is False
-    assert fa["outer"]["time_complexity"] == "O(1)"
-    assert fa["rec"]["is_recursive"] is True
-    assert fa["call_outer"]["is_recursive"] is False
 
 
 def test_deferred_vs_immediate_lambda_scope_boundaries(analyzer, parser):
