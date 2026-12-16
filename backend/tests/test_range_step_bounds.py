@@ -15,9 +15,13 @@ from app.analyzers.loop_analyzer import LoopAnalyzer
 
 
 def _source(iterable: str) -> str:
+    # ``arr`` is annotated so ``len(arr)`` has an established built-in receiver:
+    # on an unannotated parameter the receiver is unproven and the length
+    # operation is itself unresolved (issue #125), which would mask the range
+    # bounds these tests check.
     return textwrap.dedent(
         f"""
-        def process(n, m, k, arr):
+        def process(n, m, k, arr: list):
             total = 0
             for i in {iterable}:
                 total += i
