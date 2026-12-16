@@ -136,7 +136,7 @@ class RecursionAnalyzer:
             function_index=function_index,
         )
 
-        # 4. Check if any recursive call is enclosed inside a loop (e.g. for i in range(n): f(n-1))
+        # 4. Check if any recursive call executes repeatedly inside a loop (e.g. for i in range(n): f(n-1))
         in_loop, loop_bound = self._check_recursion_in_loop(
             func_node, func_name, eager_annotations=eager
         )
@@ -211,11 +211,27 @@ class RecursionAnalyzer:
 
         return rel
 
+    @staticmethod
+    def _loop_repeated_nodes(loop_node: ast.AST) -> List[ast.AST]:
+        """Returns AST nodes evaluated repeatedly per loop iteration.
+
+        For ``for`` and ``async for``, only ``body`` repeats across iterations
+        (``iter`` runs once before looping and ``orelse`` runs at most once after).
+        For ``while``, both ``test`` and ``body`` repeat on every iteration while
+        ``orelse`` runs at most once after loop termination.
+        """
+        if isinstance(loop_node, ast.While):
+            return [loop_node.test, *loop_node.body]
+        if isinstance(loop_node, (ast.For, ast.AsyncFor)):
+            return list(loop_node.body)
+        return []
+
     def _calculate_worst_case_branches(
         self, stmts: List[ast.stmt], func_name: str, eager_annotations: bool = True
     ) -> int:
         """Computes the maximum number of recursive calls that execute along any single control-flow path."""
         calls_on_path = 0
+        try_types: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
 
         for stmt in stmts:
             if isinstance(stmt, ast.If):
@@ -232,22 +248,84 @@ class RecursionAnalyzer:
                 )
                 calls_on_path += test_calls + max(body_calls, orelse_calls)
 
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
-                # If a loop has a recursive call, it will execute repeatedly per frame
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                iter_calls = self._count_calls_in_expr(stmt.iter, func_name, eager_annotations=eager_annotations)
                 loop_calls = self._calculate_worst_case_branches(
                     stmt.body, func_name, eager_annotations=eager_annotations
                 )
-                if loop_calls > 0:
-                    # Enclosed in loop, will be handled by in_loop flag
-                    calls_on_path += loop_calls
-                else:
-                    calls_on_path += 0
+                orelse_calls = (
+                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                    if stmt.orelse
+                    else 0
+                )
+                calls_on_path += iter_calls + loop_calls + orelse_calls
+
+            elif isinstance(stmt, ast.While):
+                test_calls = self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
+                loop_calls = self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
+                orelse_calls = (
+                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                    if stmt.orelse
+                    else 0
+                )
+                calls_on_path += test_calls + loop_calls + orelse_calls
+
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                ctx_calls = sum(
+                    self._count_calls_in_expr(item.context_expr, func_name, eager_annotations=eager_annotations)
+                    for item in stmt.items
+                )
+                body_calls = self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                )
+                calls_on_path += ctx_calls + body_calls
+
+            elif isinstance(stmt, try_types):
+                try_normal = self._calculate_worst_case_branches(
+                    stmt.body, func_name, eager_annotations=eager_annotations
+                ) + (
+                    self._calculate_worst_case_branches(stmt.orelse, func_name, eager_annotations=eager_annotations)
+                    if stmt.orelse
+                    else 0
+                )
+                handler_max = max(
+                    (
+                        self._calculate_worst_case_branches(h.body, func_name, eager_annotations=eager_annotations)
+                        for h in stmt.handlers
+                    ),
+                    default=0,
+                )
+                final_calls = (
+                    self._calculate_worst_case_branches(stmt.finalbody, func_name, eager_annotations=eager_annotations)
+                    if stmt.finalbody
+                    else 0
+                )
+                calls_on_path += max(try_normal, handler_max) + final_calls
+
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                subj_calls = self._count_calls_in_expr(stmt.subject, func_name, eager_annotations=eager_annotations)
+                case_max = max(
+                    (
+                        (
+                            self._count_calls_in_expr(c.guard, func_name, eager_annotations=eager_annotations)
+                            if c.guard
+                            else 0
+                        )
+                        + self._calculate_worst_case_branches(c.body, func_name, eager_annotations=eager_annotations)
+                        for c in stmt.cases
+                    ),
+                    default=0,
+                )
+                calls_on_path += subj_calls + case_max
 
             elif isinstance(stmt, (ast.Assign, ast.AugAssign)):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
+            elif isinstance(stmt, ast.AnnAssign):
+                if stmt.value:
+                    calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
             elif isinstance(stmt, ast.Expr):
                 calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
@@ -256,15 +334,23 @@ class RecursionAnalyzer:
                 if stmt.value:
                     calls_on_path += self._count_calls_in_expr(stmt.value, func_name, eager_annotations=eager_annotations)
 
+            elif isinstance(stmt, ast.Raise):
+                if stmt.exc:
+                    calls_on_path += self._count_calls_in_expr(stmt.exc, func_name, eager_annotations=eager_annotations)
+
+            elif isinstance(stmt, ast.Assert):
+                calls_on_path += self._count_calls_in_expr(stmt.test, func_name, eager_annotations=eager_annotations)
+
             elif isinstance(stmt, ast.ClassDef):
                 header_exprs = list(stmt.decorator_list) + list(stmt.bases) + [kw.value for kw in stmt.keywords]
-                calls_on_path += sum(
+                header_calls = sum(
                     self._count_calls_in_expr(expr, func_name, eager_annotations=eager_annotations)
                     for expr in header_exprs
                 )
-                calls_on_path += self._calculate_worst_case_branches(
+                body_calls = self._calculate_worst_case_branches(
                     stmt.body, func_name, eager_annotations=eager_annotations
                 )
+                calls_on_path += header_calls + body_calls
 
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 def_exprs = (
@@ -298,7 +384,8 @@ class RecursionAnalyzer:
         )
         for node in iter_execution_nodes(roots, scope="function", eager_annotations=eager_annotations):
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
-                for child in iter_execution_nodes([node], scope="function", eager_annotations=eager_annotations):
+                repeated = self._loop_repeated_nodes(node)
+                for child in iter_execution_nodes(repeated, scope="function", eager_annotations=eager_annotations):
                     if self._is_recursive_call(child, func_name):
                         # Extract loop bound
                         bound = "n"
@@ -318,40 +405,21 @@ class RecursionAnalyzer:
 
         loops = [
             stmt for stmt in func_node.body
-            if isinstance(stmt, ast.For) and set(recursive_calls).issubset(iter_execution_nodes(stmt.body))
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While))
+            and set(recursive_calls).issubset(iter_execution_nodes(self._loop_repeated_nodes(stmt)))
         ]
         if len(loops) != 1:
             return None
 
         loop = loops[0]
-        iterable = loop.iter
-        if not (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
-                and iterable.func.id == "range" and 1 <= len(iterable.args) <= 3 and not iterable.keywords):
+        if isinstance(loop, ast.AsyncFor):
+            # Dynamic async streams have unknown cardinality and must remain unresolved.
             return None
 
-        shadowed, _, _, _, _ = self._collect_shadowed_builtins_and_sys(func_node, module_node)
-        if "range" in shadowed or any(
-            isinstance(node, ast.Name) and node.id == "range" and isinstance(node.ctx, (ast.Store, ast.Del))
-            for node in iter_execution_nodes(module_node.body, scope="module")
-        ):
-            return None
-
-        args = iterable.args
-        start = 0 if len(args) == 1 else _constant_int_value(args[0])
-        stop = args[0] if len(args) == 1 else args[1]
-        step = _constant_int_value(args[2]) if len(args) == 3 else 1
-        if start is None or step is None or step == 0:
-            return None
-
-        stop_value = _constant_int_value(stop)
-        iterations = None
-        if stop_value is not None:
-            try:
-                iterations = len(range(start, stop_value, step))
-            except OverflowError:
-                return None
-            if not iterations:
-                return 0
+        if isinstance(loop, ast.For) and self._is_static_empty_iterable(loop.iter):
+            return 0
+        if isinstance(loop, ast.While) and isinstance(loop.test, ast.Constant) and not loop.test.value:
+            return 0
 
         if func_node.args.posonlyargs or not func_node.args.args:
             return None
@@ -368,6 +436,14 @@ class RecursionAnalyzer:
         base_cases = [stmt for stmt in prefix if self._is_countdown_base_case(stmt, parameter)]
         if any(not isinstance(stmt, straight_line) and stmt not in base_cases for stmt in prefix):
             return None
+
+        if isinstance(loop, ast.For):
+            iterations = self._static_range_iterations(loop, func_node, module_node)
+            if iterations == 0:
+                return 0
+
+        if loop.orelse:
+            return None
         # These straight-line statements make each recursive call run once per iteration.
         if any(not isinstance(stmt, straight_line) for stmt in loop.body):
             return None
@@ -381,16 +457,210 @@ class RecursionAnalyzer:
                     and _constant_int_value(arg.right) == 1):
                 return None
 
+        if isinstance(loop, ast.For):
+            return self._derive_for_range_branching(
+                loop, func_node, module_node, parameter, base_cases, len(recursive_calls)
+            )
+        return self._derive_while_counter_branching(
+            loop, prefix, parameter, base_cases, len(recursive_calls)
+        )
+
+    @staticmethod
+    def _is_static_empty_iterable(iterable: ast.AST) -> bool:
+        if isinstance(iterable, (ast.List, ast.Tuple, ast.Set)):
+            return len(iterable.elts) == 0
+        if isinstance(iterable, ast.Dict):
+            return len(iterable.keys) == 0
+        if isinstance(iterable, ast.Constant) and isinstance(iterable.value, (str, bytes)):
+            return len(iterable.value) == 0
+        return False
+
+    def _has_unshadowed_range(self, func_node: ast.FunctionDef, module_node: ast.Module) -> bool:
+        shadowed, _, _, _, _ = self._collect_shadowed_builtins_and_sys(func_node, module_node)
+        if "range" in shadowed:
+            return False
+        return not any(
+            isinstance(node, ast.Name) and node.id == "range" and isinstance(node.ctx, (ast.Store, ast.Del))
+            for node in iter_execution_nodes(module_node.body, scope="module")
+        )
+
+    def _parse_range_parts(
+        self, loop: ast.For, func_node: ast.FunctionDef, module_node: ast.Module
+    ) -> Optional[Tuple[int, ast.AST, int]]:
+        iterable = loop.iter
+        if not (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+                and iterable.func.id == "range" and 1 <= len(iterable.args) <= 3 and not iterable.keywords):
+            return None
+        if not self._has_unshadowed_range(func_node, module_node):
+            return None
+        args = iterable.args
+        start = 0 if len(args) == 1 else _constant_int_value(args[0])
+        stop = args[0] if len(args) == 1 else args[1]
+        step = _constant_int_value(args[2]) if len(args) == 3 else 1
+        if start is None or step is None or step == 0:
+            return None
+        return start, stop, step
+
+    def _static_range_iterations(
+        self, loop: ast.For, func_node: ast.FunctionDef, module_node: ast.Module
+    ) -> Optional[int]:
+        parts = self._parse_range_parts(loop, func_node, module_node)
+        if parts is None:
+            return None
+        start, stop, step = parts
+        stop_value = _constant_int_value(stop)
+        if stop_value is None:
+            return None
+        try:
+            return len(range(start, stop_value, step))
+        except OverflowError:
+            return None
+
+    def _derive_for_range_branching(
+        self,
+        loop: ast.For,
+        func_node: ast.FunctionDef,
+        module_node: ast.Module,
+        parameter: str,
+        base_cases: List[ast.stmt],
+        call_count: int,
+    ) -> LoopBranching:
+        parts = self._parse_range_parts(loop, func_node, module_node)
+        if parts is None:
+            return None
+        start, stop, step = parts
+        iterations = self._static_range_iterations(loop, func_node, module_node)
         if iterations is not None:
+            if iterations == 0:
+                return 0
             # A constant-sized loop needs a base case before recursion starts.
             if not base_cases:
                 return None
-            branches = iterations * len(recursive_calls)
+            branches = iterations * call_count
             # ComplexityClass stores numeric exponential bases as floats.
             return branches if int(float(branches)) == branches else None
 
-        if (start, step, len(recursive_calls)) == (0, 1, 1) and isinstance(stop, ast.Name) and stop.id == parameter:
+        if (start, step, call_count) == (0, 1, 1) and isinstance(stop, ast.Name) and stop.id == parameter:
             return "input_size"
+        return None
+
+    @staticmethod
+    def _parse_while_counter_test(test: ast.AST, parameter: str) -> Optional[Tuple[str, str, ast.AST]]:
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1):
+            return None
+        op = test.ops[0]
+        left, right = test.left, test.comparators[0]
+
+        def _is_one_or_zero(node: ast.AST, expected: int) -> bool:
+            return _constant_int_value(node) == expected
+
+        # Countdown: counter > 0 / 0 < counter / counter >= 1 / 1 <= counter
+        if isinstance(op, ast.Gt) and isinstance(left, ast.Name) and _is_one_or_zero(right, 0):
+            return (left.id, "down", right) if left.id != parameter else None
+        if isinstance(op, ast.Lt) and isinstance(right, ast.Name) and _is_one_or_zero(left, 0):
+            return (right.id, "down", left) if right.id != parameter else None
+        if isinstance(op, ast.GtE) and isinstance(left, ast.Name) and _is_one_or_zero(right, 1):
+            return (left.id, "down", right) if left.id != parameter else None
+        if isinstance(op, ast.LtE) and isinstance(right, ast.Name) and _is_one_or_zero(left, 1):
+            return (right.id, "down", left) if right.id != parameter else None
+
+        # Countup: counter < bound / bound > counter
+        if isinstance(op, ast.Lt) and isinstance(left, ast.Name):
+            return (left.id, "up", right) if left.id != parameter else None
+        if isinstance(op, ast.Gt) and isinstance(right, ast.Name):
+            return (right.id, "up", left) if right.id != parameter else None
+        return None
+
+    @staticmethod
+    def _is_unit_counter_update(stmt: ast.stmt, counter: str, direction: str) -> bool:
+        expected_op = ast.Sub if direction == "down" else ast.Add
+        if isinstance(stmt, ast.AugAssign):
+            return (
+                isinstance(stmt.target, ast.Name)
+                and stmt.target.id == counter
+                and isinstance(stmt.op, expected_op)
+                and _constant_int_value(stmt.value) == 1
+            )
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            t = stmt.targets[0]
+            if isinstance(t, ast.Name) and t.id == counter and isinstance(stmt.value, ast.BinOp):
+                return (
+                    isinstance(stmt.value.op, expected_op)
+                    and isinstance(stmt.value.left, ast.Name)
+                    and stmt.value.left.id == counter
+                    and _constant_int_value(stmt.value.right) == 1
+                )
+        return False
+
+    def _derive_while_counter_branching(
+        self,
+        loop: ast.While,
+        prefix: List[ast.stmt],
+        parameter: str,
+        base_cases: List[ast.stmt],
+        call_count: int,
+    ) -> LoopBranching:
+        parsed = self._parse_while_counter_test(loop.test, parameter)
+        if parsed is None:
+            return None
+        counter, direction, bound_node = parsed
+
+        # Find the initial assignment to `counter` in the straight-line prefix.
+        init_expr: Optional[ast.AST] = None
+        for stmt in prefix:
+            mutated = any(
+                isinstance(n, ast.Name) and n.id == counter and isinstance(n.ctx, (ast.Store, ast.Del))
+                for n in iter_execution_nodes([stmt])
+            )
+            if not mutated:
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                init_expr = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                init_expr = stmt.value
+            else:
+                return None
+
+        if init_expr is None:
+            return None
+
+        # Verify `counter` is updated exactly once in loop.body via unit step in the right direction.
+        counter_mut_stmts = [
+            stmt for stmt in loop.body
+            if any(
+                isinstance(n, ast.Name) and n.id == counter and isinstance(n.ctx, (ast.Store, ast.Del))
+                for n in iter_execution_nodes([stmt])
+            )
+        ]
+        if len(counter_mut_stmts) != 1 or not self._is_unit_counter_update(counter_mut_stmts[0], counter, direction):
+            return None
+
+        if direction == "down":
+            if isinstance(init_expr, ast.Name) and init_expr.id == parameter and call_count == 1:
+                return "input_size"
+            init_val = _constant_int_value(init_expr)
+            if init_val is not None:
+                if init_val <= 0:
+                    return 0
+                if not base_cases:
+                    return None
+                branches = init_val * call_count
+                return branches if int(float(branches)) == branches else None
+            return None
+
+        # direction == "up"
+        if _constant_int_value(init_expr) != 0:
+            return None
+        if isinstance(bound_node, ast.Name) and bound_node.id == parameter and call_count == 1:
+            return "input_size"
+        bound_val = _constant_int_value(bound_node)
+        if bound_val is not None:
+            if bound_val <= 0:
+                return 0
+            if not base_cases:
+                return None
+            branches = bound_val * call_count
+            return branches if int(float(branches)) == branches else None
         return None
 
     @staticmethod
