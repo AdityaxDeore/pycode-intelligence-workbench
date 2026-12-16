@@ -17,11 +17,13 @@ def _insert_history(
     analysis_status="COMPLETE",
     created_at=None,
     project_id=None,
+    user_id=None,
 ):
     submission = CodeSubmission(
         title=title,
         code=code,
         project_id=project_id,
+        user_id=user_id,
     )
     db_session.add(submission)
     db_session.flush()
@@ -61,14 +63,16 @@ def test_history_empty_filters_returns_page(client: TestClient):
     assert data["next_cursor"] is None
 
 
-def test_history_search_matches_title_and_code(client, db_session):
+def test_history_search_matches_title_and_code(client, db_session, dev_user_id):
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="UniqueTitleNeedle",
         code="value = 1",
     )
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Another item",
         code="# UniqueCodeNeedle\nvalue = 2",
     )
@@ -94,6 +98,7 @@ def test_history_search_matches_title_and_code(client, db_session):
 def test_history_combines_project_date_complexity_confidence_and_status(
     client,
     db_session,
+    dev_user_id,
 ):
     project = Project(name="Filter test project")
     db_session.add(project)
@@ -103,6 +108,7 @@ def test_history_combines_project_date_complexity_confidence_and_status(
 
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Matching record",
         time_complexity="O(n)",
         space_complexity="O(n)",
@@ -113,6 +119,7 @@ def test_history_combines_project_date_complexity_confidence_and_status(
     )
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Wrong confidence",
         time_complexity="O(n)",
         space_complexity="O(n)",
@@ -123,6 +130,7 @@ def test_history_combines_project_date_complexity_confidence_and_status(
     )
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Wrong project",
         time_complexity="O(n)",
         space_complexity="O(n)",
@@ -153,14 +161,17 @@ def test_history_combines_project_date_complexity_confidence_and_status(
 def test_history_legacy_status_matches_records_without_snapshot(
     client,
     db_session,
+    dev_user_id,
 ):
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Legacy record",
         analysis_status=None,
     )
     _insert_history(
         db_session,
+        user_id=dev_user_id,
         title="Current record",
         analysis_status="COMPLETE",
     )
@@ -201,12 +212,14 @@ def test_history_rejects_invalid_cursor(client: TestClient, cursor: str):
 def test_history_cursor_pagination_has_no_duplicates_or_missing_records(
     client,
     db_session,
+    dev_user_id,
 ):
     tied_timestamp = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
 
     for index in range(5):
         _insert_history(
             db_session,
+            user_id=dev_user_id,
             title=f"Pagination record {index}",
             created_at=tied_timestamp,
         )
