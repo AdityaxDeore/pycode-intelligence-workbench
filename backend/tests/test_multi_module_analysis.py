@@ -74,7 +74,7 @@ def test_import_aliases_and_same_named_functions_across_modules():
             ProjectFileInput(
                 path="fast.py",
                 code=(
-                    "def process(items):\n"
+                    "def process(items: list):\n"
                     "    return len(items)\n"
                 ),
             ),
@@ -313,3 +313,66 @@ def test_cross_module_call_inside_loop_multiplies_complexity():
     assert res.success is True
     assert res.analysis_status == "COMPLETE"
     assert res.time_complexity == "O(n²)"
+
+
+def test_fixed_and_logarithmic_loops_use_proven_iteration_bounds():
+    req = ProjectAnalyzeRequest(
+        entrypoint="main.py",
+        files=[
+            ProjectFileInput(
+                path="helpers.py",
+                code="def scan(xs):\n    return sum(xs)\n",
+            ),
+            ProjectFileInput(
+                path="main.py",
+                code=(
+                    "from helpers import scan\n"
+                    "def fixed_repeat(xs):\n"
+                    "    total = 0\n"
+                    "    for _ in range(5):\n"
+                    "        total += scan(xs)\n"
+                    "    return total\n"
+                    "def log_repeat(n, xs):\n"
+                    "    total = 0\n"
+                    "    while n > 1:\n"
+                    "        total += scan(xs)\n"
+                    "        n //= 2\n"
+                    "    return total\n"
+                ),
+            ),
+        ],
+    )
+    res = ProjectAnalyzer().analyze_project(req)
+    assert res.success is True
+    assert res.analysis_status == "COMPLETE"
+    main_mod = next(m for m in res.modules if m.module_name == "main")
+    fa_by_name = {fa["name"]: fa for fa in main_mod.analysis.function_analyses}
+    assert fa_by_name["fixed_repeat"]["known_time_complexity"] == "O(n)"
+    assert fa_by_name["log_repeat"]["known_time_complexity"] == "O(n log n)"
+    assert res.time_complexity == "O(n log n)"
+
+
+def test_incomplete_module_analysis_propagates_partial_status_and_limitations():
+    req = ProjectAnalyzeRequest(
+        files=[
+            ProjectFileInput(
+                path="helpers.py",
+                code=(
+                    "def dynamic_step(expr):\n"
+                    "    return eval(expr)\n"
+                ),
+            ),
+            ProjectFileInput(
+                path="main.py",
+                code=(
+                    "def clean(xs):\n"
+                    "    return len(xs)\n"
+                ),
+            ),
+        ],
+    )
+    res = ProjectAnalyzer().analyze_project(req)
+    assert res.success is True
+    assert res.analysis_status in ("PARTIAL", "UNSUPPORTED")
+    assert res.confidence != "HIGH"
+    assert any("[helpers]" in lim for lim in res.limitations)
