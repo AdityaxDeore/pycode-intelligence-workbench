@@ -1036,6 +1036,10 @@ class OperationAnalyzer:
                     "line": getattr(lam, "lineno", 0),
                     "operations": operations,
                     "calls": calls,
+                    # The lambda itself, so cost composition can judge a call
+                    # in the body from the object it is applied to: the names
+                    # in ``calls`` cannot express a receiver (issue #125).
+                    "node": lam,
                 })
         for lam, invoked_by in repeated:
             operations, calls = self._callback_work(lam, eager_annotations)
@@ -1045,6 +1049,7 @@ class OperationAnalyzer:
                     "invoked_by": invoked_by,
                     "operations": operations,
                     "calls": calls,
+                    "node": lam,
                 })
 
     def analyze_all_scopes(self, tree: ast.AST) -> OperationReport:

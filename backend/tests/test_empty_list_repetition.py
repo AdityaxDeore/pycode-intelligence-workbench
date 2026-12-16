@@ -16,9 +16,13 @@ from app.analyzers.operation_analyzer import OperationAnalyzer
 
 
 def _source(expr: str) -> str:
+    # ``arr`` is annotated so ``len(arr)`` has an established built-in receiver:
+    # on an unannotated parameter the receiver is unproven and the length
+    # operation is itself unresolved (issue #125), which would mask the
+    # allocation behaviour these tests check.
     return textwrap.dedent(
         f"""
-        def process(n, arr):
+        def process(n, arr: list):
             return {expr}
         """
     )

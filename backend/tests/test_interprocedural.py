@@ -59,7 +59,11 @@ def main_func(arr):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n²)"
+    # The composed loop/helper cost is proven; len(arr) on an unannotated
+    # parameter is not (issue #125), so the quadratic bound is the known cost.
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
     assert "Two nested loops" in res.complexity_reasoning or "multiplies iteration cost" in res.complexity_reasoning or "scaling" in res.complexity_reasoning
 
 
@@ -77,7 +81,12 @@ def process_all(matrix):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert "log" in res.time_complexity and ("n²" in res.time_complexity or "n^2" in res.time_complexity)
+    # len(matrix) on an unannotated parameter leaves the total unresolved
+    # (issue #125); the composed sorting cost remains the known bound.
+    known = res.known_time_complexity
+    assert "log" in known and ("n²" in known or "n^2" in known)
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_two_sequential_helpers(analyzer, parser):
@@ -119,12 +128,15 @@ def caller_b(arr):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.analysis_scope == "function_collection"
-    # Dominant is caller_b with O(n²)
-    assert res.time_complexity == "O(n²)"
     # Both callers analyzed in function_analyses
     analyses = {f["name"]: f for f in res.function_analyses}
     assert analyses["caller_a"]["time_complexity"] == "O(n)"
-    assert analyses["caller_b"]["time_complexity"] == "O(n²)"
+    # caller_b reaches the shared helper through range(len(arr)); the receiver
+    # of that len() is an unannotated parameter, so its quadratic composition
+    # is reported as the known bound and the total stays unresolved (#125).
+    assert analyses["caller_b"]["known_time_complexity"] == "O(n²)"
+    assert analyses["caller_b"]["time_complexity"].startswith("Unknown")
+    assert analyses["caller_b"]["analysis_status"] == "PARTIAL"
 
 
 def test_unreachable_helper_not_executed(analyzer, parser):
@@ -216,8 +228,14 @@ def func_quadratic(arr):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.analysis_scope == "function_collection"
-    assert res.time_complexity == "O(n²)"
     assert "func_linear" in res.analysis_target and "func_quadratic" in res.analysis_target
+    # func_quadratic's loop bounds come from range(len(arr)) on an unannotated
+    # parameter, so its quadratic nest is the known bound and the total stays
+    # unresolved (issue #125).
+    analyses = {f["name"]: f for f in res.function_analyses}
+    assert analyses["func_linear"]["time_complexity"] == "O(n)"
+    assert analyses["func_quadratic"]["known_time_complexity"] == "O(n²)"
+    assert analyses["func_quadratic"]["time_complexity"].startswith("Unknown")
 
 
 # ==============================================================================
@@ -411,7 +429,11 @@ def binary_search(arr, target):
     res = analyzer.analyze(tree)
     assert res.analysis_scope == "function"
     assert res.analysis_target == "binary_search"
-    assert res.time_complexity == "O(log n)"
+    # len(arr) on an unannotated parameter is an unproven receiver (issue
+    # #125); the halving loop remains the known logarithmic bound.
+    assert res.known_time_complexity == "O(log n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_top_level_executable_calling_function(analyzer, parser):
@@ -841,7 +863,7 @@ class Child(Base):
     def work(self, arr):
         return super().work(arr)
 
-    def repeated(self, arr):
+    def repeated(self, arr: list):
         total = 0
         for _ in range(len(arr)):
             total += super().work(arr)
@@ -950,7 +972,7 @@ class Parent(GrandParent):
         return super().compute(arr)
 
 class Child(Parent):
-    def compute(self, arr):
+    def compute(self, arr: list):
         total = 0
         for _ in range(len(arr)):
             total += super().compute(arr)
@@ -1577,8 +1599,11 @@ class Child(Base):
 ])
 def test_issue_93_ordinary_builtin_calls_keep_normal_costs(analyzer, parser, builtin_name, expected_complexity):
     """Ordinary sum/sorted/len calls continue to receive their normal built-in cost estimates."""
+    # ``values`` is annotated so len() has an established built-in receiver
+    # (issue #125); the subject here is that super() resolution leaves ordinary
+    # built-in calls alone, not what an unproven receiver costs.
     code = f"""
-def run(values):
+def run(values: list):
     return {builtin_name}(values)
 """
     tree, err = parser.parse_code(code)

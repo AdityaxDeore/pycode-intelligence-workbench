@@ -55,8 +55,14 @@ def find_pairs(arr: list[int]):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
+    # ``arr`` is annotated, so len() has an established built-in receiver and
+    # the quadratic nest is reported as a complete result (issue #125). On an
+    # unannotated parameter the receiver would be unproven and the same bound
+    # would be reported as ``known_time_complexity`` with the total open.
     assert res.time_complexity == "O(n²)"
+    assert res.known_time_complexity == "O(n²)"
     assert res.confidence == "HIGH"
+    assert res.analysis_status == "COMPLETE"
 
 
 def test_triple_nested_loops_cubic(analyzer, parser):
@@ -121,7 +127,11 @@ def binary_search(arr, target):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(log n)"
+    # The halving loop is proven; len(arr) on an unannotated parameter is not
+    # (issue #125), so the logarithmic bound is reported as the known cost.
+    assert res.known_time_complexity == "O(log n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
     assert res.space_complexity == "O(1)"
 
 
@@ -435,7 +445,12 @@ def run(a):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    # The arithmetic guard still derives a linear bound from range(len(a) + 1);
+    # len(a) on an unannotated parameter has an unproven receiver (issue #125),
+    # so that bound is reported as the known cost and the total stays open.
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_constant_multiplier_guard(analyzer, parser):
