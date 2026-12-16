@@ -67,6 +67,14 @@ def pytest_unconfigure(config):
             socket._fallback_socketpair = _orig_fallback_socketpair
 
 
+# 2. Authentication configuration for the test session.
+# Tests exercise the explicit local-development identity mode: it is only valid
+# when APP_ENV=development, and it derives identity from configuration, never
+# from request headers or bodies. Tests that verify OIDC behaviour override the
+# FastAPI auth-configuration dependency themselves.
+os.environ["APP_ENV"] = "development"
+os.environ["AUTH_MODE"] = "development"
+
 from app.core.config import settings
 # Guarantee settings uses test database URL even if cached
 settings.DATABASE_URL = f"sqlite+pysqlite:///{TEST_DB_FILE}"
@@ -254,3 +262,26 @@ def client():
     """Provide a TestClient with proper FastAPI lifespan lifecycle management."""
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture
+def dev_user_id():
+    """Id of the configured local-development identity user.
+
+    Tests that insert rows directly (bypassing the API) use this to attach
+    ownership, exactly as the analysis endpoint would.
+    """
+    from app.core.auth import get_or_create_user, load_auth_config
+
+    config = load_auth_config()
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(
+            session,
+            issuer=config.dev_issuer,
+            subject=config.dev_subject,
+            email=config.dev_email,
+        )
+        return user.id
+    finally:
+        session.close()

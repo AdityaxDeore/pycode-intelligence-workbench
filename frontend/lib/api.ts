@@ -5,24 +5,48 @@ import {
   HistoryComparisonResponse,
   HistoryDeleteOutcome,
 } from "@/types/analysis";
+import { authHeaders } from "@/lib/auth";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
+
+/** Raised when the backend rejects missing/expired credentials. */
+export class AuthenticationRequiredError extends Error {
+  constructor(message = "Sign in to access your analysis data.") {
+    super(message);
+    this.name = "AuthenticationRequiredError";
+  }
+}
+
+async function jsonHeaders(): Promise<Record<string, string>> {
+  return { "Content-Type": "application/json", ...(await authHeaders()) };
+}
+
+async function readErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = await response.json();
+    return data?.detail || fallback;
+  } catch {
+    return fallback;
+  }
+}
 
 export async function analyzeCode(code: string, title?: string): Promise<AnalyzeResponse> {
   const response = await fetch(`${API_BASE}/analyze`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: await jsonHeaders(),
     body: JSON.stringify({
       code,
       title: title || "Analysis Session",
     }),
   });
 
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to analyze and save code.");
+  }
+
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: "Network request failed" }));
-    throw new Error(errorData.detail || `Server error: ${response.status}`);
+    const detail = await readErrorDetail(response, "Network request failed");
+    throw new Error(detail);
   }
 
   return response.json();
@@ -31,10 +55,12 @@ export async function analyzeCode(code: string, title?: string): Promise<Analyze
 export async function getHistory(): Promise<HistoryItem[]> {
   const response = await fetch(`${API_BASE}/history`, {
     method: "GET",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: await jsonHeaders(),
   });
+
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to view your analysis history.");
+  }
 
   if (!response.ok) {
     throw new Error(`Failed to load history: ${response.status}`);
@@ -46,10 +72,12 @@ export async function getHistory(): Promise<HistoryItem[]> {
 export async function getHistoryDetail(submissionId: string): Promise<HistoryDetail> {
   const response = await fetch(`${API_BASE}/history/${submissionId}`, {
     method: "GET",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: await jsonHeaders(),
   });
+
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to open a saved analysis.");
+  }
 
   if (!response.ok) {
     throw new Error(`Failed to load analysis detail: ${response.status}`);
@@ -62,21 +90,27 @@ export async function getHistoryDetail(submissionId: string): Promise<HistoryDet
  * Deletes a saved analysis through `DELETE /api/history/{submission_id}`.
  *
  * Resolves `"deleted"` on HTTP 204 and `"not_found"` on HTTP 404 (the record is
- * already gone). Throws an Error carrying the server detail for any other failure,
- * so callers can keep the record and surface a recoverable error.
+ * already gone, or it belongs to another user — the backend does not disclose
+ * the difference). Throws an Error carrying the server detail for any other
+ * failure, so callers can keep the record and surface a recoverable error.
  */
 export async function deleteHistoryItem(submissionId: string): Promise<HistoryDeleteOutcome> {
   const response = await fetch(`${API_BASE}/history/${encodeURIComponent(submissionId)}`, {
     method: "DELETE",
+    headers: await authHeaders(),
   });
+
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to delete a saved analysis.");
+  }
 
   if (response.status === 404) {
     return "not_found";
   }
 
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: null }));
-    throw new Error(errorData.detail || `Failed to delete analysis record: ${response.status}`);
+    const detail = await readErrorDetail(response, `Failed to delete analysis record: ${response.status}`);
+    throw new Error(detail);
   }
 
   return "deleted";
@@ -88,18 +122,20 @@ export async function compareHistory(
 ): Promise<HistoryComparisonResponse> {
   const response = await fetch(`${API_BASE}/history/compare`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
+    headers: await jsonHeaders(),
     body: JSON.stringify({
       base_submission_id: baseSubmissionId,
       target_submission_id: targetSubmissionId,
     }),
   });
 
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to compare saved analyses.");
+  }
+
   if (!response.ok) {
-    const errorData = await response.json().catch(() => ({ detail: "Failed to compare runs" }));
-    throw new Error(errorData.detail || `Server error: ${response.status}`);
+    const detail = await readErrorDetail(response, "Failed to compare runs");
+    throw new Error(detail);
   }
 
   return response.json();
@@ -110,6 +146,7 @@ export async function checkBackendHealth(): Promise<{
   database: { connected: boolean; type: string; error?: string };
 }> {
   try {
+    // Health is public: it exposes no user data and no credentials are sent.
     const response = await fetch(`${API_BASE}/health`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },

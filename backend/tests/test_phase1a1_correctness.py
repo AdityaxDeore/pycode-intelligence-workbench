@@ -160,9 +160,15 @@ def search_all(arr, queries):
         binary_search(arr, 0, len(arr) - 1, q)
 """
     res = parse_and_analyze(code)
-    fa = {f["name"]: f["time_complexity"] for f in res.function_analyses}
-    assert fa["binary_search"] == "O(log n)"
-    assert fa["search_all"] == "O(n log n)"
+    fa = {f["name"]: f for f in res.function_analyses}
+    # binary_search takes its bounds from its own parameters and stays fully
+    # resolved. search_all calls len() on unannotated parameters, so its
+    # composed cost is the known bound and its total is unresolved (#125).
+    assert fa["binary_search"]["time_complexity"] == "O(log n)"
+    assert fa["binary_search"]["analysis_status"] == "COMPLETE"
+    assert fa["search_all"]["known_time_complexity"] == "O(n log n)"
+    assert fa["search_all"]["time_complexity"].startswith("Unknown")
+    assert fa["search_all"]["analysis_status"] == "PARTIAL"
 
 
 def test_a10_unsupported_mutual_recursion_unresolved_argument():
@@ -227,8 +233,16 @@ def caller(items):
         helper(items)
 """
     res = parse_and_analyze(code)
-    fa = {f["name"]: f["time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    # range(len(items)) bounds the loop, but len() on an unannotated parameter
+    # is an unproven receiver (issue #125): the composed quadratic cost is the
+    # known bound while the total stays unresolved. The helper, which calls no
+    # len(), stays fully resolved.
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["caller"]["analysis_status"] == "PARTIAL"
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b4_helper_receives_half_input_size():
@@ -272,8 +286,13 @@ def caller(items):
         helper(items[:i])
 """
     res = parse_and_analyze(code)
-    fa = {f["name"]: f["time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    # See test_b3: len() on an unannotated parameter keeps the total
+    # unresolved, so the quadratic composition is the known bound (issue #125).
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b7_two_independent_input_sizes():
@@ -317,8 +336,13 @@ def caller(items):
         helper(alias)
 """
     res = parse_and_analyze(code)
-    fa = {f["name"]: f["time_complexity"] for f in res.function_analyses}
-    assert fa["caller"] == "O(n²)"
+    # See test_b3: len() on an unannotated parameter keeps the total
+    # unresolved, so the quadratic composition is the known bound (issue #125).
+    fa = {f["name"]: f for f in res.function_analyses}
+    assert fa["caller"]["known_time_complexity"] == "O(n²)"
+    assert fa["caller"]["time_complexity"].startswith("Unknown")
+    assert fa["helper"]["time_complexity"] == "O(n)"
+    assert fa["helper"]["analysis_status"] == "COMPLETE"
 
 
 def test_b10_shadowed_identifier():
@@ -791,7 +815,10 @@ def drain(arr):
         arr.pop()
 """
     res = parse_and_analyze(code)
-    assert res.time_complexity == "O(n)"
+    # range(len(arr)) still bounds the loop linearly; len() on an unannotated
+    # parameter leaves the total unresolved (issue #125).
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
 
 
 def test_g3_list_pop_at_index_zero():
@@ -801,7 +828,9 @@ def drain_front(arr):
         arr.pop(0)
 """
     res = parse_and_analyze(code)
-    assert res.time_complexity == "O(n²)"
+    # See test_g2: the quadratic shift cost stays the known bound (issue #125).
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
 
 
 def test_g4_list_insert_at_index_zero():
@@ -821,7 +850,9 @@ def duplicate(arr):
         arr.copy()
 """
     res = parse_and_analyze(code)
-    assert res.time_complexity == "O(n²)"
+    # See test_g2: the quadratic copy cost stays the known bound (issue #125).
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
 
 
 def test_g6_list_membership():
@@ -842,7 +873,9 @@ def slice_all(arr):
         sub = arr[:i]
 """
     res = parse_and_analyze(code)
-    assert res.time_complexity == "O(n²)"
+    # See test_g2: the quadratic slicing cost stays the known bound (#125).
+    assert res.known_time_complexity == "O(n²)"
+    assert res.time_complexity.startswith("Unknown")
 
 
 def test_g8_dictionary_lookup():

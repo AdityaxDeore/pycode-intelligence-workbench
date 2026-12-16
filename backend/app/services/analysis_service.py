@@ -23,7 +23,10 @@ class AnalysisService:
         self.analyzer = ComplexityAnalyzer()
 
     def analyze_code(
-        self, request: AnalyzeRequest, db: Optional[Session] = None
+        self,
+        request: AnalyzeRequest,
+        db: Optional[Session] = None,
+        user_id: Optional[str] = None,
     ) -> AnalyzeResponse:
         # 1. Parse AST
         tree, syntax_error = self.parser.parse_code(request.code)
@@ -55,6 +58,8 @@ class AnalysisService:
 
         try:
             submission = CodeSubmission(
+                # Ownership always comes from the verified server-side identity.
+                user_id=user_id,
                 project_id=request.project_id,
                 title=request.title or "Untitled Snippet",
                 code=request.code,

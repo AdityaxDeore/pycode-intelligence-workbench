@@ -29,8 +29,12 @@ def test_analyze_valid_code(client: TestClient):
     assert data["persistence_status"] == "saved"
     assert data["persistence_warning"] is None
     assert isinstance(data["submission_id"], str) and len(data["submission_id"]) > 0
+    # ``arr`` is annotated so len() has an established built-in receiver and
+    # the endpoint still returns a complete, high-confidence result; on an
+    # unannotated parameter the receiver is unproven (issue #125).
     assert data["time_complexity"] == "O(n²)"
     assert data["confidence"] == "HIGH"
+    assert data["analysis_status"] == "COMPLETE"
     assert "Two nested loops" in data["complexity_reasoning"]
     assert len(data["structure"]["nodes"]) > 0
     assert len(data["graph"]["growth_points"]) > 0

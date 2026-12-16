@@ -55,6 +55,46 @@ The default database URL uses SQLite. PostgreSQL can be selected through `DATABA
 
 The frontend requires its own runtime configuration only where the frontend API client expects it. Inspect the current frontend API client before introducing or documenting additional environment variables; do not invent variable names.
 
+### Authentication configuration
+
+Every protected API route (analyze, history list/detail/delete, history comparison) requires a bearer access token. The backend is provider-agnostic; supply these values in `backend/.env`:
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `APP_ENV` | yes | `production` (default) or `development`. |
+| `AUTH_MODE` | yes | `oidc` (default) or `development`. |
+| `OIDC_ISSUER` | with `oidc` | Expected `iss` claim, for example `https://issuer.example.com/`. |
+| `OIDC_AUDIENCE` | with `oidc` | Expected `aud` claim: the API audience, not the SPA client id. |
+| `OIDC_JWKS_URL` | optional | JWKS endpoint. When empty, discovery at `<OIDC_ISSUER>/.well-known/openid-configuration` is used. |
+| `OIDC_JWKS_JSON` | optional | Inline JWKS document for offline deployments and tests. |
+| `OIDC_ALGORITHMS` | optional | JSON list of accepted asymmetric algorithms (default `["RS256"]`). Symmetric algorithms are rejected. |
+| `OIDC_ACCESS_TOKEN_CLAIM` / `OIDC_ACCESS_TOKEN_VALUE` | optional | Provider marker that distinguishes access tokens from ID tokens. |
+| `AUTH_DEV_ISSUER`, `AUTH_DEV_SUBJECT`, `AUTH_DEV_EMAIL` | with `development` | Fixed local identity, read from configuration only. |
+
+Missing or invalid OIDC configuration never falls back to a development identity: protected routes return `503` until the configuration is fixed. The user identity comes from the verified `(issuer, subject)` pair; email is stored as a profile attribute only.
+
+#### Local development identity mode
+
+For local work without an identity provider, set **both** flags in `backend/.env`:
+
+```dotenv
+APP_ENV=development
+AUTH_MODE=development
+AUTH_DEV_ISSUER=urn:pycode-workbench:local-dev
+AUTH_DEV_SUBJECT=local-development-user
+```
+
+Requests then authenticate as that configured identity; no `Authorization` header is required and no header or body value can change the identity. Set `APP_ENV=production` and `AUTH_MODE=oidc` before any deployed run: `AUTH_MODE=development` outside a development environment is rejected.
+
+#### Frontend token boundary
+
+The frontend API client sends `Authorization: Bearer <access token>` on protected calls (`frontend/lib/api.ts`). The token comes from `frontend/lib/auth.ts`:
+
+1. A registered provider: `registerAccessTokenProvider(() => providerSdk.getAccessToken())`.
+2. Otherwise the access token stored at `localStorage["pciw.access_token"]` by the deployment's login flow.
+
+A stored user id is not a credential and is ignored. Signing in, refreshing tokens and provider configuration remain deployment responsibilities; without a token the UI reports that authentication is required (`401`).
+
 ## 4. Backend setup
 
 From the repository root:
@@ -101,7 +141,16 @@ uv run alembic upgrade head
 uv run alembic current
 ```
 
-The current initial revision is `c79742664bb5`. For a fresh database, the migration creates the `users`, `projects`, `code_submissions`, and `analysis_results` tables, plus Alembic's `alembic_version` tracking table.
+The current head revision is `5f3c9a1d7e42` (`add authentication identity and submission ownership`), built on `d8912ef54321` (`comparison_snapshot`) and the initial `c79742664bb5`. For a fresh database, the chain creates the `users`, `projects`, `code_submissions`, and `analysis_results` tables plus Alembic's `alembic_version` tracking table, then adds `users.issuer`, `users.subject` (unique together) and `code_submissions.user_id`.
+
+The ownership migration is non-destructive. Existing rows keep NULL ownership, so historical submissions and projects stay inaccessible to regular users rather than being assigned to anyone. Apply it with:
+
+```powershell
+uv run alembic upgrade head
+uv run alembic current
+```
+
+The same revision chain runs on SQLite (through `batch_alter_table` table rebuilds) and PostgreSQL (in-place `ALTER TABLE`). To verify SQLite locally, point `DATABASE_URL` at a scratch SQLite file and run `uv run alembic upgrade head` followed by `uv run alembic downgrade d8912ef54321`; legacy rows survive both directions. `tests/test_auth_migration.py` automates that check.
 
 To verify the database directly, connect with your PostgreSQL client and run:
 
@@ -167,6 +216,20 @@ uv run pytest tests/test_complexity_analyzer.py -v
 uv run pytest tests/test_interprocedural.py -v
 uv run pytest tests/test_cfg_builder.py tests/test_cfg_control_flow.py tests/test_cfg_cyclomatic.py -v
 ```
+
+Authentication and ownership regression tests:
+
+```powershell
+uv run pytest tests/test_auth.py -v
+uv run pytest tests/test_auth_ownership.py -v
+uv run pytest tests/test_auth_migration.py -v
+```
+
+- `test_auth.py` covers missing/invalid/expired/not-yet-valid tokens, wrong issuer, wrong audience (an ID-token audience), unsupported algorithms, missing configuration (fail closed), stable `(issuer, subject)` resolution and the local development mode.
+- `test_auth_ownership.py` covers cross-user history list/detail/delete and comparison isolation, project ownership, spoofed ownership identifiers and legacy ownerless records.
+- `test_auth_migration.py` runs Alembic against a temporary SQLite database, asserts legacy rows survive `upgrade`/`downgrade` and stay unowned.
+
+The suite uses an in-process test signing key (`tests/auth_test_utils.py`); no provider credentials and no committed keys are required. The session fixture configures `APP_ENV=development` and `AUTH_MODE=development` so existing API tests keep a deterministic local identity; tests that verify OIDC override the auth-configuration dependency explicitly.
 
 The published repository baseline contains the following test modules:
 
