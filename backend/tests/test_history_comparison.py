@@ -75,7 +75,10 @@ def test_compare_changed_source_complexity_diff(client: TestClient, db_session: 
     """Verifies comparison between an O(n²) quadratic loop and an optimized O(n) loop."""
     service = AnalysisService()
 
-    code_v1 = """def has_duplicate(arr):
+    # ``arr`` is annotated so the quadratic baseline stays a resolved O(n²)
+    # result: len() on an unannotated parameter has an unproven receiver and
+    # would leave the base complexity unresolved (issue #125).
+    code_v1 = """def has_duplicate(arr: list):
     for i in range(len(arr)):
         for j in range(i + 1, len(arr)):
             if arr[i] == arr[j]:
