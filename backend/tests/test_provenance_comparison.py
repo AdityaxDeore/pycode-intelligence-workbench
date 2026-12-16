@@ -542,11 +542,12 @@ def _seed_record(
     title: str,
     provenance: dict | None,
     *,
+    user_id: str,
     time_complexity: str = "O(n)",
     loop_count: int = 1,
     cyclomatic: int = 2,
 ) -> str:
-    sub = CodeSubmission(title=title, code="def f(n):\n    return n\n")
+    sub = CodeSubmission(title=title, code="def f(n):\n    return n\n", user_id=user_id)
     db_session.add(sub)
     db_session.flush()
     rec = _make_record(
@@ -563,12 +564,24 @@ def _seed_record(
 
 
 def test_api_history_compare_http_serialization_for_all_compatibility_statuses(
-    client: TestClient, db_session: Session
+    client: TestClient, db_session: Session, dev_user_id: str
 ):
     # 1. LEGACY_QUALIFIED (one missing provenance, valid snapshot)
-    legacy_id = _seed_record(db_session, "Legacy Snapshot", None, time_complexity="O(n)", loop_count=1)
+    legacy_id = _seed_record(
+        db_session,
+        "Legacy Snapshot",
+        None,
+        user_id=dev_user_id,
+        time_complexity="O(n)",
+        loop_count=1,
+    )
     modern_id = _seed_record(
-        db_session, "Modern", _make_provenance(), time_complexity="O(n²)", loop_count=2
+        db_session,
+        "Modern",
+        _make_provenance(),
+        user_id=dev_user_id,
+        time_complexity="O(n²)",
+        loop_count=2,
     )
 
     legacy_resp = client.post(
@@ -590,6 +603,7 @@ def test_api_history_compare_http_serialization_for_all_compatibility_statuses(
         db_session,
         "Cost V2",
         _make_provenance(cost_model_revision="2.0.0"),
+        user_id=dev_user_id,
         time_complexity="O(n log n)",
         loop_count=3,
         cyclomatic=4,
@@ -618,6 +632,7 @@ def test_api_history_compare_http_serialization_for_all_compatibility_statuses(
         db_session,
         "Metrics V2",
         _make_provenance(metrics_schema_version="2.0.0"),
+        user_id=dev_user_id,
         time_complexity="O(n)",
         loop_count=5,
     )
@@ -637,16 +652,18 @@ def test_api_history_compare_http_serialization_for_all_compatibility_statuses(
 
 
 def test_api_history_compare_exposes_provenance_compatibility(
-    client: TestClient, db_session: Session
+    client: TestClient, db_session: Session, dev_user_id: str
 ):
     service = AnalysisService()
     res1 = service.analyze_code(
         AnalyzeRequest(code="def f(n):\n    for i in range(n):\n        pass\n", title="V1"),
         db=db_session,
+        user_id=dev_user_id,
     )
     res2 = service.analyze_code(
         AnalyzeRequest(code="def f(n):\n    return n\n", title="V2"),
         db=db_session,
+        user_id=dev_user_id,
     )
 
     resp = client.post(
