@@ -102,6 +102,16 @@ class RecurrenceRelation:
 class RecurrenceSolver:
     """Symbolic recurrence solver applying closed-form analysis, recursion trees, and Master Theorem."""
 
+    @staticmethod
+    def _format_local_work(local_work: ComplexityClass) -> str:
+        if local_work.category == "constant":
+            return "Θ(1)"
+        if local_work.tight_bound != "Unknown":
+            return local_work.tight_bound
+        if local_work.category in ("unknown", "unsupported"):
+            return "Unknown"
+        return local_work.big_o
+
     @classmethod
     def solve(cls, rel: RecurrenceRelation) -> RecurrenceRelation:
         var = "n"
@@ -154,7 +164,7 @@ class RecurrenceSolver:
     def _solve_linear_decrement(cls, rel: RecurrenceRelation, var: str):
         a = rel.branching_factor
         b = int(rel.step_size) if rel.step_size.is_integer() else rel.step_size
-        local_work_str = "Θ(1)" if rel.local_work.category == "constant" else rel.local_work.tight_bound
+        local_work_str = cls._format_local_work(rel.local_work)
         rel.recurrence_str = f"T({var}) = {a if a > 1 else ''}T({var} - {b}) + {local_work_str}"
 
         # Stack depth is n / b -> O(n)
@@ -302,7 +312,7 @@ class RecurrenceSolver:
         c = rel.step_size or 2.0  # subproblem size divisor
         c_int = int(c) if c.is_integer() else c
 
-        local_work_str = "Θ(1)" if rel.local_work.category == "constant" else rel.local_work.tight_bound
+        local_work_str = cls._format_local_work(rel.local_work)
         rel.recurrence_str = f"T({var}) = {a if a > 1 else ''}T({var} / {c_int}) + {local_work_str}"
 
         # Stack depth for divide and conquer is log_c(n) -> O(log n)
@@ -596,7 +606,7 @@ class RecurrenceSolver:
 
         rel.is_solved = True
         rel.confidence = "HIGH"
-        local_work_str = "Θ(1)" if rel.local_work.category == "constant" else (rel.local_work.tight_bound if rel.local_work.tight_bound != "Unknown" else rel.local_work.big_o)
+        local_work_str = cls._format_local_work(rel.local_work)
         rel.derivation_steps = [
             "Memoization table / cache detected for recursive state transitions.",
             f"State space cardinality is bounded by distinct reachable states: |R| = {state_desc}.",

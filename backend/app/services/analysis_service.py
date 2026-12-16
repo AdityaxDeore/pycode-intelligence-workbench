@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
+from app.analyzers.provenance import collect_analysis_provenance
 from app.schemas.analysis import (
     AnalyzeRequest,
     AnalyzeResponse,
@@ -22,7 +23,10 @@ class AnalysisService:
         self.analyzer = ComplexityAnalyzer()
 
     def analyze_code(
-        self, request: AnalyzeRequest, db: Optional[Session] = None
+        self,
+        request: AnalyzeRequest,
+        db: Optional[Session] = None,
+        user_id: Optional[str] = None,
     ) -> AnalyzeResponse:
         # 1. Parse AST
         tree, syntax_error = self.parser.parse_code(request.code)
@@ -44,6 +48,8 @@ class AnalysisService:
 
         # 2. Perform static analysis
         response = self.analyzer.analyze(tree)
+        if response.provenance is None:
+            response.provenance = collect_analysis_provenance()
 
         # 3. Optional persistence to Database
         if db is None:
@@ -52,6 +58,8 @@ class AnalysisService:
 
         try:
             submission = CodeSubmission(
+                # Ownership always comes from the verified server-side identity.
+                user_id=user_id,
                 project_id=request.project_id,
                 title=request.title or "Untitled Snippet",
                 code=request.code,
@@ -92,6 +100,7 @@ class AnalysisService:
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
                 comparison_snapshot=comparison_snapshot,
+                provenance=response.provenance.model_dump(),
             )
             db.add(result_record)
             db.commit()

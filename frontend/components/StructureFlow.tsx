@@ -124,14 +124,14 @@ const CustomStructureNode = ({ data }: { data: CustomNodeData }) => {
       )}
     </div>
   );
-};  
+};
 
 const nodeTypes = {
   custom: CustomStructureNode,
 };
 export const StructureFlow: React.FC<StructureFlowProps> = ({ structure }) => {
- 
-    
+
+
 const { flowNodes, flowEdges } = useMemo(() => {
   if (!structure.nodes || structure.nodes.length === 0) {
     return { flowNodes: [], flowEdges: [] };

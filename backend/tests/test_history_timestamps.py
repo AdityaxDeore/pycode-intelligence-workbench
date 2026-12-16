@@ -20,11 +20,11 @@ from app.db.database import SessionLocal
 from app.models.models import AnalysisResult, CodeSubmission
 
 
-def _make_submission_and_result(created_at=None):
+def _make_submission_and_result(created_at=None, user_id=None):
     """Insert one submission + result pair and return their ids."""
     db = SessionLocal()
     try:
-        submission = CodeSubmission(title="UTC check", code="x = 1\n")
+        submission = CodeSubmission(title="UTC check", code="x = 1\n", user_id=user_id)
         db.add(submission)
         db.flush()
         kwargs = dict(
@@ -141,10 +141,10 @@ def test_updated_at_stays_utc_aware_on_update(db_session):
     assert project.updated_at >= project.created_at
 
 
-def test_history_endpoint_returns_offset_aware_created_at(client: TestClient):
+def test_history_endpoint_returns_offset_aware_created_at(client: TestClient, dev_user_id):
     """GET /api/history emits created_at with a UTC offset (Z)."""
     instant = datetime(2026, 11, 28, 14, 30, 0, tzinfo=timezone.utc)
-    _make_submission_and_result(created_at=instant)
+    _make_submission_and_result(created_at=instant, user_id=dev_user_id)
 
     response = client.get("/api/history")
     assert response.status_code == 200
@@ -158,10 +158,10 @@ def test_history_endpoint_returns_offset_aware_created_at(client: TestClient):
     assert parsed == instant
 
 
-def test_history_detail_endpoint_returns_offset_aware_created_at(client: TestClient):
+def test_history_detail_endpoint_returns_offset_aware_created_at(client: TestClient, dev_user_id):
     """GET /api/history/{id} emits created_at with a UTC offset (Z)."""
     instant = datetime(2026, 11, 28, 9, 15, 0, tzinfo=timezone.utc)
-    submission_id, _ = _make_submission_and_result(created_at=instant)
+    submission_id, _ = _make_submission_and_result(created_at=instant, user_id=dev_user_id)
 
     response = client.get(f"/api/history/{submission_id}")
     assert response.status_code == 200

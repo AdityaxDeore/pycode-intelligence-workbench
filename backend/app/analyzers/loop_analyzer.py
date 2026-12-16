@@ -102,6 +102,8 @@ class LoopAnalyzer:
         self._shadowed_names: Set[str] = set()
         self._module_shadow_cache: Dict[int, Set[str]] = {}
         self._scope_shadow_cache: Dict[int, Set[str]] = {}
+        self._len_is_bound_anywhere: bool = False
+        self._len_binding_cache: Dict[int, bool] = {}
 
     def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
         self.loops = []
@@ -118,6 +120,12 @@ class LoopAnalyzer:
         else:
             self._shadowed_names = self._collect_shadowed_names(tree, module_tree)
             self._scope_shadow_cache[scope_key] = set(self._shadowed_names)
+
+        len_root = module_tree if module_tree is not None else tree
+        len_key = id(len_root)
+        if len_key not in self._len_binding_cache:
+            self._len_binding_cache[len_key] = self._collect_len_binding(len_root)
+        self._len_is_bound_anywhere = self._len_binding_cache[len_key]
 
         self._traverse(tree, current_parent=None, current_depth=1, outer_vars=[], skip_nested_functions=skip_nested_functions)
         return self.loops
@@ -289,6 +297,22 @@ class LoopAnalyzer:
                 # From here on, `bound_arg` is the argument whose size bounds the iteration count
                 bound_arg = bound
 
+                # range() rejects non-integer arguments; a float/complex
+                # constant anywhere in the bounding expression (e.g.
+                # range(n * 2.0)) cannot be a valid iteration bound.
+                if any(
+                    isinstance(part, ast.Constant) and isinstance(part.value, (float, complex))
+                    for part in ast.walk(bound_arg)
+                ):
+                    return (
+                        "unknown",
+                        "Unknown",
+                        f"Range bound '{iterable_str}' uses a non-integer constant; growth cannot be classified statically.",
+                        iterable_str,
+                        False,
+                        1.0,
+                    )
+
                 # Check if bound_arg depends on an outer loop variable
                 dep_var, dep_deg = self._check_outer_var_dependence(bound_arg, outer_vars)
                 if dep_var:
@@ -310,20 +334,44 @@ class LoopAnalyzer:
                         1.0,
                     )
 
-                # Check multi-variable sum range(n + m)
-                if isinstance(bound_arg, ast.BinOp) and isinstance(bound_arg.op, ast.Add):
-                    left_sym = self._extract_symbol(bound_arg.left)
-                    right_sym = self._extract_symbol(bound_arg.right)
-                    if left_sym != "constant" and right_sym != "constant":
+                # Classify bound expressions recursively so nested
+                # arithmetic keeps its growth class: range(n * n - n) -> O(n²).
+                # Unclassifiable arithmetic reports explicit Unknown instead of
+                # silently degrading to O(n).
+                if isinstance(bound_arg, ast.BinOp):
+                    classified = self._classify_stop_expr(bound_arg)
+                    if classified is None:
                         return (
-                            f"{left_sym}+{right_sym}",
-                            f"O({left_sym}+{right_sym})",
-                            f"Range bounded by sum ({left_sym} + {right_sym}).",
+                            "unknown",
+                            "Unknown",
+                            f"Range bound '{iterable_str}' uses unsupported arithmetic; growth cannot be classified statically.",
                             iterable_str,
                             False,
                             1.0,
                         )
+                    expr, big_o, degree = classified
+                    if degree > 1:
+                        reasoning = f"Range bounded by polynomial growth ({expr})."
+                    elif "+" in expr or "*" in expr:
+                        reasoning = f"Range bounded by multi-variable expression ({expr})."
+                    else:
+                        reasoning = f"Range loop running {expr} times."
+                    return (expr, big_o, reasoning, iterable_str, False, degree)
 
+                # A bare call bound is linear only for a proven-builtin
+                # len(<name>); any other call form is unproven.
+                if isinstance(bound_arg, ast.Call) and not self._is_proven_len_call(bound_arg):
+                    return (
+                        "unknown",
+                        "Unknown",
+                        f"Range bound '{iterable_str}' calls a function whose cost is not proven linear; growth cannot be classified statically.",
+                        iterable_str,
+                        False,
+                        1.0,
+                    )
+
+                # Non-arithmetic bound (range(k), range(len(arr))):
+                # preserve the original symbolic linear fallback.
                 symbol = self._extract_symbol(bound_arg)
                 return symbol, "O(n)", f"Range loop running {symbol} times.", iterable_str, False, 1.0
 
@@ -338,6 +386,221 @@ class LoopAnalyzer:
             return "constant", "O(1)", "Iterating over constant collection.", iterable_str, False, 0.0
 
         return "n", "O(n)", f"Iterating over elements of collection '{symbol}'.", iterable_str, False, 1.0
+
+    def _is_proven_len_call(self, node: ast.AST) -> bool:
+        """True only for len(<name>) where `len` still refers to the builtin.
+
+        A locally rebound `len` (parameter, assignment, nested/module-level
+        def, import) is a user callable with arbitrary cost, so it must not
+        receive the builtin's proven-linear classification.
+        """
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and "len" not in self._shadowed_names
+            and not self._len_is_bound_anywhere
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Name)
+        )
+
+    def _classify_stop_expr(self, node: ast.AST) -> Optional[Tuple[str, str, float]]:
+        """Return (bound_symbol, big_o, dependent_degree) or None if growth cannot be established.
+
+        The stop expression is first reduced to a polynomial (monomial ->
+        coefficient). Keeping the individual terms is essential for safe
+        cancellation: range(n * n + n - n * n) simplifies to O(n), it must
+        not collapse the equal-degree subtraction to a constant.
+        """
+        polynomial = self._stop_polynomial(node)
+        if polynomial is None:
+            return None
+        return self._polynomial_bound(polynomial)
+
+    def _stop_polynomial(
+        self, node: ast.AST
+    ) -> Optional[Dict[Tuple[Tuple[Tuple[str, str], float], ...], float]]:
+        """Reduce a range stop expression to {monomial: coefficient} form.
+
+        A monomial is a tuple of ((kind, name), exponent) pairs in first-use
+        order, e.g. n * m -> ((("var", "n"), 1), (("var", "m"), 1)). The
+        empty monomial () is the constant term. Returns None when the growth
+        of any sub-expression cannot be established (unsupported calls or
+        operators), so the caller can report an explicit Unknown.
+        """
+        if isinstance(node, ast.Constant):
+            # range() requires integer arguments; float/complex constants
+            # (e.g. n * 2.0) are TypeErrors at runtime, never valid bounds.
+            if isinstance(node.value, bool) or not isinstance(node.value, int):
+                return None
+            return {(): node.value} if node.value != 0 else {}
+
+        if isinstance(node, ast.Name):
+            return {((("var", node.id), 1),): 1}
+
+        if isinstance(node, ast.Call):
+            # Only a proven-builtin len(<name>) has a statically proven
+            # linear bound. Every other call is unproven -> Unknown.
+            if self._is_proven_len_call(node):
+                arg = node.args[0]
+                assert isinstance(arg, ast.Name)
+                return {((("len", arg.id), 1),): 1}
+            return None
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            operand = self._stop_polynomial(node.operand)
+            if operand is None:
+                return None
+            if isinstance(node.op, ast.USub):
+                return {monomial: -coefficient for monomial, coefficient in operand.items()}
+            return operand
+
+        if not isinstance(node, ast.BinOp):
+            return None
+
+        left = self._stop_polynomial(node.left)
+        right = self._stop_polynomial(node.right)
+        if left is None or right is None:
+            return None
+
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            sign = 1 if isinstance(node.op, ast.Add) else -1
+            result = dict(left)
+            for monomial, coefficient in right.items():
+                merged = result.get(monomial, 0) + sign * coefficient
+                if merged == 0:
+                    result.pop(monomial, None)
+                else:
+                    result[monomial] = merged
+            return result
+
+        if isinstance(node.op, ast.Mult):
+            if len(left) * len(right) > 256:
+                return None
+            result: Dict[Tuple[Tuple[Tuple[str, str], float], ...], float] = {}
+            for l_monomial, l_coefficient in left.items():
+                for r_monomial, r_coefficient in right.items():
+                    monomial = self._merge_stop_monomials(l_monomial, r_monomial)
+                    coefficient = result.get(monomial, 0) + l_coefficient * r_coefficient
+                    if coefficient == 0:
+                        result.pop(monomial, None)
+                    else:
+                        result[monomial] = coefficient
+                    if len(result) > 256:
+                        return None
+            return result
+
+        if isinstance(node.op, ast.Pow):
+            if not isinstance(node.left, ast.Name) or not isinstance(node.right, ast.Constant):
+                return None
+            exp_val = node.right.value
+            if isinstance(exp_val, bool) or not isinstance(exp_val, int) or exp_val < 0:
+                return None
+            exponent = exp_val
+            if exponent == 0:
+                return {(): 1}
+            return {((("var", node.left.id), exponent),): 1}
+
+        # Division / floor-division / modulo and every other operator (bitwise
+        # ops, shifts, ...) cannot be classified statically.
+        return None
+
+    @staticmethod
+    def _normalize_stop_exponent(value: float) -> float:
+        return int(value) if float(value).is_integer() else value
+
+    @staticmethod
+    def _merge_stop_monomials(
+        left: Tuple[Tuple[Tuple[str, str], float], ...],
+        right: Tuple[Tuple[Tuple[str, str], float], ...],
+    ) -> Tuple[Tuple[Tuple[str, str], float], ...]:
+        exponents: Dict[Tuple[str, str], float] = {}
+        order: List[Tuple[str, str]] = []
+        for atom, exponent in left + right:
+            if atom not in exponents:
+                order.append(atom)
+                exponents[atom] = exponent
+            else:
+                exponents[atom] += exponent
+        return tuple(
+            (atom, LoopAnalyzer._normalize_stop_exponent(exponents[atom]))
+            for atom in order
+            if exponents[atom] != 0
+        )
+
+    @staticmethod
+    def _polynomial_bound(
+        polynomial: Dict[Tuple[Tuple[Tuple[str, str], float], ...], float]
+    ) -> Optional[Tuple[str, str, float]]:
+        """Map a reduced stop polynomial to its dominant bound, if representable."""
+
+        def monomial_degree(monomial: Tuple[Tuple[Tuple[str, str], float], ...]) -> float:
+            return sum(exponent for _atom, exponent in monomial)
+
+        def represent(
+            monomial: Tuple[Tuple[Tuple[str, str], float], ...]
+        ) -> Optional[Tuple[str, str, float]]:
+            if not monomial:
+                return ("constant", "O(1)", 0.0)
+            if len(monomial) == 1:
+                (kind, name), exponent = monomial[0]
+                if exponent == 1:
+                    if kind == "len":
+                        return (name, "O(n)", 1.0)
+                    return (name, f"O({name})", 1.0)
+                if exponent == 2:
+                    return (name, f"O({name}²)", 2.0)
+                if exponent == 3:
+                    return (name, f"O({name}³)", 3.0)
+                exp_str = int(exponent) if float(exponent).is_integer() else exponent
+                return (name, f"O({name}^{exp_str})", float(exponent))
+            if all(exponent == 1 for _atom, exponent in monomial):
+                expr = "*".join(name for (_kind, name), _exponent in monomial)
+                return (expr, f"O({expr})", 1.0)
+            return None
+
+        if not polynomial:
+            return ("constant", "O(1)", 0.0)
+
+        max_degree = max(monomial_degree(monomial) for monomial in polynomial)
+        if max_degree == 0:
+            return ("constant", "O(1)", 0.0)
+
+        dominant = [
+            (monomial, coefficient)
+            for monomial, coefficient in polynomial.items()
+            if monomial_degree(monomial) == max_degree
+        ]
+        if len(dominant) == 1:
+            return represent(dominant[0][0])
+
+        if all(coefficient > 0 for _monomial, coefficient in dominant):
+            if max_degree == 1:
+                parts = []
+                for monomial, _coefficient in dominant:
+                    represented = represent(monomial)
+                    if represented is None:
+                        return None
+                    parts.append(represented[0])
+                expr = "+".join(parts)
+                return (expr, f"O({expr})", 1.0)
+            if all(
+                len(monomial) > 1 and all(exponent == 1 for _atom, exponent in monomial)
+                for monomial, _coefficient in dominant
+            ):
+                parts = []
+                for monomial, _coefficient in dominant:
+                    represented = represent(monomial)
+                    if represented is None:
+                        return None
+                    parts.append(represented[0])
+                expr = "+".join(parts)
+                return (expr, f"O({expr})", 1.0)
+
+        # Several distinct dominant terms (e.g. n * n + m * m, n - m) have no
+        # single representable bound under the bound_symbol contract.
+        return None
 
     @staticmethod
     def _int_literal(node: ast.AST) -> Optional[int]:
@@ -625,6 +888,30 @@ class LoopAnalyzer:
             return ", ".join(names) if names else "item"
         return "item"
 
+    @staticmethod
+    def _collect_len_binding(root: ast.AST) -> bool:
+        """True if `len` is bound anywhere under `root` (any scope).
+
+        Provenance for the builtin `len` must consider enclosing scopes: a
+        `len` rebound in an outer function is captured by inner functions,
+        and scope-local collection cannot see it. Any binding anywhere in
+        the analyzed root therefore disqualifies the builtin proof.
+        """
+        for node in ast.walk(root):
+            if isinstance(node, ast.Name) and node.id == "len" and isinstance(node.ctx, ast.Store):
+                return True
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == "len":
+                return True
+            if isinstance(node, ast.arg) and node.arg == "len":
+                return True
+            if isinstance(node, ast.Import):
+                if any((alias.asname or alias.name.split(".")[0]) == "len" for alias in node.names):
+                    return True
+            if isinstance(node, ast.ImportFrom):
+                if any((alias.asname or alias.name) == "len" for alias in node.names):
+                    return True
+        return False
+
     def _collect_shadowed_names(self, tree: ast.AST, module_tree: Optional[ast.Module]) -> Set[str]:
         shadowed: Set[str] = set()
 
@@ -640,6 +927,8 @@ class LoopAnalyzer:
             for node in iter_scope_nodes(list(tree.body) if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)) else [tree.body]):
                 if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                     shadowed.add(node.id)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    shadowed.add(node.name)
                 elif isinstance(node, ast.Import):
                     for alias in node.names:
                         shadowed.add(alias.asname or alias.name.split('.')[0])
@@ -647,13 +936,17 @@ class LoopAnalyzer:
                     for alias in node.names:
                         shadowed.add(alias.asname or alias.name)
 
-        if module_tree is not None:
-            cache_key = id(module_tree)
+        effective_module = module_tree
+        if effective_module is None and isinstance(tree, ast.Module):
+            effective_module = tree
+
+        if effective_module is not None:
+            cache_key = id(effective_module)
             if cache_key in self._module_shadow_cache:
                 shadowed.update(self._module_shadow_cache[cache_key])
             else:
                 module_shadowed: Set[str] = set()
-                for node in iter_scope_nodes(module_tree.body):
+                for node in iter_scope_nodes(effective_module.body):
                     if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
                         module_shadowed.add(node.id)
                     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):

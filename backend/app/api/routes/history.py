@@ -1,10 +1,13 @@
+import logging
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
 
+from app.core.auth import get_current_user
 from app.db.database import get_db
-from app.models.models import AnalysisResult, CodeSubmission
+from app.models.models import AnalysisResult, CodeSubmission, User
+from app.schemas.provenance import parse_stored_provenance
 from app.schemas.project import (
     HistoryItemResponse,
     HistoryDetailResponse,
@@ -14,16 +17,29 @@ from app.schemas.project import (
 from app.services.comparison_service import ComparisonService
 
 router = APIRouter(prefix="/history", tags=["History"])
+logger = logging.getLogger(__name__)
+
+# Every history operation is scoped to the authenticated owner inside the SQL
+# query. Foreign-owned and nonexistent records return the same 404 so the API
+# never discloses that another user's record exists.
+
+
+def _owned_result_query(db: Session, user: User):
+    return (
+        db.query(AnalysisResult)
+        .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
+        .filter(CodeSubmission.user_id == user.id)
+    )
 
 
 @router.get("", response_model=List[HistoryItemResponse], summary="Retrieve analysis history")
 def get_history(
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     results = (
-        db.query(AnalysisResult)
-        .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
+        _owned_result_query(db, current_user)
         .order_by(desc(AnalysisResult.created_at))
         .limit(limit)
         .all()
@@ -52,14 +68,19 @@ def get_history(
 def compare_history_records(
     request: HistoryCompareRequest,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     base_result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == request.base_submission_id)
         .first()
     )
     if not base_result:
-        base_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.base_submission_id).first()
+        base_result = (
+            _owned_result_query(db, current_user)
+            .filter(AnalysisResult.id == request.base_submission_id)
+            .first()
+        )
 
     if not base_result:
         raise HTTPException(
@@ -68,12 +89,16 @@ def compare_history_records(
         )
 
     target_result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == request.target_submission_id)
         .first()
     )
     if not target_result:
-        target_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.target_submission_id).first()
+        target_result = (
+            _owned_result_query(db, current_user)
+            .filter(AnalysisResult.id == request.target_submission_id)
+            .first()
+        )
 
     if not target_result:
         raise HTTPException(
@@ -89,17 +114,23 @@ def compare_history_records_get(
     base_id: str,
     target_id: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     return compare_history_records(
         HistoryCompareRequest(base_submission_id=base_id, target_submission_id=target_id),
         db=db,
+        current_user=current_user,
     )
 
 
 @router.get("/{submission_id}", response_model=HistoryDetailResponse, summary="Retrieve detailed past analysis")
-def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
+def get_history_detail(
+    submission_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == submission_id)
         .first()
     )
@@ -110,6 +141,13 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         )
 
     sub = result.submission
+    provenance, provenance_present = parse_stored_provenance(result.provenance)
+    if provenance_present and provenance is None:
+        logger.warning(
+            "Ignoring malformed or schema-incompatible provenance metadata for submission_id=%s",
+            submission_id,
+        )
+
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -125,15 +163,23 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
         detected_patterns=result.detected_patterns,
         optimization_suggestions=result.optimization_suggestions,
         comparison_snapshot=result.comparison_snapshot,
+        provenance=provenance,
         created_at=result.created_at,
     )
 
 
 @router.delete("/{submission_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete an analysis record")
-def delete_history_item(submission_id: str, db: Session = Depends(get_db)):
+def delete_history_item(
+    submission_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     submission = (
         db.query(CodeSubmission)
-        .filter(CodeSubmission.id == submission_id)
+        .filter(
+            CodeSubmission.id == submission_id,
+            CodeSubmission.user_id == current_user.id,
+        )
         .first()
     )
     if not submission:

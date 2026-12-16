@@ -34,6 +34,7 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 | Tier 1: Pre-Parse Validation                                                  |
 | - Byte size check: len(code.encode("utf-8")) <= MAX_CODE_LENGTH_BYTES (100KB) |
 | - Line count check: len(code.splitlines()) <= MAX_CODE_LINES (3,000 lines)    |
+| - Delimiter nesting check: bracket depth <= MAX_BRACKET_NESTING (128 levels)  |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
@@ -61,14 +62,15 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 |---|---|---|---|---|
 | **Source Byte Size** | `100,000` bytes (~100 KB) | `settings.MAX_CODE_LENGTH_BYTES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
 | **Source Line Count** | `3,000` lines | `settings.MAX_CODE_LINES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
+| **Bracket Nesting Depth** | `128` levels | `settings.MAX_BRACKET_NESTING` (`backend/app/core/config.py`) | Before `ast.parse()` (Tokenizer scan) | `SyntaxErrorInfo` (offending token line, col) |
 | **AST Node Count** | `10,000` nodes | `SafeASTParser.MAX_AST_NODES` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
 | **AST Nesting Depth** | `200` levels | `SafeASTParser.MAX_AST_DEPTH` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
 
 ### 2.2 Critical Implementation Details
 
-1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES` and `MAX_CODE_LINES`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
+1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES`, `MAX_CODE_LINES`, and `MAX_BRACKET_NESTING`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, post-parse AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
 2. **Iterative Stack Traversal**: Post-parse validation iterates child nodes using an explicit Python list stack (`stack = [(tree, 1)]`). This design strictly avoids recursive function calls in Python, preventing Python call-stack exhaustion when inspecting deep syntax trees.
-3. **Parser Protection Boundary**: Post-parse AST validation occurs *after* `ast.parse()` has already completed. Therefore, post-parse validation protects subsequent analysis modules from processing malicious or pathological trees, but it does not protect `ast.parse()` itself from CPython parser-level resource exhaustion if pathological syntax causes a crash inside the CPython C-extension parser.
+3. **Parser Protection Boundary**: Before `ast.parse()` runs, `SafeASTParser._check_nesting_depth()` performs a tokenizer-aware bracket depth scan (`tokenize.generate_tokens`) so delimiters inside comments and string literals are ignored while pathological bracket nesting is rejected before CPython's C-extension parser constructs an AST. Post-parse validation (`MAX_AST_NODES`, `MAX_AST_DEPTH`) then bounds all downstream analyzers.
 
 ---
 
@@ -143,6 +145,13 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+     - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
+     - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
+     - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
+     - the target method is missing, defined conditionally, rebound in the class body, or is a `@property`;
+     - `super` is shadowed or a non-canonical form (e.g. `super(Cls, self).method(...)`) is used.
+     - *Limitation*: Post-definition attribute monkey-patching on user classes outside the class body (e.g. `Base.work = replacement`) is not tracked by lexical class indexing.
    - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`.
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.
@@ -269,7 +278,7 @@ Class creation can also run code the analyzer does not model. `FunctionIndex.cla
 - a `metaclass=` other than `type` or `abc.ABCMeta`, also checked by origin;
 - an `__init_subclass__` defined in the analysed source on a directly named base class. These hooks are indexed once per file in `FunctionIndex.init_subclass_hooks`.
 
-A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, or a call that is not a known O(1) built-in) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
+A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, a call that is not a known O(1) built-in, or a `len()` whose receiver is not established as described in §7.1) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
 
 The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_scopes()`. It analyses every scope separately and merges the results, so each scope's hints are reported exactly once.
 
@@ -293,6 +302,24 @@ BUILTIN_METHOD_COST_MODEL = {
     "index": O(n), "copy": O(n), "update": O(n)
 }
 ```
+
+`len()` is the one entry not read from this table. `len(obj)` dispatches through `type(obj).__len__`, which a user-defined class can implement with input-proportional work, so the constant cost is applied only to a receiver the source establishes (issue #125). `CostComposer._resolve_length_call_cost()` resolves one of three outcomes:
+
+- a receiver established as a built-in sized type (`list`, `tuple`, `dict`, `set`, `frozenset`, `str`, `bytes`, `bytearray`) — by expression form, by a parameter annotation, or because every binding the name has in its scope agrees — keeps the O(1) model;
+- a receiver identified as a class this source defines contributes that class's own composed `__len__` cost, followed through `type(obj).__len__` only (a plain `def` in the class body, inherited through source-defined bases);
+
+A class answers for a name only where that name reaches it. A bare name resolves locally, then through enclosing *function* scopes, then at module level, so a class defined inside one function is not evidence for a name read in another, and a `class` statement in a class body binds an attribute rather than a name a method can read. Three further shapes leave the dispatch target unresolved rather than guessed:
+
+- **the allocator** — `cls(...)` returns whatever `cls.__new__` returns, so constructor evidence is accepted only when `__new__` is provably identity-preserving. Any class-body binding of the name that is not a plain method definition (an assignment, including `staticmethod(...)` and destructuring, an import, a `del`) is what instantiation actually calls, and is treated as unproven — directly or inherited from a source base class.
+- **rebinding after the class statement** — `Container.__len__ = f`, `del Container.__len__` and the `setattr`/`delattr` equivalents change what `type(obj).__len__` reaches but cannot appear in the class body under that spelling. The rebound name is traced back through the module's alias graph, so a rebinding reached through any number of hops (`Alias1 = Container; Alias2 = Alias1; Alias2.__len__ = f`) stops the body's method from answering for `Container`, and so does one on a base the class inherits from. Edges come from bindings whose right-hand side is a bare name — plain assignment, annotated assignment, walrus, and element-wise tuple unpacking; `a += b` is not an alias. A name bound from several places keeps every candidate, so reassignment and conditional binding mark each class the name could hold rather than choosing one. The walk is breadth-first with a visited set, so a cycle terminates, and is capped at 64 names; exceeding the cap is reported as an unattributable rebinding rather than a truncated answer. A rebinding whose target is not a name at all — a subscript, a call result, an attribute path, or a computed attribute name — leaves every source class unresolved. `self.__len__ = f` is an instance attribute and does not affect the built-in, which consults the type.
+
+  A target the chain cannot place — a name bound from a call result or an attribute path (`A = factory()`, `A = Holder.Ref`), or one this source never binds — may be a class, so it withholds the constant-time claim from every source class rather than being ignored. The exception is a target established as an *instance*, where the write lands in the instance's `__dict__` and cannot change `type(obj).__len__`: the bound receiver of anything a class body defines (method, async method, property, generator — identified by ownership, never by the parameter being spelled `self`), a parameter annotated with a class or built-in type, or a name bound only from constructor calls. A `classmethod`'s first parameter is the class itself and so is treated as a class, and a `staticmethod` has no bound receiver at all.
+
+  Alias edges are keyed by scope, so a local `Helper = Container` in one function does not answer for an unrelated `Helper` in another, while a chain that genuinely reaches the class — including one read from an enclosing scope by a closure, or re-targeted by `global`/`nonlocal` — still does. What remains outside the model is any flow sensitivity: the analyzer cannot tell which of several bindings is live at the rebinding, so it keeps every candidate.
+- **subclass ambiguity** — an annotation declares a type that an instance of any subclass satisfies, so a source subclass binding its own `__len__` makes the dispatch target ambiguous.
+- any other receiver, a `len` the source may have rebound, and a `.len()` attribute call are reported through the usual unresolved-cost convention: the proven contribution stays in `known_time_complexity`, the total becomes `Unknown`, and the scope is `PARTIAL`.
+
+The same resolution applies inside a deferred lambda body (§7, above). A lambda body is its own scope, so a name the lambda binds is resolved there rather than in the enclosing scope: its `*args`/`**kwargs` start out as a fresh tuple and dict, while any other parameter carries no annotation (a lambda takes none) and is unproven. A `key=` callback invoked in a recognised way needs none of this — its body runs in the enclosing scope, so its `len()` is an ordinary call site.
 
 ### 7.2 Diagnosed Performance Pitfalls
 

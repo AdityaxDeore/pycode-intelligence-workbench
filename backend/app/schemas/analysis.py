@@ -3,6 +3,7 @@ from typing import List, Literal, Optional, Dict, Any
 from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.metrics import UnifiedScopeMetrics, ProjectMetricsSummary
+from app.schemas.provenance import AnalysisProvenance
 
 
 class AnalyzeRequest(BaseModel):
@@ -158,6 +159,7 @@ class AnalyzeResponse(BaseModel):
     persistence_warning: Optional[str] = None
     scope_metrics: List[UnifiedScopeMetrics] = Field(default_factory=list)
     project_metrics: Optional[ProjectMetricsSummary] = None
+    provenance: Optional[AnalysisProvenance] = None
 
     @model_validator(mode="after")
     def validate_legacy_and_status_invariants(self) -> "AnalyzeResponse":
