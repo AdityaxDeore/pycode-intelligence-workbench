@@ -41,7 +41,7 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 +-------------------------------------------------------------------------------+
 | Tier 2: Parser Invocation                                                     |
 | - ast.parse(code, feature_version=...)                                      |
-| - Validates optional target_python_version ('3.4' <= v <= runtime version)    |
+| - Validates optional target_python_version (min 3.4 on <=3.12, 3.7 on 3.13+)  |
 | - Recovers from SyntaxError, ValueError, MemoryError, TypeError               |
 +-------------------------------------------------------------------------------+
                                        |
@@ -76,7 +76,7 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 ### 2.3 Target Python Syntax Version Selection vs. Semantic Modeling
 
 - **Explicit Syntax Target (`target_python_version`)**: Callers may supply `target_python_version` (in `'major.minor'` format, e.g. `'3.10'`, `'3.11'`) on `AnalyzeRequest` or pass it to `SafeASTParser.parse_code()`, or deployments may configure `settings.DEFAULT_TARGET_PYTHON_VERSION`. When omitted, the parser defaults to the active backend interpreter's grammar (`feature_version=None`), preserving backward compatibility.
-- **Validation & Bounds**: Target versions are validated by `validate_target_python_version()` in `backend/app/core/python_version.py` (`3.4 <= target <= active runtime version`). Malformed strings, pre-3.4 targets, or versions newer than the running backend interpreter return a structured validation error (HTTP `422` on `POST /api/analyze`, or `SyntaxErrorInfo` on direct `SafeASTParser.parse_code()` calls).
+- **Validation & Bounds**: Target versions are validated by `validate_target_python_version()` in `backend/app/core/python_version.py` (minimum `3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to the active runtime version). Malformed strings, below-minimum targets, or versions newer than the running backend interpreter return a structured validation error (HTTP `422` on `POST /api/analyze`, or `SyntaxErrorInfo` on direct `SafeASTParser.parse_code()` calls).
 - **Syntax Compatibility vs. Semantic Modeling**: `target_python_version` controls **AST grammar acceptance only** via CPython's `ast.parse(..., feature_version=...)` mechanism. It does **not** imply that all runtime or standard-library semantics for that Python release are modeled differently; cost-model, CFG, and call-graph semantics remain governed by the workbench's unified static analyzer model.
 
 ---

@@ -3,6 +3,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.analyzers.ast_parser import SafeASTParser
+from app.core import python_version as pv
 from app.core.config import settings
 from app.schemas.analysis import AnalyzeRequest
 from app.services.analysis_service import AnalysisService
@@ -158,3 +159,37 @@ def test_api_analyze_target_python_version_success_and_validation_error(client):
     )
     assert bad_resp.status_code == 422
     assert "detail" in bad_resp.json()
+
+
+@pytest.mark.parametrize("legacy_version", ["3.4", "3.5", "3.6"])
+def test_runtime_aware_lower_bound_for_34_to_36_across_runtimes(legacy_version):
+    tree, err = SafeASTParser.parse_code("x = 1\n", target_python_version=legacy_version)
+    if sys.version_info >= (3, 13):
+        assert tree is None
+        assert err is not None
+        assert "minimum supported syntax target" in err.message
+        with pytest.raises(ValidationError):
+            AnalyzeRequest(code="x = 1\n", target_python_version=legacy_version)
+    else:
+        assert err is None
+        assert tree is not None
+
+
+@pytest.mark.parametrize("runtime_tuple", [(3, 13), (3, 14)])
+@pytest.mark.parametrize("legacy_version", ["3.4", "3.5", "3.6"])
+def test_34_to_36_rejected_when_runtime_is_313_or_314(monkeypatch, runtime_tuple, legacy_version):
+    monkeypatch.setattr(pv, "get_runtime_python_version", lambda: runtime_tuple)
+    tree, err = SafeASTParser.parse_code("x = 1\n", target_python_version=legacy_version)
+    assert tree is None
+    assert err is not None
+    assert "minimum supported syntax target" in err.message
+    with pytest.raises(ValidationError):
+        AnalyzeRequest(code="x = 1\n", target_python_version=legacy_version)
+
+
+@pytest.mark.parametrize("runtime_tuple", [(3, 13), (3, 14)])
+def test_37_accepted_when_runtime_is_313_or_314(monkeypatch, runtime_tuple):
+    monkeypatch.setattr(pv, "get_runtime_python_version", lambda: runtime_tuple)
+    assert pv.validate_target_python_version("3.7") == (3, 7)
+    req = AnalyzeRequest(code="x = 1\n", target_python_version="3.7")
+    assert req.target_python_version == "3.7"
