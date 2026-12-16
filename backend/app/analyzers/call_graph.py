@@ -438,6 +438,7 @@ class CallGraph:
                     is_awaited = True
 
                 consumption = self._generator_consumption(node)
+                is_super_call = self.outer.index.is_canonical_builtin_super_call(caller_id, node)
 
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
