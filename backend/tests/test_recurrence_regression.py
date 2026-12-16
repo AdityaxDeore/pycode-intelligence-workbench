@@ -44,8 +44,12 @@ def generate_power_set(arr, index=0, current=None, result=None):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    # Both 2^n and n * 2^n reflect the exponential recurrence
-    assert "2^n" in res.time_complexity
+    # Both 2^n and n * 2^n reflect the exponential recurrence. len(arr) on an
+    # unannotated parameter is an unproven receiver (issue #125), so the solved
+    # recurrence is reported as the known bound and the total is unresolved.
+    assert "2^n" in res.known_time_complexity
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
     assert res.recurrence.present is True
     assert res.recurrence.branching_factor == 2
     assert res.confidence == "HIGH"
@@ -110,7 +114,11 @@ def generate_combinations(n, current_string=""):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(3^n)"
+    # len(current_string) receives an unannotated parameter, so the solved
+    # recurrence is the known bound and the total is unresolved (issue #125).
+    assert res.known_time_complexity == "O(3^n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
     assert res.recurrence.present is True
     assert res.recurrence.branching_factor == 3
     assert res.confidence == "HIGH"
@@ -162,7 +170,11 @@ def divide_and_conquer_count(arr):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    # len(arr) on an unannotated parameter is unproven (issue #125); the master
+    # theorem result stays the known bound.
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_merge_sort_recurrence(analyzer, parser):
@@ -186,7 +198,11 @@ def merge_sort(arr):
     tree, err = parser.parse_code(code)
     assert err is None
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n log n)"
+    # len(arr) and len(left) receive unannotated parameters and locals derived
+    # from them (issue #125), so O(n log n) is reported as the known bound.
+    assert res.known_time_complexity == "O(n log n)"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.analysis_status == "PARTIAL"
 
 
 def test_divide_conquer_4_parts_quadratic(analyzer, parser):
