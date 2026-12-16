@@ -543,10 +543,19 @@ def test_caller_of_the_corrected_helper_keeps_the_factor(analyzer, parser):
     assert caller["time_complexity"] == "O(n² log n)"
 
 
+# These controls call ``len()``, so each receiver carries a built-in container
+# annotation. Issue #125 (PR #153) made ``len()`` receiver-aware: without proven
+# evidence of a built-in receiver the constant-time model is not applied, because
+# ``len()`` dispatches through ``type(obj).__len__``, which a custom class may
+# implement in input-proportional time. A bare ``list`` annotation is the
+# evidence form that resolution accepts, so these snippets exercise the cost
+# model rather than its conservative fallback. The unannotated forms are asserted
+# to stay conservative in the test below, which is what keeps that guarantee
+# covered here.
 @pytest.mark.parametrize("source, expected", [
     # A degree-one control: merge sort must stay exactly as it was.
     ("""
-     def merge_sort(arr):
+     def merge_sort(arr: list):
          if len(arr) <= 1:
              return arr
          mid = len(arr) // 2
@@ -559,7 +568,7 @@ def test_caller_of_the_corrected_helper_keeps_the_factor(analyzer, parser):
      """, "O(n log n)"),
     # Unrelated analyzer behaviour.
     ("""
-     def pairs(arr):
+     def pairs(arr: list):
          total = 0
          for i in range(len(arr)):
              for j in range(len(arr)):
@@ -575,6 +584,45 @@ def test_caller_of_the_corrected_helper_keeps_the_factor(analyzer, parser):
 ])
 def test_unrelated_analyzer_behaviour_is_preserved(analyzer, parser, source, expected):
     assert _analyze(analyzer, parser, source).time_complexity == expected
+
+
+@pytest.mark.parametrize("source", [
+    """
+    def merge_sort(arr):
+        if len(arr) <= 1:
+            return arr
+        mid = len(arr) // 2
+        left = merge_sort(arr[:mid])
+        right = merge_sort(arr[mid:])
+        out = []
+        for item in left:
+            out.append(item)
+        return out
+    """,
+    """
+    def pairs(arr):
+        total = 0
+        for i in range(len(arr)):
+            for j in range(len(arr)):
+                total += 1
+        return total
+    """,
+])
+def test_unproven_len_receiver_stays_conservative(analyzer, parser, source):
+    """Dropping the annotation must still refuse to state a bound (PR #153).
+
+    The counterpart to the controls above: these are the same two functions with
+    the receiver evidence removed. ``len()`` on an unannotated parameter is not a
+    guaranteed constant-time built-in, so the analyzer reports the operation as
+    unresolved instead of assuming ``O(1)``. This PR must not relax that, and the
+    annotations above must not be read as a way of silencing it.
+    """
+    result = _analyze(analyzer, parser, source)
+    assert result.time_complexity == "Unknown (contains unresolved operations)"
+    assert result.cost_model_complete is False
+    reasons = " ".join(str(u) for u in result.unresolved_costs)
+    assert "unproven receiver type" in reasons
+    assert "carries no type annotation" in reasons
 
 
 def test_analyze_endpoint_returns_the_corrected_bound():
