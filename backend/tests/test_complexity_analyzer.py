@@ -45,7 +45,7 @@ def sum_array(arr):
 
 def test_nested_loops_quadratic(analyzer, parser):
     code = """
-def find_pairs(arr):
+def find_pairs(arr: list[int]):
     n = len(arr)
     for i in range(n):
         for j in range(i + 1, n):
@@ -693,3 +693,122 @@ def test_syntax_error_handling(parser):
     assert err is not None
     assert err.line == 1
     assert "syntax" in err.message.lower() or "expected" in err.message.lower()
+
+
+def test_preparse_bracket_nesting_threshold_boundaries(parser, monkeypatch):
+    from app.core.config import settings
+
+    limit = settings.MAX_BRACKET_NESTING
+
+    # limit - 1 and exactly limit should parse successfully
+    for depth in (limit - 1, limit):
+        # Keep AST depth within MAX_AST_DEPTH using shallow tuple/call mix? Note: 128 nested
+        # parens around a literal is only AST depth ~130 (< 200 MAX_AST_DEPTH).
+        code = "x = " + ("(" * depth) + "1" + (")" * depth)
+        tree, err = parser.parse_code(code)
+        assert err is None, f"Expected depth {depth} to succeed, got {err}"
+        assert tree is not None
+
+    # limit + 1 must be rejected BEFORE ast.parse() is ever called
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("ast.parse should not be called when pre-parse nesting fails")
+
+    import ast as _ast
+    monkeypatch.setattr(_ast, "parse", fail_if_called)
+
+    over_code = "x = " + ("(" * (limit + 1)) + "1" + (")" * (limit + 1))
+    tree, err = parser.parse_code(over_code)
+    assert tree is None
+    assert err is not None
+    assert called is False
+    assert "bracket nesting depth" in err.message.lower()
+
+
+def test_preparse_nesting_ignores_strings_and_comments(parser):
+    from app.core.config import settings
+
+    excess = settings.MAX_BRACKET_NESTING + 40
+    brackets = "(" * excess + ")" * excess
+    code = (
+        f"s1 = '{brackets}'\n"
+        f's2 = "{brackets}"\n'
+        f's3 = """\n{brackets}\n"""\n'
+        f"# comment with many brackets: {brackets}\n"
+        "def ok(x):\n"
+        "    return [\n"
+        "        x + 1,\n"
+        "        (x * 2),\n"
+        "    ]\n"
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    assert tree is not None
+
+
+def test_preparse_nesting_unmatched_and_malformed_inputs(parser):
+    from app.core.config import settings
+
+    for bad_code in [
+        "x = (\n    1 + 2\n",
+        's = """unclosed string\n' + "(" * (settings.MAX_BRACKET_NESTING + 5),
+        "x = ([)]\n",
+    ]:
+        tree, err = parser.parse_code(bad_code)
+        assert tree is None
+        assert err is not None
+
+
+def test_preparse_nesting_detects_excessive_fstring_expression_nesting(parser, monkeypatch):
+    from app.core.config import settings
+    import ast as _ast
+
+    limit = settings.MAX_BRACKET_NESTING
+
+    # Literal braces inside an f-string ({{...}}) and plain strings must remain allowed
+    safe_fstring = 'msg = f"{{' + ("(" * (limit + 20)) + (")" * (limit + 20)) + '}}"'
+    tree, err = parser.parse_code(safe_fstring)
+    assert err is None
+    assert tree is not None
+
+    # Excessive nesting inside an f-string replacement expression must be rejected before ast.parse()
+    called = False
+
+    def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("ast.parse should not be called for over-nested f-string expression")
+
+    monkeypatch.setattr(_ast, "parse", fail_if_called)
+
+    over_fstring = 'msg = f"{' + ("(" * limit) + "1" + (")" * limit) + '}"'
+    tree, err = parser.parse_code(over_fstring)
+    assert tree is None
+    assert err is not None
+    assert called is False
+    assert "bracket nesting depth" in err.message.lower()
+
+
+def test_preparse_nesting_ignores_fstring_format_spec_brackets(parser):
+    from app.core.config import settings
+
+    limit = settings.MAX_BRACKET_NESTING
+    # Format specifications after top-level ':' are literal text, not Python expressions
+    fmt_fstring = (
+        "value = 42\n"
+        'msg = f"{value:' + ("(" * (limit + 20)) + (")" * (limit + 20)) + '}"\n'
+        'conv = f"{(value + 1)!r:' + ("(" * (limit + 20)) + (")" * (limit + 20)) + '}"\n'
+    )
+    tree, err = parser.parse_code(fmt_fstring)
+    assert err is None
+    assert tree is not None
+
+    # Dynamic nested replacement expression inside a format spec must still be checked
+    nested_over = 'value = 42\nmsg = f"{value:{' + ("(" * limit) + "1" + (")" * limit) + '}}"'
+    tree, err = parser.parse_code(nested_over)
+    assert tree is None
+    assert err is not None
+    assert "bracket nesting depth" in err.message.lower()

@@ -14,6 +14,7 @@ import { ReasoningPanel } from "@/components/ReasoningPanel";
 import { HistoryDrawer } from "@/components/HistoryDrawer";
 import { ProvenanceDetails } from "@/components/ProvenanceDetails";
 import { ReportModal } from "@/components/ReportModal";
+import { StaleResultNotice, isAnalysisStale } from "@/components/StaleResultNotice";
 import { Navbar } from "@/components/Navbar";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
 import { analyzeCode, checkBackendHealth, getHistoryDetail } from "@/lib/api";
@@ -49,6 +50,12 @@ export default function Home() {
     dbConnected: false,
     dbType: "Checking...",
   });
+
+  // The snapshot holds the exact source that produced analysisResult (both
+  // are set together on analyze/restore and cleared together on reset).
+  // When the editor no longer matches it, the dashboard is marked stale.
+  const isResultStale =
+    analysisResult !== null && isAnalysisStale(analysisSnapshot?.code, code);
 
   // Verify backend health on mount
   useEffect(() => {
@@ -241,9 +248,18 @@ export default function Home() {
             </div>
           )}
 
+          {/* Stale Result Notice: the editor changed after this analysis */}
+          {!isLoading && isResultStale && (
+            <StaleResultNotice onReanalyze={handleAnalyze} isLoading={isLoading} />
+          )}
+
           {/* Active Analysis Dashboard */}
           {!isLoading && analysisResult && analysisResult.success && (
-            <div className="space-y-4">
+            <div
+              data-testid="analysis-dashboard"
+              data-stale={isResultStale ? "true" : undefined}
+              className={`space-y-4 transition-opacity ${isResultStale ? "opacity-60" : ""}`}
+            >
               {/* Persistence Failure Warning */}
               {analysisResult.persistence_status === "failed" && (
                 <div
