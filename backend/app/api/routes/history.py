@@ -1,68 +1,254 @@
+import base64
+import binascii
+import json
 import logging
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Optional
 
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import desc, or_
+from sqlalchemy.orm import Session
+
+from app.core.auth import get_current_user
 from app.db.database import get_db
-from app.models.models import AnalysisResult, CodeSubmission
+from app.models.models import AnalysisResult, CodeSubmission, User
 from app.schemas.provenance import parse_stored_provenance
 from app.schemas.project import (
     HistoryItemResponse,
+    HistoryPageResponse,
     HistoryDetailResponse,
     HistoryCompareRequest,
     HistoryComparisonResponse,
 )
 from app.services.comparison_service import ComparisonService
 
+
 router = APIRouter(prefix="/history", tags=["History"])
 logger = logging.getLogger(__name__)
 
+# Every history operation is scoped to the authenticated owner inside the SQL
+# query. Foreign-owned and nonexistent records return the same 404 so the API
+# never discloses that another user's record exists.
 
-@router.get("", response_model=List[HistoryItemResponse], summary="Retrieve analysis history")
-def get_history(
-    limit: int = Query(default=20, ge=1, le=100),
-    db: Session = Depends(get_db),
-):
-    results = (
+
+def _owned_result_query(db: Session, user: User):
+    return (
         db.query(AnalysisResult)
         .join(CodeSubmission, AnalysisResult.submission_id == CodeSubmission.id)
-        .order_by(desc(AnalysisResult.created_at))
-        .limit(limit)
-        .all()
+        .filter(CodeSubmission.user_id == user.id)
     )
 
-    items = []
-    for r in results:
-        sub = r.submission
-        snippet = (sub.code[:120] + "...") if sub and len(sub.code) > 120 else (sub.code if sub else "")
-        items.append(
-            HistoryItemResponse(
-                id=r.id,
-                submission_id=r.submission_id,
-                title=sub.title if sub else "Untitled",
-                code_snippet=snippet,
-                time_complexity=r.time_complexity,
-                space_complexity=r.space_complexity,
-                confidence=r.confidence,
-                created_at=r.created_at,
+
+def _encode_cursor(result: AnalysisResult) -> str:
+    """Encode the last returned record's ordering values."""
+    payload = {
+        "created_at": result.created_at.astimezone(timezone.utc).isoformat(),
+        "id": result.id,
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, str]:
+    """Decode and validate a history pagination cursor."""
+    try:
+        padded = cursor + ("=" * (-len(cursor) % 4))
+        raw = base64.b64decode(
+            padded.encode("ascii"),
+            altchars=b"-_",
+            validate=True,
+        )
+        payload = json.loads(raw.decode("utf-8"))
+
+        created_at = datetime.fromisoformat(payload["created_at"])
+        record_id = payload["id"]
+
+        if created_at.tzinfo is None or created_at.utcoffset() is None:
+            raise ValueError("Cursor timestamp must include a timezone.")
+
+        if not isinstance(record_id, str) or not record_id:
+            raise ValueError("Cursor ID must be a non-empty string.")
+
+        return created_at.astimezone(timezone.utc), record_id
+
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        UnicodeError,
+        binascii.Error,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid history cursor.",
+        )
+
+
+@router.get(
+    "",
+    response_model=HistoryPageResponse,
+    summary="Retrieve searchable and filterable analysis history",
+)
+def get_history(
+    limit: int = Query(default=20, ge=1, le=100),
+    q: Optional[str] = Query(default=None, max_length=255),
+    start_date: Optional[date] = Query(default=None),
+    end_date: Optional[date] = Query(default=None),
+    time_complexity: Optional[str] = Query(default=None, max_length=64),
+    space_complexity: Optional[str] = Query(default=None, max_length=64),
+    confidence: Optional[str] = Query(default=None, max_length=32),
+    analysis_status: Optional[str] = Query(default=None, max_length=32),
+    project_id: Optional[str] = Query(default=None, max_length=36),
+    cursor: Optional[str] = Query(default=None, max_length=512),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start_date must be before or equal to end_date.",
+        )
+
+    query = _owned_result_query(db, current_user)
+
+    # Search submission titles and source code.
+    if q and q.strip():
+        search_term = f"%{q.strip()}%"
+        query = query.filter(
+            or_(
+                CodeSubmission.title.ilike(search_term),
+                CodeSubmission.code.ilike(search_term),
             )
         )
-    return items
+
+    # Date boundaries are interpreted as UTC calendar dates.
+    if start_date:
+        start_datetime = datetime.combine(
+            start_date, time.min, tzinfo=timezone.utc
+        )
+        query = query.filter(AnalysisResult.created_at >= start_datetime)
+
+    if end_date:
+        if end_date == date.max:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="end_date is outside the supported date range.",
+            )
+
+        end_datetime = datetime.combine(
+            end_date + timedelta(days=1),
+            time.min,
+            tzinfo=timezone.utc,
+        )
+        query = query.filter(AnalysisResult.created_at < end_datetime)
+
+    if time_complexity:
+        query = query.filter(
+            AnalysisResult.time_complexity == time_complexity.strip()
+        )
+
+    if space_complexity:
+        query = query.filter(
+            AnalysisResult.space_complexity == space_complexity.strip()
+        )
+
+    if confidence:
+        query = query.filter(
+            AnalysisResult.confidence == confidence.strip().upper()
+        )
+
+    if analysis_status:
+        normalized_status = analysis_status.strip().upper()
+
+        status_expression = (
+            AnalysisResult.comparison_snapshot[
+                "headline"
+            ]["analysis_status"].as_string()
+        )
+
+        if normalized_status == "LEGACY_RECORD":
+            query = query.filter(
+                or_(
+                    status_expression.is_(None),
+                    status_expression == "LEGACY_RECORD",
+                )
+            )
+        else:
+            query = query.filter(status_expression == normalized_status)
+
+    if project_id:
+        query = query.filter(
+            CodeSubmission.project_id == project_id.strip()
+        )
+
+    # Keyset pagination uses both timestamp and unique record ID.
+    if cursor:
+        cursor_created_at, cursor_id = _decode_cursor(cursor)
+
+        query = query.filter(
+            or_(
+                AnalysisResult.created_at < cursor_created_at,
+                (
+                    AnalysisResult.created_at == cursor_created_at
+                ) & (AnalysisResult.id < cursor_id),
+            )
+        )
+
+    # Unique ID tie-breaker makes ordering deterministic.
+    query = query.order_by(
+        desc(AnalysisResult.created_at),
+        desc(AnalysisResult.id),
+    )
+
+    results = query.limit(limit + 1).all()
+    has_more = len(results) > limit
+    results = results[:limit]
+
+    items = []
+    for result in results:
+        submission = result.submission
+        code = submission.code if submission else ""
+        snippet = code[:120] + "..." if len(code) > 120 else code
+
+        items.append(
+            HistoryItemResponse(
+                id=result.id,
+                submission_id=result.submission_id,
+                title=submission.title if submission else "Untitled",
+                code_snippet=snippet,
+                time_complexity=result.time_complexity,
+                space_complexity=result.space_complexity,
+                confidence=result.confidence,
+                created_at=result.created_at,
+            )
+        )
+
+    next_cursor = _encode_cursor(results[-1]) if has_more and results else None
+
+    return HistoryPageResponse(
+        items=items,
+        next_cursor=next_cursor,
+    )
+
 
 
 @router.post("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs")
 def compare_history_records(
     request: HistoryCompareRequest,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     base_result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == request.base_submission_id)
         .first()
     )
     if not base_result:
-        base_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.base_submission_id).first()
+        base_result = (
+            _owned_result_query(db, current_user)
+            .filter(AnalysisResult.id == request.base_submission_id)
+            .first()
+        )
 
     if not base_result:
         raise HTTPException(
@@ -71,12 +257,16 @@ def compare_history_records(
         )
 
     target_result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == request.target_submission_id)
         .first()
     )
     if not target_result:
-        target_result = db.query(AnalysisResult).filter(AnalysisResult.id == request.target_submission_id).first()
+        target_result = (
+            _owned_result_query(db, current_user)
+            .filter(AnalysisResult.id == request.target_submission_id)
+            .first()
+        )
 
     if not target_result:
         raise HTTPException(
@@ -92,17 +282,23 @@ def compare_history_records_get(
     base_id: str,
     target_id: str,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     return compare_history_records(
         HistoryCompareRequest(base_submission_id=base_id, target_submission_id=target_id),
         db=db,
+        current_user=current_user,
     )
 
 
 @router.get("/{submission_id}", response_model=HistoryDetailResponse, summary="Retrieve detailed past analysis")
-def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
+def get_history_detail(
+    submission_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     result = (
-        db.query(AnalysisResult)
+        _owned_result_query(db, current_user)
         .filter(AnalysisResult.submission_id == submission_id)
         .first()
     )
@@ -141,10 +337,17 @@ def get_history_detail(submission_id: str, db: Session = Depends(get_db)):
 
 
 @router.delete("/{submission_id}", status_code=status.HTTP_204_NO_CONTENT, summary="Delete an analysis record")
-def delete_history_item(submission_id: str, db: Session = Depends(get_db)):
+def delete_history_item(
+    submission_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
     submission = (
         db.query(CodeSubmission)
-        .filter(CodeSubmission.id == submission_id)
+        .filter(
+            CodeSubmission.id == submission_id,
+            CodeSubmission.user_id == current_user.id,
+        )
         .first()
     )
     if not submission:

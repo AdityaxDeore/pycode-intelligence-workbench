@@ -1,15 +1,23 @@
 import ast
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.function_index import FunctionInfo, FunctionIndex, BUILTIN_OPERATIONS, iter_execution_nodes, iter_scope_nodes
+from app.analyzers.function_index import (
+    BUILTIN_OPERATIONS,
+    FunctionIndex,
+    FunctionInfo,
+    bound_names,
+    iter_binding_nodes,
+    iter_execution_nodes,
+    iter_scope_nodes,
+)
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
-from app.analyzers.operation_analyzer import LocalTypeInference, OperationAnalyzer, OperationReport
 from app.analyzers.operation_analyzer import (
     MATERIALIZING_COLLECTION_CONSTRUCTORS,
+    LocalTypeInference,
     OperationAnalyzer,
     OperationReport,
     _scope_body,
@@ -73,6 +81,78 @@ BUILTIN_METHOD_COST_MODEL: Dict[str, ComplexityClass] = {
 }
 
 
+# Built-in types that store their length, so ``len()`` on an instance of
+# exactly one of them is a constant-time attribute read. A subclass may
+# override ``__len__``, so a name from this set establishes constant time only
+# together with evidence about the receiver's exact runtime type.
+SIZED_BUILTIN_TYPES: Set[str] = {
+    "list", "tuple", "dict", "set", "frozenset", "str", "bytes", "bytearray",
+}
+
+# How many ``a = b`` aliases and base-class links the receiver resolution
+# follows before reporting the receiver as unproven. Bounds the work spent per
+# ``len()`` call site and guarantees termination on cyclic source.
+_MAX_RECEIVER_DEPTH = 4
+
+# How many lexical scopes the class-visibility walk climbs before giving up.
+# Bounds the work per resolution and terminates on any shape of nesting.
+_MAX_SCOPE_DEPTH = 64
+
+# How many names one ``__len__`` rebinding may be attributed to while the
+# alias chain is followed back to the class it started from. Reaching the cap
+# means the chain was not resolved conclusively, which is reported as an
+# unattributable rebinding rather than silently truncated.
+_MAX_ALIAS_NAMES = 64
+
+# Names whose presence means a binding could be introduced without a visible
+# binding statement, so the recorded name origins are no longer exhaustive.
+_NAMESPACE_OPAQUE_NAMES: Set[str] = {
+    "globals", "locals", "setattr", "delattr", "builtins", "__builtins__",
+}
+
+
+class LengthReceiver:
+    """What the analysed source establishes about the object passed to ``len()``.
+
+    ``kind`` is ``"builtin"`` for a supported built-in sized type (``detail``
+    holds its name), ``"class"`` for a class defined in the analysed source
+    (``detail`` holds its ``ast.ClassDef``), or ``"unknown"`` when the evidence
+    is insufficient. ``basis`` records how the evidence was obtained, or why it
+    is missing.
+
+    ``assumed`` separates the two strengths of evidence. It is ``False`` when
+    the expression form itself determines the type (a display, a literal, a
+    comprehension, a ``*args`` tuple, a constructor call on an unrebound
+    built-in name). It is ``True`` when the type rests on a documented
+    modelling assumption that the analysed code could violate: an annotation
+    declares a type rather than an exact runtime class, and a sequence
+    operation can dispatch to user-defined ``__mul__``/``__add__``. The
+    composed reasoning states which of the two a bound rests on.
+    """
+
+    __slots__ = ("kind", "detail", "basis", "assumed")
+
+    def __init__(
+        self, kind: str, detail: Any = None, basis: str = "", assumed: bool = False
+    ):
+        self.kind = kind
+        self.detail = detail
+        self.basis = basis
+        self.assumed = assumed
+
+    @classmethod
+    def unknown(cls, basis: str) -> "LengthReceiver":
+        return cls("unknown", None, basis)
+
+    def agrees_with(self, other: "LengthReceiver") -> bool:
+        """Whether both bindings establish the same receiver type."""
+        if self.kind != other.kind:
+            return False
+        if self.kind == "class":
+            return self.detail is other.detail
+        return self.detail == other.detail
+
+
 # Methods that never add entries: a collection built from a fixed-size
 # literal stays fixed-size however often these are called on it.
 _NON_GROWING_METHODS = frozenset({
@@ -131,7 +211,37 @@ def _name_is_rebound(scope: Optional[ast.AST], name: str) -> bool:
     return False
 
 
-def _is_builtin_container_expr(node: Optional[ast.AST], scope: Optional[ast.AST]) -> bool:
+def _name_is_rebound_in_enclosing_functions(scope, name, index) -> bool:
+    """Check current and enclosing function scopes for a binding of name."""
+    if _name_is_rebound(scope, name):
+        return True
+    if scope is None or index is None:
+        return False
+
+    current = next(
+        (info for info in index.functions.values() if info.node is scope),
+        None,
+    )
+    parent_id = current.parent_scope_id if current else None
+    visited = set()
+
+    while parent_id and parent_id not in visited:
+        visited.add(parent_id)
+        parent = index.functions.get(parent_id)
+        if parent is None:
+            break
+        if name in parent.local_variables or name in parent.shadowed_names:
+            return True
+        parent_id = parent.parent_scope_id
+
+    return False
+
+
+def _is_builtin_container_expr(
+    node: Optional[ast.AST],
+    scope: Optional[ast.AST],
+    index=None,
+) -> bool:
     """Return True when evaluating ``node`` provably yields a built-in list, dict or set."""
     if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
         return True
@@ -144,11 +254,11 @@ def _is_builtin_container_expr(node: Optional[ast.AST], scope: Optional[ast.AST]
         return False
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         func = node.func.id
-        return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound(scope, func)
+        return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound_in_enclosing_functions(scope, func, index)
     return False
 
 
-def _is_builtin_container_local(scope: Optional[ast.AST], name: str) -> bool:
+def _is_builtin_container_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
     """Return True when ``name`` is provably a built-in list, dict or set in ``scope``.
 
     The evidence is either a ``list``/``dict``/``set`` annotation (``List[int]``
@@ -180,7 +290,7 @@ def _is_builtin_container_local(scope: Optional[ast.AST], name: str) -> bool:
         if _binds_name_without_name_node(node, name):
             return False
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            if len(node.targets) != 1 or not _is_builtin_container_expr(node.value, scope):
+            if len(node.targets) != 1 or not _is_builtin_container_expr(node.value, scope, index):
                 return False
             accepted.add(id(node.targets[0]))
             bound = True
@@ -354,6 +464,29 @@ class CostComposer:
         self.operation_analyzer = operation_analyzer
         self.loop_tree_evaluator = loop_tree_evaluator
         self.computed_costs: Dict[str, FunctionCost] = {}
+        # Lazily built indexes supporting len() receiver resolution. They are
+        # derived from the immutable AST and the function index, so building
+        # them never mutates analysis state.
+        self._class_defs_cache: Optional[Dict[int, ast.ClassDef]] = None
+        self._classes_by_name_cache: Optional[Dict[str, List[ast.ClassDef]]] = None
+        self._length_methods_cache: Optional[Dict[int, List[FunctionInfo]]] = None
+        self._shadowed_builtins_cache: Dict[str, Tuple[Set[str], bool]] = {}
+        self._rebound_name_cache: Dict[Tuple[str, int], bool] = {}
+        self._namespace_opaque: Optional[bool] = None
+        self._module_binds_len: Optional[bool] = None
+        self._module_uncertain: Optional[bool] = None
+        self._scope_parent_cache: Optional[Dict[int, ast.AST]] = None
+        self._length_mutation_cache: Optional[Tuple[Set[str], bool]] = None
+        self._alias_bindings_cache: Optional[
+            Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]
+        ] = None
+        self._scope_declarations_cache: Dict[int, Dict[str, Set[str]]] = {}
+        self._scope_by_id: Dict[int, ast.AST] = {}
+        self._func_id_by_node: Optional[Dict[int, str]] = None
+        # Costs of __len__ methods composed outside the call-graph order, plus
+        # the guard that keeps that composition from re-entering itself.
+        self._length_method_costs: Dict[str, Optional[FunctionCost]] = {}
+        self._length_cost_pending: Set[str] = set()
 
     def compose_all(self):
         """Computes costs for all functions bottom-up through the call graph SCC DAG."""
@@ -381,6 +514,118 @@ class CostComposer:
                     continue
             costly_calls.append(name)
         return list(dict.fromkeys(list(callback["operations"]) + costly_calls))
+
+    def _callback_length_work(
+        self, scope_id: str, lam: Optional[ast.Lambda]
+    ) -> Tuple[List[str], List[str]]:
+        """``len()`` calls in a deferred lambda body that are not provably O(1).
+
+        ``BUILTIN_COST_MODEL`` answers O(1) for ``len`` whatever the receiver
+        is, which is the assumption issue #125 removes, so a callback body is
+        judged by the same evidence a real call site is: the length operation
+        is free only for a receiver established as a built-in sized object, or
+        as a class whose ``__len__`` composes to constant time. Returns the
+        calls to name in the callback's work list, and the reasons that say
+        which evidence is missing.
+
+        Only a deferred lambda needs this. A ``key=`` callback invoked in a
+        recognised way has its body walked as part of the enclosing scope, so
+        its ``len()`` is a real call site and is resolved there already.
+        """
+        if lam is None:
+            return [], []
+        parents: Optional[Dict[int, ast.AST]] = None
+        cached: Dict[int, Dict[str, LengthReceiver]] = {}
+        work: List[str] = []
+        notes: List[str] = []
+        for node in iter_execution_nodes([lam.body]):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            if not (
+                (isinstance(callee, ast.Name) and callee.id == "len")
+                or (isinstance(callee, ast.Attribute) and callee.attr == "len")
+            ):
+                continue
+            # Built once, and only for a body that performs a length operation.
+            if parents is None:
+                parents = {
+                    id(child): parent
+                    for parent in ast.walk(lam)
+                    for child in ast.iter_child_nodes(parent)
+                }
+            # An immediately invoked lambda inside this body runs here too, and
+            # its own parameters are what a call written inside it sees. Merge
+            # the enclosing lambdas outermost first, so the innermost wins.
+            local_receivers: Dict[str, LengthReceiver] = {}
+            for enclosing in reversed(self._enclosing_lambdas(node, parents)):
+                if id(enclosing) not in cached:
+                    cached[id(enclosing)] = self._lambda_local_receivers(enclosing)
+                local_receivers.update(cached[id(enclosing)])
+            length_cost, resolved, reasoning = self._resolve_length_call_cost(
+                scope_id, node, getattr(node, "lineno", 0), local_receivers
+            )
+            if resolved and length_cost.category == "constant":
+                continue
+            work.append(self._unparse(node))
+            if resolved:
+                notes.append(
+                    f"the length operation '{self._unparse(node)}' in the lambda body is "
+                    f"{length_cost.big_o}, not constant time"
+                )
+            else:
+                notes.append(reasoning)
+        return list(dict.fromkeys(work)), list(dict.fromkeys(notes))
+
+    @staticmethod
+    def _enclosing_lambdas(node: ast.AST, parents: Dict[int, ast.AST]) -> List[ast.Lambda]:
+        """The lambdas ``node`` is written inside, innermost first."""
+        chain: List[ast.Lambda] = []
+        current = parents.get(id(node))
+        while current is not None:
+            if isinstance(current, ast.Lambda):
+                chain.append(current)
+            current = parents.get(id(current))
+        return chain
+
+    def _lambda_local_receivers(self, lam: ast.Lambda) -> Dict[str, LengthReceiver]:
+        """What a lambda's own scope establishes about the names it binds.
+
+        A lambda body is a separate scope, so a name it binds carries none of
+        the evidence the enclosing scope's bindings would give it: resolving it
+        there would answer about a different object. A ``*args`` or
+        ``**kwargs`` parameter still starts out as a fresh tuple or dict, which
+        a lambda body can only rebind through an assignment expression, so it
+        keeps that built-in evidence. Every other parameter is as unannotated
+        as a function parameter without an annotation - a lambda takes no
+        annotations - and a name stored in the body (an assignment expression
+        or a comprehension target) is bound to a value of no established type.
+        """
+        arguments = lam.args
+        line = getattr(lam, "lineno", 0)
+        receivers: Dict[str, LengthReceiver] = {}
+        for argument in (
+            list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs)
+        ):
+            receivers[argument.arg] = LengthReceiver.unknown(
+                f"'{argument.arg}' is a parameter of the lambda on line {line}, and a lambda "
+                "parameter carries no type annotation"
+            )
+        if arguments.vararg is not None:
+            receivers[arguments.vararg.arg] = self._builtin_receiver(
+                "tuple", f"'*{arguments.vararg.arg}' parameter of the lambda on line {line}"
+            )
+        if arguments.kwarg is not None:
+            receivers[arguments.kwarg.arg] = self._builtin_receiver(
+                "dict", f"'**{arguments.kwarg.arg}' parameter of the lambda on line {line}"
+            )
+        for node in ast.walk(lam.body):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                receivers[node.id] = LengthReceiver.unknown(
+                    f"'{node.id}' is bound inside the lambda on line {line}, to a value whose "
+                    "type is not established"
+                )
+        return receivers
 
     @staticmethod
     def _add_callback_unresolved_cost(cost: "FunctionCost", line: int, context: str, reason: str):
@@ -435,12 +680,18 @@ class CostComposer:
         # way: their cost is unknown, so report it instead of assuming it.
         for callback in op_report.deferred_callbacks:
             work = self._callback_costly_work(callback)
+            length_work, length_notes = self._callback_length_work(func_id, callback["node"])
+            work = list(dict.fromkeys(work + length_work))
             if not work:
-                continue  # body only does O(1) work, e.g. lambda r: len(r)
+                continue  # body only does O(1) work, e.g. lambda r: r[0]
+            reason = (
+                f"deferred_callback: lambda on line {callback['line']} ({', '.join(work)}) is not "
+                "invoked in a recognised way; its body cost is not included"
+            )
+            if length_notes:
+                reason += ". " + "; ".join(length_notes)
             self._add_callback_unresolved_cost(
-                cost, callback["line"], "deferred_callback",
-                f"deferred_callback: lambda on line {callback['line']} ({', '.join(work)}) is not invoked "
-                "in a recognised way; its body cost is not included",
+                cost, callback["line"], "deferred_callback", reason,
             )
 
         # key= callbacks run once per element of the sorted/searched input.
@@ -744,16 +995,36 @@ class CostComposer:
                 local_alloc_class = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
                 cost.detected_patterns.append(f"Auxiliary memory allocation: {local_alloc_class.big_o}")
 
-            # 2. Peak live heap: caller allocations simultaneously active with helper execution
+            # 2. Peak live heap: caller allocations and temporary call arguments
+            # remain live while the callee executes.
             peak_live_heap_class = local_alloc_class
             for site in self.call_graph.call_sites:
-                if site.caller_id == func_id and site.callee_id:
-                    callee_cost = self.computed_costs.get(site.callee_id)
-                    if callee_cost:
-                        callee_heap = ComplexityClass.from_big_o(callee_cost.space_breakdown.peak_live_heap)
-                        # While helper executes, caller frame remains suspended with its local allocations live
-                        simul_heap = ComplexityClass.dominant_of(local_alloc_class, callee_heap)
-                        peak_live_heap_class = ComplexityClass.dominant_of(peak_live_heap_class, simul_heap)
+                if site.caller_id != func_id:
+                    continue
+
+                _, arg_space, _, _ = self._evaluate_call_argument_profile(
+                    site.call_node, func_id
+                )
+                simul_heap = ComplexityClass.dominant_of(
+                    local_alloc_class, arg_space
+                )
+
+                callee_cost = (
+                    self.computed_costs.get(site.callee_id)
+                    if site.callee_id
+                    else None
+                )
+                if callee_cost:
+                    callee_heap = ComplexityClass.from_big_o(
+                        callee_cost.space_breakdown.peak_live_heap
+                    )
+                    simul_heap = ComplexityClass.dominant_of(
+                        simul_heap, callee_heap
+                    )
+
+                peak_live_heap_class = ComplexityClass.dominant_of(
+                    peak_live_heap_class, simul_heap
+                )
 
             # 3. Retained output space (with alias tracking)
             retained_output_class = ComplexityClass.constant()
@@ -970,8 +1241,8 @@ class CostComposer:
                         cost.analysis_complete = False
                         cost.analysis_status = "PARTIAL"
                         cost.limitations.append(f"Enclosed loop call: {reason}")
-                        if site.callee_name == "sum":
-                            loop_class = ComplexityClass.dominant_of(loop_class, ComplexityClass.linear())
+                        if site.is_builtin and c_cost.category not in ("unknown", "unsupported"):
+                            max_combined = ComplexityClass.dominant_of(max_combined, c_cost)
                     else:
                         if site.is_in_async_loop:
                             scaled_cost = ComplexityClass.unknown("Unknown async iteration cardinality")
@@ -1094,39 +1365,307 @@ class CostComposer:
 
         return total_loop_cost, reasoning
 
+    def _is_unannotated_parameter(
+        self, node: Optional[ast.AST], scope: Optional[ast.AST]
+    ) -> bool:
+        """Identify an unannotated parameter in the current function."""
+        if not isinstance(node, ast.Name) or not isinstance(
+            scope, (ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            return False
+
+        parameters = (
+            list(scope.args.posonlyargs)
+            + list(scope.args.args)
+            + list(scope.args.kwonlyargs)
+        )
+        if scope.args.vararg is not None:
+            parameters.append(scope.args.vararg)
+        if scope.args.kwarg is not None:
+            parameters.append(scope.args.kwarg)
+
+        return any(
+            parameter.arg == node.id and parameter.annotation is None
+            for parameter in parameters
+        )
+
+    def _known_scalar_type(self, node: Optional[ast.AST], scope: Optional[ast.AST]) -> str:
+        """Conservatively identify primitive scalar types without executing user code."""
+        if node is None:
+            return "unknown"
+
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return "str"
+            if isinstance(node.value, bool):
+                return "bool"
+            if isinstance(node.value, int):
+                return "int"
+            if isinstance(node.value, float):
+                return "float"
+            return "unknown"
+
+        if isinstance(node, ast.JoinedStr):
+            return "str"
+
+        if isinstance(node, ast.Name):
+            # Variables introduced by range(...) loops are integers,
+            # provided the built-in range name has not been rebound.
+            if scope is not None and not _name_is_rebound(scope, "range"):
+                for statement in iter_scope_nodes(scope.body):
+                    if (
+                        isinstance(statement, (ast.For, ast.AsyncFor))
+                        and isinstance(statement.target, ast.Name)
+                        and statement.target.id == node.id
+                        and isinstance(statement.iter, ast.Call)
+                        and isinstance(statement.iter.func, ast.Name)
+                        and statement.iter.func.id == "range"
+                    ):
+                        return "int"
+
+            annotation = _receiver_annotation(scope, node.id)
+            if annotation is not None:
+                inferred = LocalTypeInference.infer_annotation_type(annotation)
+                if inferred in ("str", "int", "float", "bool"):
+                    return inferred
+
+            # Infer parameter types only from explicit primitive literal defaults.
+            if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                parameters = list(scope.args.posonlyargs) + list(scope.args.args)
+                defaults = scope.args.defaults
+                default_offset = len(parameters) - len(defaults)
+
+                for index, parameter in enumerate(parameters):
+                    if parameter.arg == node.id and index >= default_offset:
+                        default = defaults[index - default_offset]
+                        inferred = self._known_scalar_type(default, None)
+                        if inferred in ("str", "int", "float", "bool"):
+                            return inferred
+
+                keyword_defaults = dict(
+                    zip(
+                        (arg.arg for arg in scope.args.kwonlyargs),
+                        scope.args.kw_defaults,
+                    )
+                )
+                default = keyword_defaults.get(node.id)
+                if default is not None:
+                    inferred = self._known_scalar_type(default, None)
+                    if inferred in ("str", "int", "float", "bool"):
+                        return inferred
+
+            # Accept only names whose assignments all use primitive literals.
+            assigned_types = []
+            if scope is not None:
+                for statement in iter_scope_nodes(scope.body):
+                    if isinstance(statement, ast.Assign) and any(
+                        isinstance(target, ast.Name) and target.id == node.id
+                        for target in statement.targets
+                    ):
+                        assigned_types.append(self._known_scalar_type(statement.value, None))
+                    elif (
+                        isinstance(statement, ast.AnnAssign)
+                        and isinstance(statement.target, ast.Name)
+                        and statement.target.id == node.id
+                    ):
+                        if statement.annotation is not None:
+                            inferred = LocalTypeInference.infer_annotation_type(statement.annotation)
+                            if inferred in ("str", "int", "float", "bool"):
+                                assigned_types.append(inferred)
+                        if statement.value is not None:
+                            assigned_types.append(self._known_scalar_type(statement.value, None))
+            if assigned_types and all(t == assigned_types[0] for t in assigned_types):
+                return assigned_types[0]
+            return "unknown"
+
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            annotation = _receiver_annotation(scope, node.value.id)
+            if (
+                isinstance(annotation, ast.Subscript)
+                and isinstance(annotation.value, ast.Name)
+                and annotation.value.id in ("list", "tuple", "set", "Sequence")
+                and isinstance(annotation.slice, ast.Name)
+                and annotation.slice.id in ("str", "int", "float", "bool")
+            ):
+                return annotation.slice.id
+
+        if isinstance(node, ast.BinOp):
+            left = self._known_scalar_type(node.left, scope)
+            right = self._known_scalar_type(node.right, scope)
+            if isinstance(node.op, ast.Add) and left == right == "str":
+                return "str"
+            if isinstance(node.op, ast.Mult):
+                if (left == "str" and right == "int") or (right == "str" and left == "int"):
+                    return "str"
+                if left == "str" and self._is_unannotated_parameter(node.right, scope):
+                    return "str"
+                if right == "str" and self._is_unannotated_parameter(node.left, scope):
+                    return "str"
+            return "unknown"
+
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("str", "repr", "format") and not _name_is_rebound(scope, node.func.id):
+                return "str"
+            if node.func.id == "int" and not _name_is_rebound(scope, "int"):
+                return "int"
+        return "unknown"
+
+    def _argument_string_cost(
+        self, node: ast.AST, scope: Optional[ast.AST]
+    ) -> Tuple[ComplexityClass, ComplexityClass, bool, str]:
+        """Estimate dynamic string construction time and temporary space from AST evidence."""
+        linear = ComplexityClass.linear()
+
+        if isinstance(node, ast.JoinedStr):
+            dynamic = False
+            for value in node.values:
+                if not isinstance(value, ast.FormattedValue):
+                    continue
+                value_type = self._known_scalar_type(value.value, scope)
+                if value_type not in ("str", "int", "float", "bool"):
+                    return (
+                        ComplexityClass.unknown("unknown f-string conversion"),
+                        ComplexityClass.unknown("unknown f-string conversion"),
+                        False,
+                        "Dynamic f-string field may invoke custom __format__ or __str__",
+                    )
+                if value_type == "str" and not (
+                    isinstance(value.value, ast.Constant)
+                ):
+                    dynamic = True
+                if value.conversion not in (-1, ord("s"), ord("r"), ord("a")):
+                    return (
+                        ComplexityClass.unknown("unsupported f-string conversion"),
+                        ComplexityClass.unknown("unsupported f-string conversion"),
+                        False,
+                        "F-string conversion cannot be bounded safely",
+                    )
+            if dynamic:
+                return linear, linear, True, "Dynamic f-string constructs an input-sized temporary string"
+            return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left_type = self._known_scalar_type(node.left, scope)
+            right_type = self._known_scalar_type(node.right, scope)
+            if left_type == "str" or right_type == "str":
+                if left_type != "str" or right_type != "str":
+                    return (
+                        ComplexityClass.unknown("unproven string concatenation operands"),
+                        ComplexityClass.unknown("unproven string concatenation operands"),
+                        False,
+                        "String concatenation has an operand whose type is not proven",
+                    )
+                dynamic = not (
+                    isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)
+                    and isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)
+                )
+                if dynamic:
+                    return linear, linear, True, "String concatenation creates an input-sized temporary string"
+                return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            left_type = self._known_scalar_type(node.left, scope)
+            right_type = self._known_scalar_type(node.right, scope)
+            if left_type == "str" or right_type == "str":
+                unannotated_multiplier = (
+                    left_type == "str"
+                    and self._is_unannotated_parameter(node.right, scope)
+                ) or (
+                    right_type == "str"
+                    and self._is_unannotated_parameter(node.left, scope)
+                )
+                if not (
+                    (left_type == "str" and right_type == "int")
+                    or (right_type == "str" and left_type == "int")
+                    or unannotated_multiplier
+                ):
+                    return (
+                        ComplexityClass.unknown("unproven string repetition operands"),
+                        ComplexityClass.unknown("unproven string repetition operands"),
+                        False,
+                        "String repetition requires a proven string and integer operand",
+                    )
+                multiplier = node.right if left_type == "str" else node.left
+                string_value = node.left if left_type == "str" else node.right
+                if isinstance(multiplier, ast.Constant) and isinstance(multiplier.value, int):
+                    if isinstance(string_value, ast.Constant):
+                        return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+                    return linear, linear, True, "String repetition copies a dynamically sized string"
+                if isinstance(string_value, ast.Constant) and string_value.value == "":
+                    return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+                return linear, linear, True, "String repetition creates an input-sized temporary string"
+
+        return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+    def _iter_eager_argument_nodes(self, node: ast.AST):
+        """Yield nodes evaluated immediately when an argument expression is evaluated."""
+        if isinstance(node, ast.Lambda):
+            # Lambda bodies are deferred; defaults are evaluated at creation time.
+            for default in node.args.defaults:
+                yield from self._iter_eager_argument_nodes(default)
+            for default in node.args.kw_defaults:
+                if default is not None:
+                    yield from self._iter_eager_argument_nodes(default)
+            return
+
+        if isinstance(node, ast.GeneratorExp):
+            # Only the outermost iterable is evaluated when the generator is created.
+            if node.generators:
+                yield from self._iter_eager_argument_nodes(node.generators[0].iter)
+            return
+
+        yield node
+        for child in ast.iter_child_nodes(node):
+            yield from self._iter_eager_argument_nodes(child)
+
+    def _evaluate_call_argument_profile(
+        self, call_node: Optional[ast.Call], caller_id: str
+    ) -> Tuple[ComplexityClass, ComplexityClass, bool, str]:
+        """Return time and temporary-space costs for eager positional and keyword arguments."""
+        if call_node is None:
+            return ComplexityClass.constant(), ComplexityClass.constant(), True, ""
+
+        caller_info = self.index.functions.get(caller_id)
+        scope = caller_info.node if caller_info else (
+            self.index.module_func.node if self.index.module_func else None
+        )
+
+        expressions = list(call_node.args)
+        expressions.extend(keyword.value for keyword in call_node.keywords)
+
+        time_cost = ComplexityClass.constant()
+        space_cost = ComplexityClass.constant()
+        complete = True
+        reasons = []
+
+        for expression in expressions:
+            for child in self._iter_eager_argument_nodes(expression):
+                if isinstance(child, (ast.BinOp, ast.JoinedStr)):
+                    child_time, child_space, child_complete, reason = (
+                        self._argument_string_cost(child, scope)
+                    )
+                    time_cost = ComplexityClass.dominant_of(time_cost, child_time)
+                    space_cost = ComplexityClass.dominant_of(space_cost, child_space)
+                    if not child_complete:
+                        complete = False
+                    if reason:
+                        reasons.append(reason)
+
+        return time_cost, space_cost, complete, "; ".join(dict.fromkeys(reasons))
+
     def _evaluate_nested_call_args(
         self, call_node: Optional[ast.Call]
     ) -> Tuple[ComplexityClass, bool, str]:
-        """Evaluates computational cost of evaluating argument expressions at call site."""
-        if not call_node or not call_node.args:
-            return ComplexityClass.constant(), True, ""
+        """Compatibility wrapper for deferred generator/coroutine argument analysis."""
+        time_cost, _, complete, reason = self._evaluate_call_argument_profile(
+            call_node, ""
+        )
+        description = f"Call arguments evaluated in {time_cost.big_o}"
+        if reason:
+            description += f": {reason}"
+        return time_cost, complete, description
 
-        max_arg_cost = ComplexityClass.constant()
-        for arg in call_node.args:
-            for child in ast.walk(arg):
-                if isinstance(child, ast.Call):
-                    cname = ""
-                    if isinstance(child.func, ast.Name):
-                        cname = child.func.id
-                    elif isinstance(child.func, ast.Attribute):
-                        cname = child.func.attr
-
-                    # Look up user function
-                    found_cost = None
-                    for fid, fcost in self.computed_costs.items():
-                        if fcost.name == cname and fid != "<module>":
-                            found_cost = fcost.time_complexity
-                            break
-
-                    if found_cost is not None:
-                        max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, found_cost)
-                    elif cname in BUILTIN_COST_MODEL:
-                        max_arg_cost = ComplexityClass.dominant_of(max_arg_cost, BUILTIN_COST_MODEL[cname])
-
-        return max_arg_cost, True, f"Call arguments evaluated in {max_arg_cost.big_o}"
-
-    @staticmethod
-    def _extract_int_constant(node: ast.AST) -> Optional[int]:
+    def _extract_int_constant(self, node: ast.AST) -> Optional[int]:
         if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return node.value
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
@@ -1153,7 +1692,7 @@ class CostComposer:
                 )
             if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
-            if _is_builtin_container_local(scope_node, receiver_name):
+            if _is_builtin_container_local(scope_node, receiver_name, self.index):
                 return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
             target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
             return (
@@ -1193,6 +1732,1668 @@ class CostComposer:
 
         return ComplexityClass.unknown(f"unknown method '{method_name}'"), False, f"Unknown method '{method_name}' on '{receiver_name}'"
 
+    # ------------------------------------------------------------------
+    # len() receiver resolution (issue #125)
+    #
+    # ``len(obj)`` is a constant-time attribute read only on the built-in
+    # sized types. On any other object CPython calls ``type(obj).__len__``,
+    # which can perform input-proportional work, so the constant model needs
+    # evidence about the receiver before it may be applied. Nothing below
+    # executes, imports or instantiates the analysed source: the resolution
+    # reads indexed definitions and already-composed costs only.
+    # ------------------------------------------------------------------
+
+    def _class_definitions(self) -> Dict[int, ast.ClassDef]:
+        """Every ``class`` statement of the analysed module, keyed by its line.
+
+        ``FunctionIndex`` records a method's owner only as the scope id
+        ``"class:<qualname>@<line>"`` and never stores the class node, so the
+        definition line is what links an indexed method back to its
+        ``ast.ClassDef``. A ``class`` statement owns its own line, so the line
+        identifies it uniquely within a module.
+        """
+        if self._class_defs_cache is None:
+            definitions: Dict[int, ast.ClassDef] = {}
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if isinstance(module_node, ast.Module):
+                for node in ast.walk(module_node):
+                    if isinstance(node, ast.ClassDef):
+                        definitions[node.lineno] = node
+            self._class_defs_cache = definitions
+        return self._class_defs_cache
+
+    def _scope_parents(self) -> Dict[int, ast.AST]:
+        """Each node mapped to the scope statement that lexically contains it.
+
+        A scope here is the module, a ``def``/``async def``, a ``lambda`` or a
+        ``class`` body -- the constructs Python resolves names against. A
+        ``def``/``class`` statement itself belongs to the scope it is written
+        in, not to the one it opens, so the map answers "where is this class
+        defined" as well as "which scopes enclose this call". Built once from
+        the immutable module AST, iteratively so that deeply nested sources
+        cannot exhaust the interpreter stack.
+        """
+        if self._scope_parent_cache is None:
+            parents: Dict[int, ast.AST] = {}
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if isinstance(module_node, ast.Module):
+                stack: List[Tuple[ast.AST, ast.AST]] = [(module_node, module_node)]
+                while stack:
+                    node, scope = stack.pop()
+                    for child in ast.iter_child_nodes(node):
+                        parents[id(child)] = scope
+                        if isinstance(
+                            child,
+                            (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+                        ):
+                            stack.append((child, child))
+                        else:
+                            stack.append((child, scope))
+            self._scope_parent_cache = parents
+        return self._scope_parent_cache
+
+    def _class_is_visible_from(
+        self, class_def: ast.ClassDef, from_node: Optional[ast.AST]
+    ) -> bool:
+        """Whether ``class_def``'s name resolves to it at ``from_node``.
+
+        A bare name is looked up in the local scope, then the enclosing
+        *function* scopes, then the module -- so a class defined at module
+        level is visible everywhere, and one defined inside a function is
+        visible only within that function and the scopes nested in it. A class
+        statement in a *class* body binds an attribute of that class and is
+        never reached by a bare name from a method, so it is not accepted as
+        evidence. ``from_node`` of ``None`` means the caller is asking about a
+        context that is not a lexical position (a base-class list resolved for
+        its own class), and no narrowing is applied.
+        """
+        if from_node is None:
+            return True
+        parents = self._scope_parents()
+        defining = parents.get(id(class_def))
+        if defining is None or isinstance(defining, ast.Module):
+            # Either module level, or a node the module walk never reached, in
+            # which case the class statement is not part of the analysed tree.
+            return defining is not None
+        if isinstance(defining, ast.ClassDef):
+            return False
+        node: Optional[ast.AST] = from_node
+        for _ in range(_MAX_SCOPE_DEPTH):
+            if node is defining:
+                return True
+            if node is None:
+                return False
+            node = parents.get(id(node))
+        return False
+
+    def _classes_by_name(self) -> Dict[str, List[ast.ClassDef]]:
+        """Class definitions grouped by short name, ordered by definition line."""
+        if self._classes_by_name_cache is None:
+            grouped: Dict[str, List[ast.ClassDef]] = {}
+            for node in self._class_definitions().values():
+                grouped.setdefault(node.name, []).append(node)
+            for nodes in grouped.values():
+                nodes.sort(key=lambda n: n.lineno)
+            self._classes_by_name_cache = grouped
+        return self._classes_by_name_cache
+
+    def _declared_length_methods(self) -> Dict[int, List[FunctionInfo]]:
+        """Indexed ``__len__`` definitions grouped by the line of their class."""
+        if self._length_methods_cache is None:
+            grouped: Dict[int, List[FunctionInfo]] = {}
+            for method in self.index.name_to_funcs.get("__len__", []):
+                owner = method.parent_scope_id or ""
+                if not owner.startswith("class:") or "@" not in owner:
+                    continue
+                try:
+                    owner_line = int(owner.rsplit("@", 1)[1])
+                except ValueError:
+                    continue
+                grouped.setdefault(owner_line, []).append(method)
+            for methods in grouped.values():
+                methods.sort(key=lambda m: m.lineno)
+            self._length_methods_cache = grouped
+        return self._length_methods_cache
+
+    def _module_scope_binds_len(self) -> bool:
+        """Whether module-level code binds the name ``len``.
+
+        Walks the module's own statements, including the suites of compound
+        statements, without entering nested function or class bodies -- those
+        are separate scopes. Computed once per analysis.
+        """
+        if self._module_binds_len is None:
+            self._module_binds_len = any(
+                self._node_binds_name(node, "len")
+                for node in iter_binding_nodes(
+                    self.index.module_statements,
+                    eager_annotations=self.index.eager_annotations,
+                )
+                if not (isinstance(node, ast.AnnAssign) and node.value is None)
+            )
+        return self._module_binds_len
+
+    def _module_namespace_uncertain(self) -> bool:
+        """Whether module-level code leaves name bindings undetermined.
+
+        ``RecursionAnalyzer._collect_shadowed_builtins_and_sys`` owns the
+        definition of namespace uncertainty (a star import, ``globals()`` /
+        ``locals()``, a mutated ``builtins``), so the answer is taken from it
+        rather than restated here. The helper needs a function node, so one
+        indexed function serves as the reference and only the uncertainty flag
+        is read; the call is made once per analysis. A reference function whose
+        own body is opaque makes the answer conservative for every scope,
+        which only loses precision.
+        """
+        if self._module_uncertain is None:
+            module_node = self.index.module_func.node if self.index.module_func else None
+            reference = next(
+                (
+                    info
+                    for info in self.index.functions.values()
+                    if isinstance(info.node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                ),
+                None,
+            )
+            if reference is None or not isinstance(module_node, ast.Module):
+                self._module_uncertain = False
+            else:
+                self._module_uncertain = (
+                    self.recursion_analyzer._collect_shadowed_builtins_and_sys(
+                        reference.node, module_node
+                    )[4]
+                )
+        return self._module_uncertain
+
+    def _scope_shadowed_builtins(self, scope_id: str) -> Tuple[Set[str], bool]:
+        """Built-in names the source rebinds for ``scope_id``, and namespace uncertainty.
+
+        The per-function part reuses
+        ``RecursionAnalyzer._collect_shadowed_builtins_and_sys``, the existing
+        model for this question: it covers a function's parameters and its own
+        body (local imports, assignments, ``with`` targets, ``match``
+        captures, ...) under strict lexical scoping. It is called without a
+        module node so that the module-level scan it would otherwise repeat for
+        every scope runs once, in ``_module_scope_binds_len``.
+
+        The helper inspects a single function, so the lexical ancestors of
+        ``scope_id`` are inspected as well -- a name bound by an enclosing
+        ``def`` is visible inside the nested one, while sibling and nested
+        scopes stay isolated.
+        """
+        cached = self._shadowed_builtins_cache.get(scope_id)
+        if cached is not None:
+            return cached
+
+        shadowed: Set[str] = {"len"} if self._module_scope_binds_len() else set()
+        uncertain = self._module_namespace_uncertain()
+
+        visited: Set[str] = set()
+        current: Optional[str] = scope_id
+        while current is not None and current not in visited:
+            visited.add(current)
+            info = self.index.functions.get(current)
+            if info is None or not isinstance(info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                break
+            names, _sys_aliases, _streams, _redirected, scope_uncertain = (
+                self.recursion_analyzer._collect_shadowed_builtins_and_sys(info.node, None)
+            )
+            shadowed |= names
+            uncertain = uncertain or scope_uncertain
+            current = info.parent_scope_id
+
+        if scope_id == "<module>" and "len" in self.index.name_origins:
+            # Module-level code shares its namespace with every rebinding the
+            # module performs, including ones made inside functions it calls,
+            # so any source binding of the name counts here.
+            shadowed.add("len")
+
+        result = (shadowed, uncertain)
+        self._shadowed_builtins_cache[scope_id] = result
+        return result
+
+    def _source_may_hide_bindings(self) -> bool:
+        """Whether the source contains any construct that can hide a name binding.
+
+        A conservative superset of what
+        ``RecursionAnalyzer._collect_shadowed_builtins_and_sys`` treats as
+        namespace uncertainty: a star import, or any mention of ``globals``,
+        ``locals``, ``setattr``, ``delattr``, ``builtins`` or ``__builtins__``.
+        Used only as a pre-filter -- when it finds nothing, that helper cannot
+        report uncertainty either, so the per-scope walk can be skipped.
+        """
+        if self._namespace_opaque is None:
+            opaque = False
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if not isinstance(module_node, ast.Module):
+                opaque = True
+            else:
+                for node in ast.walk(module_node):
+                    if isinstance(node, ast.ImportFrom):
+                        if any(alias.name == "*" for alias in node.names):
+                            opaque = True
+                            break
+                    elif isinstance(node, ast.Name) and node.id in _NAMESPACE_OPAQUE_NAMES:
+                        opaque = True
+                        break
+            self._namespace_opaque = opaque
+        return self._namespace_opaque
+
+    def _builtin_len_is_rebound(self, scope_id: str) -> Tuple[bool, str]:
+        """Whether the name ``len`` may not be the Python built-in in ``scope_id``.
+
+        ``FunctionIndex.name_origins`` records every name the source binds, in
+        any scope and by any binding form, so a source that never binds ``len``
+        and contains nothing that can hide a binding leaves the built-in in
+        place. That check is a dictionary lookup, which keeps the per-call-site
+        cost constant; the precise per-scope walk runs only for the sources
+        where it can change the answer.
+        """
+        if "len" not in self.index.name_origins and not self._source_may_hide_bindings():
+            return False, ""
+
+        shadowed, uncertain = self._scope_shadowed_builtins(scope_id)
+        # Namespace uncertainty is reported first: the helper marks every
+        # tracked built-in as shadowed when it cannot see the namespace, so the
+        # broader cause is the accurate explanation.
+        if uncertain:
+            return (
+                True,
+                "a wildcard import or a mutation of the built-ins namespace leaves the "
+                "binding of 'len' undetermined",
+            )
+        if "len" in shadowed:
+            return True, "the analysed source binds the name 'len' in this scope"
+        return False, ""
+
+    def _name_is_rebound_outside(self, name: str, definition: Optional[ast.AST]) -> bool:
+        """Whether the source binds ``name`` anywhere other than ``definition``.
+
+        A built-in type name (``list``) or a class name that the source also
+        assigns, imports, redefines or takes as a parameter no longer provably
+        refers to the definition it would otherwise identify. ``definition`` is
+        the one binding that is expected (the class statement under
+        consideration); pass ``None`` for a built-in name, which the source is
+        not expected to bind at all.
+        """
+        cache_key = (name, id(definition) if definition is not None else 0)
+        cached = self._rebound_name_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        module_node = self.index.module_func.node if self.index.module_func else None
+        if not isinstance(module_node, ast.Module):
+            return True
+
+        rebound = any(
+            node is not definition and self._node_binds_name(node, name)
+            for node in ast.walk(module_node)
+        )
+        self._rebound_name_cache[cache_key] = rebound
+        return rebound
+
+    @staticmethod
+    def _node_binds_name(node: ast.AST, name: str) -> bool:
+        """Whether ``node`` is a construct that binds ``name``.
+
+        Statement-level binding forms come from ``bound_names``, the shared
+        inventory introduced for the shadowing analysis (issue #119). It
+        deliberately omits ``def``/``class`` names and parameters, because
+        FunctionIndex tracks callables separately; both matter when asking
+        whether a name still refers to one particular definition, so they are
+        added here.
+        """
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return node.name == name
+        if isinstance(node, ast.arg):
+            return node.arg == name
+        return name in bound_names(node)
+
+    def _unique_source_class(
+        self, name: str, from_node: Optional[ast.AST] = None
+    ) -> Tuple[Optional[ast.ClassDef], str]:
+        """The single class this source defines under ``name``, and why not when absent.
+
+        A name identifies a class only when it names exactly one ``class``
+        statement, that statement is lexically visible from ``from_node``, the
+        source does not also bind the name elsewhere, and creating the class
+        does not run code this analysis cannot model (custom metaclass,
+        unverified class decorator, ``__init_subclass__`` hook), any of which
+        can change what the name ends up referring to.
+
+        ``from_node`` is the expression the name was read from. Without it a
+        class defined inside an unrelated function would answer for a name
+        that, at the reading position, resolves to something else entirely.
+        """
+        candidates = self._classes_by_name().get(name, [])
+        if not candidates:
+            return None, f"'{name}' does not name a class defined in this source"
+        if len(candidates) > 1:
+            return None, f"'{name}' names more than one class in this source"
+        class_def = candidates[0]
+        if not self._class_is_visible_from(class_def, from_node):
+            return None, (
+                f"the class '{name}' is defined in a scope that does not enclose this "
+                "expression, so the name does not refer to it here"
+            )
+        if self._name_is_rebound_outside(name, class_def):
+            return None, (
+                f"the source binds the name '{name}' outside its class statement, so it does "
+                "not provably refer to that class"
+            )
+        effects = self.index.class_definition_effects(class_def)
+        if effects:
+            return None, (
+                f"creating class '{name}' runs code that is not modelled ({effects[0][1]}), so "
+                "the object the name produces is not established"
+            )
+        return class_def, f"class '{name}'"
+
+    def _class_body_binds(
+        self, class_def: ast.ClassDef, name: str
+    ) -> Optional[str]:
+        """``"binds"``/``"removes"`` when the class body binds ``name`` other than by ``def``.
+
+        Any class-body statement that binds the name replaces or removes what
+        attribute lookup on the class would reach. The binding inventory is
+        ``bound_names`` over ``iter_binding_nodes``, shared with the shadowing
+        analysis (issue #119), so assignment (plain, augmented,
+        destructuring), assignment expressions, ``for``/``with`` targets,
+        ``except`` captures, ``match`` captures, imports and ``del`` are all
+        covered. A bare annotation (``name: int``) is excluded: at class scope
+        it only records an entry in ``__annotations__`` and binds nothing.
+        ``def``/``class`` statements are not in the inventory, which is what
+        makes this a test for *non-method* bindings. Returns ``None`` when the
+        body contains no such binding.
+        """
+        for node in iter_binding_nodes(
+            class_def.body, eager_annotations=self.index.eager_annotations
+        ):
+            if isinstance(node, ast.AnnAssign) and node.value is None:
+                continue
+            if name not in bound_names(node):
+                continue
+            return "removes" if isinstance(node, ast.Delete) else "binds"
+        return None
+
+    def _class_body_binds_length(self, class_def: ast.ClassDef) -> Optional[str]:
+        """Why a class body's own ``__len__`` binding cannot be used, if it does bind one."""
+        verb = self._class_body_binds(class_def, "__len__")
+        if verb is None:
+            return None
+        return (
+            f"class '{class_def.name}' {verb} __len__ outside a plain method "
+            "definition, so the object the built-in would call is not established"
+        )
+
+    def _alias_bindings(
+        self, module_node: ast.Module
+    ) -> Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]:
+        """Per-scope bindings of every name, split by whether the value is a bare name.
+
+        Keys are ``(id(scope), name)``. The first map holds the names a name
+        was assigned from -- the edges the alias walk follows. The second
+        holds every other right-hand side, which carries no alias edge but is
+        still evidence about what the name holds: a constructor call makes it
+        an instance, a call to something unknown makes it anything at all.
+
+        Keying by scope is what keeps a local ``Helper = Container`` in one
+        function from answering for an unrelated ``Helper`` in another. A
+        ``global``/``nonlocal`` declaration re-targets the binding to the
+        scope that owns the name, so the declaration's scope is recorded
+        instead of the writing one.
+        """
+        parents = self._scope_parents()
+        names: Dict[Tuple[int, str], Set[str]] = {}
+        others: Dict[Tuple[int, str], List[ast.AST]] = {}
+
+        def owning_scope(node: ast.AST, name: str) -> ast.AST:
+            scope = parents.get(id(node), module_node)
+            for _ in range(_MAX_SCOPE_DEPTH):
+                if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    return scope
+                declared = self._scope_name_declarations(scope)
+                if name in declared["global"]:
+                    return module_node
+                if name in declared["nonlocal"]:
+                    outer = parents.get(id(scope))
+                    while outer is not None and not isinstance(
+                        outer, (ast.FunctionDef, ast.AsyncFunctionDef)
+                    ):
+                        outer = parents.get(id(outer))
+                    return outer if outer is not None else module_node
+                return scope
+            return scope
+
+        def link(target: ast.AST, value: ast.AST, site: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                key = (id(owning_scope(site, target.id)), target.id)
+                if isinstance(value, ast.Name):
+                    names.setdefault(key, set()).add(value.id)
+                else:
+                    others.setdefault(key, []).append(value)
+                return
+            # ``a, b = first, second`` binds element-wise when both sides are
+            # displays of the same length; anything else carries no per-name
+            # evidence.
+            if isinstance(target, (ast.Tuple, ast.List)) and isinstance(
+                value, (ast.Tuple, ast.List)
+            ):
+                if len(target.elts) == len(value.elts) and not any(
+                    isinstance(elt, ast.Starred) for elt in target.elts + value.elts
+                ):
+                    for sub_target, sub_value in zip(target.elts, value.elts):
+                        link(sub_target, sub_value, site)
+
+        for node in ast.walk(module_node):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    link(target, node.value, node)
+            elif isinstance(node, ast.AnnAssign):
+                # ``AugAssign`` is deliberately absent: ``a += b`` is
+                # ``a = a + b``, which does not make ``a`` refer to ``b``.
+                if node.value is not None:
+                    link(node.target, node.value, node)
+            elif isinstance(node, ast.NamedExpr):
+                link(node.target, node.value, node)
+        return names, others
+
+    def _scope_name_declarations(self, scope: ast.AST) -> Dict[str, Set[str]]:
+        """``global`` and ``nonlocal`` names declared directly in ``scope``."""
+        cached = self._scope_declarations_cache.get(id(scope))
+        if cached is not None:
+            return cached
+        declared: Dict[str, Set[str]] = {"global": set(), "nonlocal": set()}
+        body = getattr(scope, "body", None)
+        if isinstance(body, list):
+            for node in iter_scope_nodes(body):
+                if isinstance(node, ast.Global):
+                    declared["global"].update(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    declared["nonlocal"].update(node.names)
+        self._scope_declarations_cache[id(scope)] = declared
+        return declared
+
+    def _instance_binding_evidence(
+        self, scope: ast.AST, name: str, others: Dict[Tuple[int, str], List[ast.AST]]
+    ) -> str:
+        """Whether ``name`` in ``scope`` provably holds an instance.
+
+        Returns ``"instance"``, ``"class"`` or ``"unknown"``. Setting an
+        attribute on an instance writes the instance's own ``__dict__`` and
+        never changes what ``type(obj).__len__`` reaches, so a rebinding on a
+        proven instance is not a class mutation at all. The evidence is
+        structural, never the spelling of the name: a parameter called
+        ``self`` in a plain function proves nothing, while the first
+        positional parameter of a method is the bound receiver whatever it is
+        called.
+        """
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            info = self.index.functions.get(self._scope_id_of(scope))
+            if info is not None and info.positional_parameters:
+                if info.positional_parameters[0] == name:
+                    owner = info.parent_scope_id or ""
+                    if owner.startswith("class:"):
+                        if info.func_type == "class_method":
+                            # ``cls`` is the class itself, so a rebinding on
+                            # it does change dispatch.
+                            return "class"
+                        if info.func_type != "static_method":
+                            # The bound receiver of anything else a class body
+                            # defines -- method, async method, property,
+                            # generator -- is an instance. Keyed on ownership
+                            # rather than ``func_type == "method"`` so that an
+                            # async method is not mistaken for a plain
+                            # function, and never on the parameter's name.
+                            return "instance"
+            annotation = _receiver_annotation(scope, name)
+            if annotation is not None:
+                inferred = LocalTypeInference.infer_annotation_type(annotation)
+                if inferred in SIZED_BUILTIN_TYPES:
+                    return "instance"
+                if isinstance(annotation, ast.Name) and self._classes_by_name().get(
+                    annotation.id
+                ):
+                    return "instance"
+
+        bindings = others.get((id(scope), name), [])
+        if not bindings:
+            return "unknown"
+        for value in bindings:
+            if not (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)):
+                return "unknown"
+            callee = value.func.id
+            if callee in SIZED_BUILTIN_TYPES:
+                continue
+            if self._classes_by_name().get(callee):
+                continue
+            return "unknown"
+        return "instance"
+
+    def _scope_id_of(self, scope: ast.AST) -> str:
+        """The ``FunctionIndex`` id of a function scope.
+
+        Built once as a reverse map keyed by node identity; scanning the index
+        per lookup would be linear in the file's function count on every step
+        of the alias walk.
+        """
+        if self._func_id_by_node is None:
+            self._func_id_by_node = {
+                id(info.node): func_id
+                for func_id, info in self.index.functions.items()
+                if info.node is not None
+            }
+        return self._func_id_by_node.get(id(scope), "")
+
+    def _mutation_disposition(
+        self, target: ast.Name, mutation_site: ast.AST
+    ) -> Tuple[str, Set[str]]:
+        """What a ``__len__`` rebinding on ``target`` can be attributed to.
+
+        ``("classes", names)`` when the alias chain reaches classes this
+        source defines, ``("instance", set())`` when every name it reaches
+        provably holds an instance, and ``("unknown", set())`` when it reaches
+        something this analysis cannot place -- a call result, an attribute
+        path, or a name never bound here -- any of which could be a class.
+        """
+        module_node = self.index.module_func.node if self.index.module_func else None
+        if not isinstance(module_node, ast.Module):
+            return "unknown", set()
+        names, others = self._alias_bindings_cached(module_node)
+        parents = self._scope_parents()
+
+        def lookup(start: ast.AST, name: str) -> ast.AST:
+            """The scope a name read at ``start`` is bound in, module last."""
+            scope: Optional[ast.AST] = start
+            for _ in range(_MAX_SCOPE_DEPTH):
+                if scope is None:
+                    return module_node
+                if (id(scope), name) in names or (id(scope), name) in others:
+                    return scope
+                if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    info = self.index.functions.get(self._scope_id_of(scope))
+                    if info is not None and name in info.positional_parameters:
+                        return scope
+                if isinstance(scope, ast.Module):
+                    return scope
+                scope = parents.get(id(scope))
+            return module_node
+
+        origin = parents.get(id(mutation_site), module_node)
+        seen: Set[Tuple[int, str]] = set()
+        reached: Set[str] = set()
+        frontier = [(lookup(origin, target.id), target.id)]
+        while frontier:
+            scope, name = frontier.pop()
+            key = (id(scope), name)
+            if key in seen:
+                continue
+            if len(seen) >= _MAX_ALIAS_NAMES:
+                return "unknown", set()
+            seen.add(key)
+            reached.add(name)
+            for source in names.get(key, ()):
+                frontier.append((lookup(scope, source), source))
+
+        class_names = {n for n in reached if self._classes_by_name().get(n)}
+        if class_names:
+            return "classes", class_names
+
+        dispositions = set()
+        for scope_key in seen:
+            scope = self._scope_by_id.get(scope_key[0], module_node)
+            dispositions.add(
+                self._instance_binding_evidence(scope, scope_key[1], others)
+            )
+        if "class" in dispositions:
+            # A classmethod receiver is the class; without knowing which one,
+            # no class keeps its claim.
+            return "unknown", set()
+        if dispositions == {"instance"}:
+            return "instance", set()
+        return "unknown", set()
+
+    def _alias_bindings_cached(
+        self, module_node: ast.Module
+    ) -> Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]:
+        if self._alias_bindings_cache is None:
+            self._alias_bindings_cache = self._alias_bindings(module_node)
+            self._scope_by_id = {
+                id(scope): scope
+                for scope in [module_node]
+                + [
+                    node
+                    for node in ast.walk(module_node)
+                    if isinstance(
+                        node,
+                        (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef),
+                    )
+                ]
+            }
+        return self._alias_bindings_cache
+
+    def _length_attribute_mutations(self) -> Tuple[Set[str], bool]:
+        """Classes whose ``__len__`` the source rebinds, and whether any rebinding is opaque.
+
+        ``Container.__len__ = f``, ``del Container.__len__`` and the
+        ``setattr``/``delattr`` equivalents change what ``type(obj).__len__``
+        reaches, and a class body cannot contain them under that spelling, so
+        they are invisible to ``_class_body_binds_length``. Collected once per
+        module.
+
+        Every rebinding whose target is a name is classified by
+        ``_mutation_disposition``: the classes its alias chain reaches, a
+        proven instance (whose ``__dict__`` the write lands in, leaving
+        dispatch untouched), or something unplaceable. The first element of
+        the result holds the class names; the second is set when any
+        rebinding is unplaceable -- a target that is not a name at all, a
+        computed ``setattr`` attribute, a name reached through a call result
+        or attribute path, or an alias chain past its cap -- in which case no
+        source class can be trusted to dispatch to the method its body
+        defines.
+        """
+        if self._length_mutation_cache is None:
+            direct: Set[str] = set()
+            opaque = False
+            module_node = self.index.module_func.node if self.index.module_func else None
+            if not isinstance(module_node, ast.Module):
+                opaque = True
+            else:
+                def record(target: ast.AST, site: ast.AST) -> None:
+                    nonlocal opaque
+                    if not isinstance(target, ast.Name):
+                        opaque = True
+                        return
+                    kind, class_names = self._mutation_disposition(target, site)
+                    if kind == "classes":
+                        direct.update(class_names)
+                    elif kind == "unknown":
+                        opaque = True
+
+                for node in ast.walk(module_node):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and node.attr == "__len__"
+                        and isinstance(node.ctx, (ast.Store, ast.Del))
+                    ):
+                        record(node.value, node)
+                    elif (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in ("setattr", "delattr")
+                        and len(node.args) >= 2
+                    ):
+                        attribute = node.args[1]
+                        if isinstance(attribute, ast.Constant) and isinstance(
+                            attribute.value, str
+                        ):
+                            if attribute.value == "__len__":
+                                record(node.args[0], node)
+                        else:
+                            opaque = True
+            self._length_mutation_cache = (direct, opaque)
+        return self._length_mutation_cache
+
+    def _length_mutated_outside_body(self, class_def: ast.ClassDef) -> Optional[str]:
+        """Why a class-level ``__len__`` rebinding outside the body leaves dispatch unresolved."""
+        direct, opaque = self._length_attribute_mutations()
+        if opaque:
+            return (
+                "the source rebinds a __len__ attribute through an expression this analysis "
+                f"cannot attribute to a class, so the method len() reaches on '{class_def.name}' "
+                "is not established"
+            )
+        if class_def.name in direct:
+            return (
+                f"the source rebinds '{class_def.name}.__len__' outside the class body, so the "
+                "method len() reaches is not the one its body defines"
+            )
+        return None
+
+    def _length_method_of_class(
+        self, class_def: ast.ClassDef
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``class_def``'s own ``__len__``, why not when absent, and whether one is bound.
+
+        Returns ``(method, reason, binds_name)``. The third element separates
+        the two reasons a class can fail to yield a usable method: ``False``
+        means the class body defines no ``__len__`` at all, so a base class
+        may legitimately supply one; ``True`` means a binding *is* present but
+        cannot be used, in which case no inherited method may be substituted
+        for it -- that binding is what ``len()`` would reach.
+
+        ``len(obj)`` dispatches through ``type(obj).__len__``, so only a
+        ``def`` in the class body counts: an instance attribute assigned in
+        ``__init__`` is never consulted by the built-in. A class-body
+        assignment, deletion or import of the name can rebind it to an
+        arbitrary object, a decorator wraps or replaces the function, a
+        conditional definition depends on control flow, and a
+        ``property``/``staticmethod``/generator ``__len__`` is not an ordinary
+        method -- each of those shapes is left unresolved instead of guessed.
+        """
+        rebinding = self._class_body_binds_length(class_def)
+        if rebinding is not None:
+            return None, rebinding, True
+
+        mutated = self._length_mutated_outside_body(class_def)
+        if mutated is not None:
+            # A rebinding after the class statement is what the built-in
+            # reaches, so an inherited method must not stand in for it either.
+            return None, mutated, True
+
+        methods = self._declared_length_methods().get(class_def.lineno, [])
+        if not methods:
+            return None, f"class '{class_def.name}' defines no __len__ method", False
+        if len(methods) > 1:
+            return None, f"class '{class_def.name}' defines __len__ more than once", True
+        method = methods[0]
+        if method.is_conditional:
+            return None, (
+                f"'{class_def.name}.__len__' is defined conditionally, so whether it is bound "
+                "depends on control flow"
+            ), True
+        if method.decorators or method.has_unknown_decorator:
+            return None, (
+                f"'{class_def.name}.__len__' is wrapped by decorator(s) "
+                f"{', '.join(method.decorators) or 'of unknown origin'}, which change what the "
+                "built-in calls"
+            ), True
+        if method.func_type != "method":
+            return None, (
+                f"'{class_def.name}.__len__' is a {method.func_type.replace('_', ' ')} rather "
+                "than an ordinary method, so len() does not call it directly"
+            ), True
+        return method, f"'{class_def.name}.__len__'", True
+
+    def _resolve_length_method(
+        self,
+        class_def: ast.ClassDef,
+        depth: int = 0,
+        visited: Optional[Set[int]] = None,
+    ) -> Tuple[Optional[FunctionInfo], str, bool]:
+        """``__len__`` used for instances of ``class_def``, how it was found, and whether
+        anything in its chain binds the name.
+
+        Python resolves a special method on the type's MRO, so a class that
+        defines ``__len__`` itself always wins over anything it inherits.
+        Otherwise the search continues into base classes, but only while every
+        base is a class this source defines: an imported, aliased or computed
+        base may contribute a ``__len__`` that is not visible here.
+
+        The third element carries the absent/present distinction up through
+        the recursion. A base whose *own* body defines nothing but which
+        inherits an unusable binding from further up still contributes that
+        binding to the lookup order, so it must not be mistaken for a base
+        that has no ``__len__`` at all.
+        """
+        own, own_reason, own_binds = self._length_method_of_class(class_def)
+        if own is not None:
+            return own, own_reason, True
+        if own_binds:
+            # A binding is present but unusable. It is what len() would reach,
+            # so an inherited method must not be substituted for it.
+            return None, own_reason, True
+
+        visited = visited if visited is not None else set()
+        if id(class_def) in visited or depth >= _MAX_RECEIVER_DEPTH:
+            return (
+                None,
+                f"the base class chain of '{class_def.name}' cannot be resolved statically",
+                True,
+            )
+        visited.add(id(class_def))
+
+        if not class_def.bases:
+            return None, own_reason, False
+
+        inherited: List[FunctionInfo] = []
+        for base in class_def.bases:
+            if not isinstance(base, ast.Name):
+                return None, (
+                    f"a base class of '{class_def.name}' is not a plain name, so its "
+                    "__len__ cannot be resolved statically"
+                ), True
+            base_class, base_reason = self._unique_source_class(base.id, class_def)
+            if base_class is None:
+                return None, (
+                    f"an inherited __len__ cannot be ruled out for '{class_def.name}': "
+                    f"{base_reason}"
+                ), True
+            found, found_reason, base_binds = self._resolve_length_method(
+                base_class, depth + 1, visited
+            )
+            if found is not None:
+                inherited.append(found)
+                continue
+            if base_binds:
+                # This base, or something it inherits from, contributes an
+                # unusable __len__ to the lookup order, so which definition
+                # wins is not established.
+                return None, (
+                    f"base class '{base_class.name}' of '{class_def.name}' contributes a "
+                    f"__len__ that cannot be resolved ({found_reason}), so the inherited "
+                    "dispatch target is not established"
+                ), True
+
+        if len(inherited) == 1:
+            return (
+                inherited[0],
+                f"'{inherited[0].qualified_name}' inherited by '{class_def.name}'",
+                True,
+            )
+        if not inherited:
+            return (
+                None,
+                f"neither class '{class_def.name}' nor its base classes define __len__",
+                False,
+            )
+        return None, (
+            f"class '{class_def.name}' inherits more than one __len__ definition, so the "
+            "dispatch target is ambiguous"
+        ), True
+
+    def _subclass_binds_length(self, class_def: ast.ClassDef) -> bool:
+        """Whether a source subclass of ``class_def`` binds ``__len__`` in its own body.
+
+        An annotation names a declared type and the value may be an instance
+        of any subclass, so a subclass that binds ``__len__`` at all makes the
+        dispatch target of an annotation-based receiver ambiguous. A binding
+        that cannot be used counts: it still displaces the annotated class's
+        method, so the parent's cost is not what ``len()`` would run. A
+        subclass that defines no ``__len__`` genuinely inherits the annotated
+        class's method and changes nothing.
+        """
+        for other in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
+            if other is class_def:
+                continue
+            method, _, binds = self._length_method_of_class(other)
+            if method is None and not binds:
+                continue
+            if self._derives_from(other, class_def):
+                return True
+        return False
+
+    def _derives_from(
+        self,
+        class_def: ast.ClassDef,
+        ancestor: Union[ast.ClassDef, str],
+        depth: int = 0,
+        visited: Optional[Set[int]] = None,
+    ) -> bool:
+        """Whether ``class_def`` derives from ``ancestor`` through source base classes.
+
+        ``ancestor`` is either a class definition from this source or the bare
+        name of a type the source does not define, such as a built-in that a
+        class in this source subclasses.
+        """
+        if depth >= _MAX_RECEIVER_DEPTH:
+            return False
+        visited = visited if visited is not None else set()
+        if id(class_def) in visited:
+            return False
+        visited.add(id(class_def))
+        for base in class_def.bases:
+            if not isinstance(base, ast.Name):
+                continue
+            if isinstance(ancestor, str) and base.id == ancestor:
+                return True
+            base_class, _ = self._unique_source_class(base.id, class_def)
+            if base_class is None:
+                continue
+            if base_class is ancestor or self._derives_from(
+                base_class, ancestor, depth + 1, visited
+            ):
+                return True
+        return False
+
+    def _length_method_cost(self, method: FunctionInfo) -> Optional[FunctionCost]:
+        """The composed cost of a ``__len__`` method, when it can be read safely.
+
+        ``len(obj)`` is not a call-graph edge, so the SCC holding ``__len__``
+        is not guaranteed to be composed before the scope that calls ``len()``:
+        with the class defined after the caller it would still be pending. The
+        method is therefore composed here on demand, but only once every
+        function it reaches is already composed -- otherwise its own call sites
+        would resolve against an incomplete cost table and the answer would
+        depend on the order classes and functions appear in the source. The
+        result is kept out of ``computed_costs`` so the public cost table keeps
+        its call-graph ordering and is still produced by ``compose_all``. The
+        pending guard stops a ``__len__`` that itself calls ``len()`` on its
+        own class from recursing.
+        """
+        composed = self.computed_costs.get(method.func_id)
+        if composed is not None:
+            return composed
+        if method.func_id in self._length_method_costs:
+            return self._length_method_costs[method.func_id]
+        if method.func_id in self._length_cost_pending:
+            return None
+
+        dependencies = self.call_graph.get_reachable_from(method.func_id) - {method.func_id}
+        if any(dependency not in self.computed_costs for dependency in dependencies):
+            return None
+
+        self._length_cost_pending.add(method.func_id)
+        try:
+            self._compute_single_function(method.func_id)
+            cost = self.computed_costs.pop(method.func_id, None)
+        finally:
+            self._length_cost_pending.discard(method.func_id)
+
+        self._length_method_costs[method.func_id] = cost
+        return cost
+
+    @staticmethod
+    def _builtin_receiver(
+        type_name: str, basis: str, *, assumed: bool = False
+    ) -> LengthReceiver:
+        """Built-in receiver evidence from the expression form.
+
+        A display, literal, comprehension, formatted string or ``*args`` /
+        ``**kwargs`` parameter builds an object of exactly that built-in type,
+        so rebinding the type's *name* elsewhere is irrelevant (``[1, 2]`` is a
+        list even after ``list = None``). Pass ``assumed=True`` for a form the
+        syntax does not guarantee, such as a sequence operation whose operand
+        may dispatch to user code.
+        """
+        return LengthReceiver("builtin", type_name, basis, assumed=assumed)
+
+    def _named_builtin_receiver(
+        self, type_name: str, basis: str, *, assumed: bool = False
+    ) -> LengthReceiver:
+        """Built-in receiver evidence that depends on a name meaning the built-in.
+
+        A constructor call or an annotation only establishes the type while the
+        name provably refers to the built-in; the source rebinding it removes
+        that evidence.
+        """
+        if self._name_is_rebound_outside(type_name, None):
+            return LengthReceiver.unknown(
+                f"the analysed source binds the name '{type_name}', so it does not provably "
+                "refer to the built-in type"
+            )
+        return LengthReceiver("builtin", type_name, basis, assumed=assumed)
+
+    def _builtin_annotation_is_ambiguous(self, type_name: str) -> bool:
+        """Whether this source subclasses ``type_name`` and overrides ``__len__``.
+
+        An annotation declares a type and an instance of any subclass
+        satisfies it. When the analysed source itself defines such a subclass
+        with its own ``__len__``, the dispatch target of an annotated receiver
+        is ambiguous, so the constant model must not be applied.
+        """
+        for class_def in sorted(self._class_definitions().values(), key=lambda c: c.lineno):
+            method, _, binds = self._length_method_of_class(class_def)
+            if method is None and not binds:
+                continue
+            if self._derives_from(class_def, type_name):
+                return True
+        return False
+
+    def _class_receiver(
+        self,
+        name: str,
+        basis: str,
+        *,
+        assumed: bool = False,
+        from_node: Optional[ast.AST] = None,
+    ) -> LengthReceiver:
+        """Receiver evidence for a class this source defines under ``name``.
+
+        ``from_node`` is where the name was read, so that a class defined in a
+        scope that does not enclose it is not accepted as evidence.
+        """
+        class_def, reason = self._unique_source_class(name, from_node)
+        if class_def is None:
+            return LengthReceiver.unknown(reason)
+        return LengthReceiver("class", class_def, basis, assumed=assumed)
+
+    def _resolve_length_receiver(
+        self,
+        scope_id: str,
+        node: Optional[ast.AST],
+        depth: int = 0,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> LengthReceiver:
+        """Static evidence about the object the expression ``node`` produces.
+
+        ``local_receivers`` carries the evidence of an inner scope the
+        expression is written in (a lambda body), whose names ``scope_id``
+        does not describe. It applies to this expression only: a binding found
+        in ``scope_id`` is resolved in that scope, where those names mean
+        something else.
+        """
+        if node is None:
+            return LengthReceiver.unknown("the call has no argument expression to inspect")
+        if depth > _MAX_RECEIVER_DEPTH:
+            return LengthReceiver.unknown("the chain of local aliases is too long to follow")
+
+        # A display or literal constructs an exact built-in object.
+        if isinstance(node, (ast.List, ast.ListComp)):
+            return self._builtin_receiver("list", "list literal or comprehension")
+        if isinstance(node, ast.Tuple):
+            return self._builtin_receiver("tuple", "tuple literal")
+        if isinstance(node, (ast.Dict, ast.DictComp)):
+            return self._builtin_receiver("dict", "dict literal or comprehension")
+        if isinstance(node, (ast.Set, ast.SetComp)):
+            return self._builtin_receiver("set", "set literal or comprehension")
+        if isinstance(node, ast.JoinedStr):
+            return self._builtin_receiver("str", "formatted string literal")
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return self._builtin_receiver("str", "string literal")
+            if isinstance(node.value, bytes):
+                return self._builtin_receiver("bytes", "bytes literal")
+            return LengthReceiver.unknown("a constant of a type that has no length")
+        if isinstance(node, ast.BinOp):
+            return self._resolve_operated_receiver(scope_id, node, depth, local_receivers)
+        if isinstance(node, ast.Call):
+            return self._resolve_constructed_receiver(scope_id, node, local_receivers)
+        if isinstance(node, ast.Name):
+            if local_receivers is not None and node.id in local_receivers:
+                return local_receivers[node.id]
+            return self._resolve_named_receiver(scope_id, node.id, depth)
+        # Attribute reads, subscripts, arithmetic, conditional expressions and
+        # awaited values carry no type evidence this analysis can establish.
+        return LengthReceiver.unknown(
+            f"the expression '{self._unparse(node)}' carries no static type evidence"
+        )
+
+    def _resolve_operated_receiver(
+        self,
+        scope_id: str,
+        node: ast.BinOp,
+        depth: int,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> LengthReceiver:
+        """Receiver evidence for a binary expression over built-in sequences.
+
+        ``[0] * n`` and ``"-" * width`` build an exact built-in sequence of the
+        repeated operand's type, concatenating two values of the same proven
+        built-in sequence type keeps that type, and ``%`` formatting on a
+        proven ``str``/``bytes`` returns the same type. Those are the shapes
+        the project already models as exact built-in allocations (see
+        ``RecursionAnalyzer._evaluate_allocation_node``). Every other operand
+        pair stays unproven, because ``__mul__`` and ``__add__`` can be
+        overloaded to return an object of any type.
+        """
+        sequence_types = ("list", "tuple", "str", "bytes")
+
+        if isinstance(node.op, ast.Mult):
+            for repeated, count in ((node.left, node.right), (node.right, node.left)):
+                sequence = self._resolve_length_receiver(
+                    scope_id, repeated, depth + 1, local_receivers
+                )
+                if sequence.kind != "builtin" or sequence.detail not in sequence_types:
+                    continue
+                # Sequence repetition needs an integer count, so a second
+                # sequence operand means this is not a repetition at all.
+                if isinstance(count, (ast.List, ast.Tuple, ast.Dict, ast.Set, ast.JoinedStr)):
+                    continue
+                # The count operand is modelled as an integer, which is what
+                # the project already assumes for ``[0] * n`` allocations. A
+                # count that is positively identified as an object of a class
+                # defined here is not: its ``__rmul__`` decides the result
+                # type, so the repetition establishes nothing.
+                counter = self._resolve_length_receiver(
+                    scope_id, count, depth + 1, local_receivers
+                )
+                if counter.kind == "class":
+                    return LengthReceiver.unknown(
+                        f"the repetition count in '{self._unparse(node)}' is an instance of "
+                        f"'{counter.detail.name}', whose __rmul__ decides the resulting type"
+                    )
+                return self._builtin_receiver(
+                    sequence.detail,
+                    f"built-in '{sequence.detail}' repetition by a count modelled as an integer",
+                    assumed=True,
+                )
+            return LengthReceiver.unknown(
+                f"neither operand of '{self._unparse(node)}' is a proven built-in sequence"
+            )
+
+        if isinstance(node.op, ast.Add):
+            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
+            right = self._resolve_length_receiver(scope_id, node.right, depth + 1, local_receivers)
+            if (
+                left.kind == "builtin"
+                and left.detail in sequence_types
+                and left.agrees_with(right)
+            ):
+                return self._builtin_receiver(
+                    left.detail,
+                    f"built-in '{left.detail}' concatenation",
+                    assumed=True,
+                )
+            return LengthReceiver.unknown(
+                f"the operands of '{self._unparse(node)}' are not both the same proven "
+                "built-in sequence type"
+            )
+
+        if isinstance(node.op, ast.Mod):
+            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
+            if left.kind == "builtin" and left.detail in ("str", "bytes"):
+                return self._builtin_receiver(
+                    left.detail,
+                    f"'{left.detail}' percent formatting",
+                    assumed=True,
+                )
+
+        return LengthReceiver.unknown(
+            f"the expression '{self._unparse(node)}' carries no static type evidence"
+        )
+
+    def _resolve_constructed_receiver(
+        self,
+        scope_id: str,
+        call: ast.Call,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> LengthReceiver:
+        """Receiver evidence for the result of a call expression."""
+        if not isinstance(call.func, ast.Name):
+            return LengthReceiver.unknown(
+                f"the result of '{self._unparse(call)}' has no statically known type"
+            )
+        name = call.func.id
+        # A name the lambda itself binds is not the constructor or class the
+        # enclosing scope knows under that name.
+        if local_receivers is not None and name in local_receivers:
+            return LengthReceiver.unknown(
+                f"'{name}' is bound inside the lambda, so the type of "
+                f"'{self._unparse(call)}' is not established"
+            )
+        if name in SIZED_BUILTIN_TYPES:
+            return self._named_builtin_receiver(name, f"'{name}()' constructor result")
+        if self._classes_by_name().get(name):
+            receiver = self._class_receiver(
+                name, f"'{name}(...)' constructor result", from_node=call
+            )
+            if receiver.kind == "class":
+                allocator = self._unestablished_allocator(receiver.detail)
+                if allocator is not None:
+                    return LengthReceiver.unknown(allocator)
+            return receiver
+        return LengthReceiver.unknown(
+            f"the return value of '{name}(...)' has no statically known type"
+        )
+
+    def _unestablished_allocator(
+        self,
+        class_def: ast.ClassDef,
+        depth: int = 0,
+        visited: Optional[Set[int]] = None,
+    ) -> Optional[str]:
+        """Why instantiating ``class_def`` may not produce an instance of it.
+
+        ``cls(...)`` returns whatever ``cls.__new__`` returns, which a source
+        ``__new__`` can make an arbitrary object. Only the identity-preserving
+        shape is accepted: every ``return`` hands back ``super().__new__(cls)``
+        or ``object.__new__(cls)``. ``__new__`` inherited from a source base
+        class counts as well. Returns ``None`` when the constructor provably
+        produces an instance of the class.
+        """
+        if depth >= _MAX_RECEIVER_DEPTH:
+            return (
+                f"the base class chain of '{class_def.name}' is too deep to establish what "
+                "instantiating it returns"
+            )
+        visited = visited if visited is not None else set()
+        if id(class_def) in visited:
+            return None
+        visited.add(id(class_def))
+
+        # A class-body binding of __new__ that is not a plain method
+        # definition -- an assignment of another function, an import, a
+        # ``del`` -- is what ``cls(...)`` actually calls, and the indexed
+        # method definitions below never describe it.
+        verb = self._class_body_binds(class_def, "__new__")
+        if verb is not None:
+            return (
+                f"class '{class_def.name}' {verb} __new__ outside a plain method definition, "
+                "so what instantiating the class returns is not established"
+            )
+
+        for method in self.index.name_to_funcs.get("__new__", []):
+            owner = method.parent_scope_id or ""
+            if not owner.startswith("class:") or not owner.endswith(f"@{class_def.lineno}"):
+                continue
+            if self._returns_own_instance(method):
+                continue
+            return (
+                f"'{class_def.name}.__new__' decides what instantiating the class returns and "
+                "is not an identity-preserving allocator, so the object's type is not established"
+            )
+
+        for base in class_def.bases:
+            if not isinstance(base, ast.Name):
+                continue
+            base_class, _ = self._unique_source_class(base.id, class_def)
+            if base_class is None:
+                continue
+            inherited = self._unestablished_allocator(base_class, depth + 1, visited)
+            if inherited is not None:
+                return inherited
+        return None
+
+    def _returns_own_instance(self, method: FunctionInfo) -> bool:
+        """Whether a ``__new__`` provably returns an instance of its own class.
+
+        Accepts only ``return super().__new__(cls, ...)`` and
+        ``return object.__new__(cls, ...)``, on every return statement, with
+        ``super``/``object`` not rebound by the source and the class passed
+        through unchanged.
+        """
+        node = method.node
+        if not isinstance(node, ast.FunctionDef):
+            return False
+        first_parameter = method.positional_parameters[0] if method.positional_parameters else None
+        if first_parameter is None:
+            return False
+
+        returns = [n for n in iter_scope_nodes(node.body) if isinstance(n, ast.Return)]
+        if not returns:
+            return False
+        for statement in returns:
+            value = statement.value
+            if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Attribute):
+                return False
+            if value.func.attr != "__new__":
+                return False
+            owner = value.func.value
+            if isinstance(owner, ast.Call) and isinstance(owner.func, ast.Name):
+                allocator = owner.func.id
+                if allocator != "super" or owner.args:
+                    return False
+            elif isinstance(owner, ast.Name):
+                allocator = owner.id
+                if allocator != "object":
+                    return False
+            else:
+                return False
+            if self._name_is_rebound_outside(allocator, None):
+                return False
+            if not value.args or not (
+                isinstance(value.args[0], ast.Name) and value.args[0].id == first_parameter
+            ):
+                return False
+        return True
+
+    def _annotation_receiver(self, scope_id: str, annotation: Optional[ast.AST]) -> LengthReceiver:
+        """Receiver evidence from a parameter annotation.
+
+        An annotation declares a type rather than proving an exact runtime
+        class, so this is a modelling assumption and not proof: a subclass may
+        override ``__len__``. The project already treats annotations as type
+        evidence (``LocalTypeInference``), so the assumption is recorded in the
+        basis and restated in the composed reasoning. A custom annotated class
+        that a subclass in this source overrides ``__len__`` for stays
+        unresolved, because the dispatch target is then ambiguous.
+        """
+        if annotation is None:
+            return LengthReceiver.unknown("the parameter carries no type annotation")
+        if isinstance(annotation, ast.Name):
+            if annotation.id in SIZED_BUILTIN_TYPES:
+                if self._builtin_annotation_is_ambiguous(annotation.id):
+                    return LengthReceiver.unknown(
+                        f"this source defines a subclass of '{annotation.id}' that binds its "
+                        "own __len__, so the annotated receiver's dispatch target is ambiguous"
+                    )
+                return self._named_builtin_receiver(
+                    annotation.id, "parameter annotation", assumed=True
+                )
+            if self._classes_by_name().get(annotation.id):
+                receiver = self._class_receiver(
+                    annotation.id,
+                    "parameter annotation",
+                    assumed=True,
+                    from_node=annotation,
+                )
+                if receiver.kind == "class" and self._subclass_binds_length(receiver.detail):
+                    return LengthReceiver.unknown(
+                        f"a subclass of the annotated class '{annotation.id}' binds its own "
+                        "__len__, so the dispatch target is ambiguous"
+                    )
+                return receiver
+            return LengthReceiver.unknown(
+                f"annotation '{annotation.id}' names no built-in sized type and no class "
+                "defined in this source"
+            )
+        # Subscripted generics (``List[int]``, ``dict[str, int]``) are mapped by
+        # the shared annotation inference; everything else (unions, optionals,
+        # string annotations, attribute paths) stays unproven.
+        inferred = LocalTypeInference.infer_annotation_type(annotation)
+        if inferred in SIZED_BUILTIN_TYPES:
+            if self._builtin_annotation_is_ambiguous(inferred):
+                return LengthReceiver.unknown(
+                    f"this source defines a subclass of '{inferred}' that binds its own "
+                    "__len__, so the annotated receiver's dispatch target is ambiguous"
+                )
+            return self._named_builtin_receiver(
+                inferred, "subscripted parameter annotation", assumed=True
+            )
+        return LengthReceiver.unknown(
+            f"annotation '{self._unparse(annotation)}' does not establish a sized type"
+        )
+
+    def _resolve_named_receiver(self, scope_id: str, name: str, depth: int) -> LengthReceiver:
+        """Receiver evidence for a name, from every binding it has in its own scope.
+
+        Every binding of the name inside the scope is collected and they must
+        all establish the same type. That is deliberately flow-insensitive: a
+        name reassigned in a branch, a loop or later in the body is reported as
+        unproven rather than resolved to whichever binding happens to come
+        first. Binding forms whose value type is not established (tuple
+        unpacking, augmented assignment, loop targets, ``with`` targets,
+        ``except`` and ``match`` captures, imports, ``global``/``nonlocal``)
+        make the receiver unproven as well.
+        """
+        info = self.index.functions.get(scope_id)
+        if info is None:
+            return LengthReceiver.unknown(f"scope '{scope_id}' is not indexed")
+
+        arguments = getattr(info.node, "args", None)
+        bindings: List[LengthReceiver] = []
+
+        if arguments is not None:
+            # A variadic parameter starts out as a fresh tuple or dict whatever
+            # its annotation says (the annotation describes the element type),
+            # but the body may rebind the name, so this is one binding among
+            # the others rather than an answer on its own.
+            if arguments.vararg is not None and arguments.vararg.arg == name:
+                bindings.append(
+                    self._builtin_receiver("tuple", "'*args' parameter")
+                )
+            elif arguments.kwarg is not None and arguments.kwarg.arg == name:
+                bindings.append(
+                    self._builtin_receiver("dict", "'**kwargs' parameter")
+                )
+            else:
+                for argument in (
+                    list(arguments.posonlyargs)
+                    + list(arguments.args)
+                    + list(arguments.kwonlyargs)
+                ):
+                    if argument.arg == name:
+                        bindings.append(
+                            self._annotation_receiver(scope_id, argument.annotation)
+                        )
+                        break
+
+        statements = (
+            self.index.module_statements
+            if scope_id == "<module>"
+            else list(getattr(info.node, "body", []))
+        )
+
+        for node in iter_scope_nodes(statements):
+            if isinstance(node, ast.Assign):
+                if not self._targets_bind_name(node.targets, name):
+                    continue
+                if any(
+                    isinstance(target, ast.Name) and target.id == name for target in node.targets
+                ):
+                    bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                else:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound by unpacking on line {getattr(node, 'lineno', 0)}"
+                    ))
+            elif isinstance(node, ast.AnnAssign):
+                if not (isinstance(node.target, ast.Name) and node.target.id == name):
+                    continue
+                if node.value is None:
+                    # A bare declaration binds nothing; only the declared type
+                    # is available.
+                    bindings.append(self._annotation_receiver(scope_id, node.annotation))
+                    continue
+                # An annotated assignment carries two pieces of evidence. The
+                # initializer describes the object actually bound, so it is not
+                # discarded in favour of the declaration: both are recorded and
+                # have to agree, which keeps ``buffer: list = [0] * n`` constant
+                # while leaving ``value: list = Custom()`` unresolved.
+                bindings.append(self._annotation_receiver(scope_id, node.annotation))
+                bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+            elif isinstance(node, ast.AugAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == name:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is rebound by an augmented assignment on line "
+                        f"{getattr(node, 'lineno', 0)}"
+                    ))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                if self._targets_bind_name([node.target], name):
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is a loop target on line {getattr(node, 'lineno', 0)}, so its "
+                        "type follows the iterated elements"
+                    ))
+            elif isinstance(node, ast.NamedExpr):
+                if isinstance(node.target, ast.Name) and node.target.id == name:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound by an assignment expression on line "
+                        f"{getattr(node, 'lineno', 0)}"
+                    ))
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars is not None and self._targets_bind_name(
+                        [item.optional_vars], name
+                    ):
+                        bindings.append(LengthReceiver.unknown(
+                            f"'{name}' is bound by a context manager on line "
+                            f"{getattr(node, 'lineno', 0)}"
+                        ))
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name == name:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound to a caught exception on line "
+                        f"{getattr(node, 'lineno', 0)}"
+                    ))
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
+                if node.name == name:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound by a match pattern"
+                    ))
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                if any(
+                    (alias.asname or alias.name.split(".")[0]) == name for alias in node.names
+                ):
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound by an import, so its type is external"
+                    ))
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                if name in node.names:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is declared {'global' if isinstance(node, ast.Global) else 'nonlocal'}, "
+                        "so it may be rebound outside this scope"
+                    ))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name == name:
+                    bindings.append(LengthReceiver.unknown(
+                        f"'{name}' is bound to a definition, not to a sized object"
+                    ))
+
+        if not bindings:
+            return LengthReceiver.unknown(
+                f"'{name}' is neither a parameter of '{info.name}' nor bound in its body"
+            )
+
+        unproven = [binding for binding in bindings if binding.kind == "unknown"]
+        if unproven:
+            if len(bindings) == 1:
+                return unproven[0]
+            return LengthReceiver.unknown(
+                f"'{name}' has a binding in '{info.name}' whose type is not established: "
+                f"{unproven[0].basis}"
+            )
+
+        merged = bindings[0]
+        for binding in bindings[1:]:
+            if not merged.agrees_with(binding):
+                return LengthReceiver.unknown(
+                    f"'{name}' is bound to more than one kind of object in '{info.name}'"
+                )
+        return merged
+
+    @staticmethod
+    def _targets_bind_name(targets: List[ast.AST], name: str) -> bool:
+        """Whether any assignment target binds ``name``, including nested unpacking."""
+        for target in targets:
+            for node in ast.walk(target):
+                if isinstance(node, ast.Name) and node.id == name:
+                    return True
+        return False
+
+    @staticmethod
+    def _unparse(node: Optional[ast.AST]) -> str:
+        if node is None:
+            return "<missing>"
+        if hasattr(ast, "unparse"):
+            try:
+                return ast.unparse(node)
+            except Exception:  # pragma: no cover - defensive for exotic nodes
+                return type(node).__name__
+        return type(node).__name__
+
+    def _resolve_len_cost(self, site: CallSite) -> Tuple[ComplexityClass, bool, str]:
+        """Cost of a built-in ``len()`` call, derived from the receiver's type.
+
+        Returns a constant cost for a receiver established as a supported
+        built-in sized object, the composed cost of a statically identified
+        class's ``__len__`` method, and an unresolved cost otherwise. The
+        argument expression is not charged here: a nested call such as
+        ``len(list(values))`` is its own call site and already contributes its
+        construction cost to the enclosing scope, so charging it again would
+        count the same work twice.
+        """
+        return self._resolve_length_call_cost(site.caller_id, site.call_node, site.lineno)
+
+    def _resolve_length_call_cost(
+        self,
+        scope_id: str,
+        call: Optional[ast.Call],
+        lineno: int,
+        local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+    ) -> Tuple[ComplexityClass, bool, str]:
+        """The same resolution for one ``len()`` expression, wherever it is written.
+
+        A call site passes the scope that executes it; a deferred lambda body
+        passes the enclosing scope together with ``local_receivers``, the
+        evidence of the names the lambda itself binds.
+        """
+        # The call is matched by callee name, which an attribute access
+        # also produces: ``helper.len(...)`` calls a method that happens to be
+        # named len, not the built-in.
+        if call is None or not (isinstance(call.func, ast.Name) and call.func.id == "len"):
+            return (
+                ComplexityClass.unknown(f"non-builtin 'len' target on line {lineno}"),
+                False,
+                f"the call '{self._unparse(call)}' on line {lineno} reaches 'len' through "
+                "an attribute rather than the built-in name, so the cost of the method it "
+                "resolves to is unresolved",
+            )
+
+        if local_receivers is not None and "len" in local_receivers:
+            return (
+                ComplexityClass.unknown(f"'len' on line {lineno} is not the built-in"),
+                False,
+                f"len() on line {lineno} is not provably the Python built-in: the lambda binds "
+                "the name 'len' itself; the cost of the call it actually performs is unresolved",
+            )
+
+        rebound, why = self._builtin_len_is_rebound(scope_id)
+        if rebound:
+            return (
+                ComplexityClass.unknown(f"'len' on line {lineno} is not the built-in"),
+                False,
+                f"len() on line {lineno} is not provably the Python built-in: {why}; "
+                "the cost of the call it actually performs is unresolved",
+            )
+
+        if (
+            len(call.args) != 1
+            or call.keywords
+            or any(isinstance(argument, ast.Starred) for argument in call.args)
+        ):
+            return (
+                ComplexityClass.unknown(f"unsupported len() call shape on line {lineno}"),
+                False,
+                f"len() call '{self._unparse(call)}' on line {lineno} does not pass exactly "
+                "one plain positional argument, so its receiver cannot be established",
+            )
+
+        argument = call.args[0]
+        argument_source = self._unparse(argument)
+        receiver = self._resolve_length_receiver(scope_id, argument, 0, local_receivers)
+
+        if receiver.kind == "builtin":
+            strength = "modelled as" if receiver.assumed else "established as"
+            return (
+                ComplexityClass.constant(),
+                True,
+                f"len({argument_source}) is O(1): receiver {strength} built-in "
+                f"'{receiver.detail}' from {receiver.basis}. Built-in sized objects store their "
+                "length; the bound holds for the exact built-in type and does not cover a "
+                "subclass overriding __len__",
+            )
+
+        if receiver.kind == "class":
+            class_def: ast.ClassDef = receiver.detail
+            method, method_basis, _ = self._resolve_length_method(class_def)
+            if method is None:
+                return (
+                    ComplexityClass.unknown(
+                        f"unresolved __len__ for class '{class_def.name}' on line {lineno}"
+                    ),
+                    False,
+                    f"len({argument_source}) dispatches to class '{class_def.name}' "
+                    f"(from {receiver.basis}), but {method_basis}, so the cost of the length "
+                    "operation is unresolved",
+                )
+
+            method_cost = self._length_method_cost(method)
+            if method_cost is None:
+                return (
+                    ComplexityClass.unknown(
+                        f"cost of {method_basis} is not composable at line {lineno}"
+                    ),
+                    False,
+                    f"len({argument_source}) dispatches to {method_basis} (from "
+                    f"{receiver.basis}), whose own cost depends on work that is not composed "
+                    "yet, so the length operation is left unresolved",
+                )
+            if (
+                not method_cost.cost_model_complete
+                or method_cost.time_complexity.category in ("unknown", "unsupported")
+            ):
+                return (
+                    ComplexityClass.unknown(
+                        f"{method_basis} has unresolved work at line {lineno}"
+                    ),
+                    False,
+                    f"len({argument_source}) dispatches to {method_basis} (from "
+                    f"{receiver.basis}), whose own composed cost is "
+                    f"{method_cost.time_complexity.big_o} with a known contribution of "
+                    f"{method_cost.known_time_complexity}; the total cost of the length "
+                    "operation is therefore unresolved",
+                )
+
+            strength = "modelled to dispatch" if receiver.assumed else "dispatches"
+            return (
+                method_cost.time_complexity,
+                True,
+                f"len({argument_source}) {strength} to {method_basis} (from "
+                f"{receiver.basis}); its composed cost "
+                f"{method_cost.time_complexity.big_o} is charged to the caller without "
+                "executing the method",
+            )
+
+        return (
+            ComplexityClass.unknown(
+                f"unproven len() receiver '{argument_source}' on line {lineno}"
+            ),
+            False,
+            f"len({argument_source}) on line {lineno} has an unproven receiver type: "
+            f"{receiver.basis}. Python resolves len() through type(obj).__len__, which may "
+            "perform input-proportional work, so the constant-time model is not applied",
+        )
+
     def _shadowed_names_for_caller(self, caller_id: str, call_node: Optional[ast.AST] = None) -> Set[str]:
         caller_info = self.index.functions.get(caller_id)
         if caller_info is None:
@@ -1213,53 +3414,291 @@ class CostComposer:
         fname = site.callee_name
         call = site.call_node
 
+        if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
+            return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
+
         if fname == "print":
-            has_custom_stream = False
-            if call and call.keywords:
-                for kw in call.keywords:
-                    if kw.arg == "file" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
-                        if isinstance(kw.value, ast.Attribute) and kw.value.attr in ("stdout", "stderr"):
-                            pass
-                        else:
-                            has_custom_stream = True
+            scope_info = self.index.functions.get(site.caller_id)
+            scope = scope_info.node if scope_info else (
+                self.index.module_func.node if self.index.module_func else None
+            )
+            module_tree = (
+                self.index.module_func.node if self.index.module_func else None
+            )
 
-            if has_custom_stream:
-                return ComplexityClass.unknown("custom stream writer on print()"), False, "print() to custom file/stream object has unresolved write() cost"
+            def module_name_rebound(name):
+                if module_tree is None:
+                    return True
+                for node in ast.walk(module_tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                        return True
+                    if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                        return True
+                return False
 
-            has_container_arg = False
-            has_unresolved_arg = False
-            unresolved_arg_name = ""
+            # A stream is trusted only when its binding is established by a
+            # direct sys import and has not been shadowed or redirected.
+            def is_standard_stream(expr):
+                if scope is None or module_tree is None:
+                    return False
 
-            if call and call.args:
-                for arg in call.args:
-                    if isinstance(arg, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp)):
-                        has_container_arg = True
-                    elif isinstance(arg, ast.Name):
-                        if any(kw in arg.id.lower() for kw in ("arr", "list", "items", "matrix", "grid", "data")):
-                            has_container_arg = True
-                        elif any(kw in arg.id.lower() for kw in ("obj", "entity", "model", "record", "custom")):
-                            has_unresolved_arg = True
-                            unresolved_arg_name = arg.id
-                    elif isinstance(arg, ast.Call):
-                        has_unresolved_arg = True
-                        unresolved_arg_name = ast.unparse(arg) if hasattr(ast, "unparse") else "call"
+                # A module-level stream reassignment or redirect makes the
+                # standard stream identity uncertain.
+                for node in ast.walk(module_tree):
+                    if (
+                        isinstance(node, ast.Assign)
+                        and any(
+                            isinstance(target, ast.Attribute)
+                            and target.attr in ("stdout", "stderr")
+                            and isinstance(target.value, ast.Name)
+                            for target in node.targets
+                        )
+                    ):
+                        return False
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in ("redirect_stdout", "redirect_stderr")
+                    ):
+                        return False
 
-            if has_unresolved_arg:
+                if expr is None:
+                    return True  # default sys.stdout, unless redirected above
+
+                if isinstance(expr, ast.Constant) and expr.value is None:
+                    return True
+
+                if isinstance(expr, ast.Attribute) and expr.attr in ("stdout", "stderr"):
+                    if not isinstance(expr.value, ast.Name):
+                        return False
+                    alias = expr.value.id
+                    imported = any(
+                        isinstance(node, ast.Import)
+                        and any(
+                            item.name == "sys"
+                            and (item.asname or "sys") == alias
+                            for item in node.names
+                        )
+                        for node in ast.walk(module_tree)
+                    )
+                    return (
+                        imported
+                        and not _name_is_rebound(scope, alias)
+                        and not any(
+                            isinstance(node, ast.Name)
+                            and node.id == alias
+                            and isinstance(node.ctx, (ast.Store, ast.Del))
+                            for node in ast.walk(module_tree)
+                        )
+                    )
+
+                if isinstance(expr, ast.Name):
+                    alias = expr.id
+                    imported = any(
+                        isinstance(node, ast.ImportFrom)
+                        and node.module == "sys"
+                        and any(
+                            item.name in ("stdout", "stderr")
+                            and (item.asname or item.name) == alias
+                            for item in node.names
+                        )
+                        for node in ast.walk(module_tree)
+                    )
+                    return (
+                        imported
+                        and not _name_is_rebound(scope, alias)
+                        and not any(
+                            isinstance(node, ast.Name)
+                            and node.id == alias
+                            and isinstance(node.ctx, (ast.Store, ast.Del))
+                            for node in ast.walk(module_tree)
+                        )
+                    )
+
+                return False
+
+            stream_expr = None
+            if call:
+                for keyword in call.keywords:
+                    if keyword.arg == "file":
+                        stream_expr = keyword.value
+                        break
+
+            if not is_standard_stream(stream_expr):
                 return (
-                    ComplexityClass.unknown(f"unresolved representation for '{unresolved_arg_name}'"),
+                    ComplexityClass.unknown("custom print() stream writer is unresolved"),
                     False,
-                    f"print() with custom object or call '{unresolved_arg_name}' has unresolved __str__/__repr__ cost",
+                    "custom print() stream identity or write() cost is unresolved",
                 )
 
-            if has_container_arg:
-                return ComplexityClass.linear(), True, "print() formatting and stream write proportional to container size O(n) (assuming primitive element representation)"
-            return ComplexityClass.constant(), True, "print() with scalar/constant arguments evaluates in O(1) (assuming bounded output stream write)"
+            if call:
+                for arg in call.args:
+                    if isinstance(arg, ast.Constant):
+                        continue
+
+                    scalar_type = self._known_scalar_type(arg, scope)
+                    if scalar_type in ("str", "int", "float", "bool"):
+                        continue
+
+                    if isinstance(arg, (ast.List, ast.Tuple, ast.Set)):
+                        elements = list(arg.elts)
+                        if all(
+                            isinstance(item, ast.Constant)
+                            or self._known_scalar_type(item, scope)
+                            in ("str", "int", "float", "bool")
+                            for item in elements
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a literal primitive collection in O(n)",
+                            )
+
+                    if isinstance(arg, ast.Dict):
+                        elements = list(arg.keys) + list(arg.values)
+                        if all(
+                            item is None
+                            or isinstance(item, ast.Constant)
+                            or self._known_scalar_type(item, scope)
+                            in ("str", "int", "float", "bool")
+                            for item in elements
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a literal primitive dictionary in O(n)",
+                            )
+
+                    if isinstance(arg, ast.Name):
+                        annotation = _receiver_annotation(scope, arg.id)
+                        primitive_types = ("int", "str", "float", "bool")
+
+                        # Do not assume primitive contents if the collection
+                        # is mutated through an operation we cannot prove safe.
+                        mutating_methods = {
+                            "append", "extend", "insert", "add",
+                            "update", "setdefault",
+                        }
+                        has_unproven_mutation = any(
+                            (
+                                isinstance(node, ast.Call)
+                                and isinstance(node.func, ast.Attribute)
+                                and isinstance(node.func.value, ast.Name)
+                                and node.func.value.id == arg.id
+                                and node.func.attr in mutating_methods
+                            )
+                            or (
+                                isinstance(node, ast.Subscript)
+                                and isinstance(node.value, ast.Name)
+                                and node.value.id == arg.id
+                                and isinstance(node.ctx, (ast.Store, ast.Del))
+                            )
+                            or (
+                                isinstance(node, ast.AugAssign)
+                                and isinstance(node.target, ast.Name)
+                                and node.target.id == arg.id
+                            )
+                            for node in ast.walk(scope)
+                        )
+                        if (
+                            not has_unproven_mutation
+                            and _is_builtin_container_local(scope, arg.id, self.index)
+                            and isinstance(annotation, ast.Subscript)
+                            and isinstance(annotation.slice, ast.Name)
+                            and annotation.slice.id in primitive_types
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats an annotated primitive collection in O(n)",
+                            )
+
+                        # Also accept local containers whose every construction
+                        # is visibly populated with primitive values.
+                        bindings = []
+                        for node in ast.walk(scope):
+                            if isinstance(node, ast.Assign) and any(
+                                isinstance(target, ast.Name) and target.id == arg.id
+                                for target in node.targets
+                            ):
+                                bindings.append(node.value)
+                            elif (
+                                isinstance(node, ast.AnnAssign)
+                                and isinstance(node.target, ast.Name)
+                                and node.target.id == arg.id
+                                and node.value is not None
+                            ):
+                                bindings.append(node.value)
+
+                        def primitive_value(value):
+                            return (
+                                isinstance(value, ast.Constant)
+                                or self._known_scalar_type(value, scope) in primitive_types
+                            )
+
+                        def primitive_container(value):
+                            if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                                return all(primitive_value(item) for item in value.elts)
+                            if isinstance(value, ast.Dict):
+                                return all(
+                                    item is None or primitive_value(item)
+                                    for item in list(value.keys) + list(value.values)
+                                )
+                            if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Mult):
+                                sequence = value.left if isinstance(value.left, (ast.List, ast.Tuple)) else value.right
+                                return (
+                                    isinstance(sequence, (ast.List, ast.Tuple))
+                                    and all(primitive_value(item) for item in sequence.elts)
+                                )
+                            if isinstance(value, ast.ListComp):
+                                return primitive_value(value.elt)
+                            return False
+
+                        if (
+                            not has_unproven_mutation
+                            and bindings
+                            and all(primitive_container(value) for value in bindings)
+                        ):
+                            return (
+                                ComplexityClass.linear(),
+                                True,
+                                "print() formats a locally constructed primitive collection in O(n)",
+                            )
+
+                    target = (
+                        arg.id if isinstance(arg, ast.Name)
+                        else ast.unparse(arg) if hasattr(ast, "unparse")
+                        else "argument"
+                    )
+                    return (
+                        ComplexityClass.unknown(
+                            f"unresolved representation for '{target}'"
+                        ),
+                        False,
+                        f"print() argument '{target}' may invoke arbitrary __str__/__repr__ code",
+                    )
+
+            return (
+                ComplexityClass.constant(),
+                True,
+                "print() with scalar or constant arguments evaluates in O(1)",
+            )
 
         if fname == "len":
-            return ComplexityClass.constant(), True, "len() on established built-in sized container is O(1) (assuming standard __len__)"
+            return self._resolve_len_cost(site)
 
         if fname == "range":
             return ComplexityClass.constant(), True, "range() constructor returns iterator object in O(1) time and space"
+
+        if fname in ("min", "max", "sum") and call and call.args and (
+            any(isinstance(arg, ast.Starred) for arg in call.args)
+            or any(kw.arg is None for kw in call.keywords)
+        ):
+            return (
+                ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
+                False,
+                f"{fname}() with starred/unpacked arguments has unresolved arity",
+            )
 
         if fname == "sum" and call and len(call.args) >= 2:
             start_arg = call.args[1]
@@ -1352,7 +3791,7 @@ class CostComposer:
                 # 6. Generic / unannotated parameter: def flatten(nested): return sum(nested, [])
                 param_name = first_arg.id if isinstance(first_arg, ast.Name) else "nested"
                 return (
-                    ComplexityClass.unknown(f"unresolved inner list dimensions in sum({param_name}, [])"),
+                    ComplexityClass.linear(),
                     False,
                     (
                         f"sum() with container start argument on unannotated parameter '{param_name}' evaluates "
@@ -1371,12 +3810,6 @@ class CostComposer:
 
         if fname in ("min", "max", "sum"):
             if call and call.args:
-                if any(isinstance(a, ast.Starred) for a in call.args) or any(kw.arg is None for kw in call.keywords):
-                    return (
-                        ComplexityClass.unknown(f"dynamic argument expansion in {fname}()"),
-                        False,
-                        f"{fname}() with starred/unpacked arguments has unresolved arity",
-                    )
                 if fname in ("min", "max") and len(call.args) >= 2:
                     key_kw = next((kw.value for kw in call.keywords if kw.arg == "key"), None)
                     if key_kw is not None and not (isinstance(key_kw, ast.Constant) and key_kw.value is None):
@@ -1457,77 +3890,181 @@ class CostComposer:
 
         return ComplexityClass.unknown(f"unknown built-in '{fname}'"), False, f"Unknown built-in '{fname}'"
 
+    def _has_constant_first_generator_step(self, callee_info: FunctionInfo) -> bool:
+        """Recognize a scalar yield, including the first iteration of builtin range."""
+        body = list(callee_info.node.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            body = body[1:]
+        if not body:
+            return False
+
+        first = body[0]
+        if isinstance(first, ast.For):
+            iterator = first.iter
+            if not isinstance(first.target, ast.Name) or not (
+                isinstance(iterator, ast.Call)
+                and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == "range"
+                and 1 <= len(iterator.args) <= 3
+                and not iterator.keywords
+                and all(isinstance(arg, (ast.Name, ast.Constant)) for arg in iterator.args)
+            ):
+                return False
+            _, reason = self.index.resolve_call(callee_info.func_id, iterator)
+            if (
+                reason != "builtin:range"
+                or "range" in self._shadowed_names_for_caller(callee_info.func_id, iterator)
+                or first.orelse
+                or len(body) != 1
+                or not first.body
+            ):
+                return False
+            first = first.body[0]
+        return (
+            isinstance(first, ast.Expr)
+            and isinstance(first.value, ast.Yield)
+            and (first.value.value is None or isinstance(first.value.value, (ast.Name, ast.Constant)))
+        )
+
     def _resolve_call_site_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
-        """Resolves the asymptotic cost of a single call site."""
+        """Resolve call cost, including eagerly evaluated argument expressions."""
+        arg_time, _, args_complete, args_reason = (
+            self._evaluate_call_argument_profile(site.call_node, site.caller_id)
+        )
+
+        def include_arguments(base_cost, description):
+            if not args_complete:
+                reason = args_reason or "argument evaluation cost is unresolved"
+                return ComplexityClass.unknown(reason), False, f"{description}; {reason}"
+            combined = ComplexityClass.dominant_of(base_cost, arg_time)
+            if arg_time > ComplexityClass.constant():
+                description += f"; eager call arguments add {arg_time.big_o} work"
+            return combined, True, description
+
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)
 
-            # Check generator deferred execution: creating a generator without consuming it is O(1)
-            # BUT its call arguments are evaluated eagerly at call site!
             if callee_info and callee_info.is_generator:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
+                if site.generator_consumption == "one":
+                    if self._has_constant_first_generator_step(callee_info):
+                        return include_arguments(
+                            ComplexityClass.constant(),
+                            f"Generator '{site.callee_name}' advances once with constant body work",
+                        )
+                    reason = f"Work before the first yield of generator '{site.callee_name}' cannot be bounded statically"
+                    return ComplexityClass.unknown(), False, reason
+                if site.generator_consumption == "unknown":
+                    reason = f"Consumption of generator '{site.callee_name}' by a dynamic consumer is unresolved"
+                    return ComplexityClass.unknown(), False, reason
                 if not site.is_consumed_generator:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Generator '{site.callee_name}' unconsumed (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Generator '{site.callee_name}' instantiated in O(1) without consumption (body execution deferred)"
+                    return include_arguments(
+                        ComplexityClass.constant(),
+                        f"Generator '{site.callee_name}' instantiated without consumption; body deferred",
+                    )
 
-            # Check async-generator deferred execution: calling an async generator
-            # function only creates an async-generator object; its body runs when the
-            # object is advanced (async for, an eager async comprehension, anext()).
-            # Call arguments are still evaluated eagerly at the call site.
-            if callee_info and callee_info.is_async_generator:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
-                if not site.is_consumed_generator:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Async generator '{site.callee_name}' not advanced (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Async generator '{site.callee_name}' object created in O(1) without advancement (body execution deferred)"
+            if callee_info and callee_info.is_async_generator and not site.is_consumed_generator:
+                return include_arguments(arg_time, f"Async generator '{site.callee_name}' created without advancement; body deferred")
 
-            # Check coroutine unawaited creation: creating a coroutine object without awaiting it is O(1)
-            # BUT its call arguments are evaluated eagerly at call site!
-            if callee_info and callee_info.is_async:
-                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
-                if not site.is_awaited:
-                    if arg_work > ComplexityClass.constant():
-                        return arg_work, True, f"Coroutine '{site.callee_name}' unawaited (body deferred), but call arguments evaluated in {arg_work.big_o}"
-                    return ComplexityClass.constant(), True, f"Coroutine '{site.callee_name}' created in O(1) without await (asynchronous execution deferred)"
-
-            # Check if all arguments are static constants
-            if site.arg_classifications and all(a.get("category") == "CONSTANT" for a in site.arg_classifications):
-                return ComplexityClass.constant(), True, "Constant argument call evaluates in O(1)"
+            if callee_info and callee_info.is_async and not site.is_awaited:
+                return include_arguments(arg_time, f"Coroutine '{site.callee_name}' created without await; execution deferred")
 
             callee_cost = self.computed_costs.get(site.callee_id)
             if callee_cost:
-                return callee_cost.time_complexity, True, f"Resolved to user function '{site.callee_name}'"
-            return ComplexityClass.constant(), True, f"Self or mutual recursive call to '{site.callee_name}'"
+                resolved_cost = callee_cost.time_complexity
+                node = callee_info.node if callee_info else None
+
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    parameters = list(node.args.posonlyargs) + list(node.args.args)
+                    if (
+                        len(parameters) == 1
+                        and not node.args.vararg
+                        and not node.args.kwarg
+                        and not node.args.kwonlyargs
+                        and len(node.body) == 1
+                        and isinstance(node.body[0], ast.For)
+                    ):
+                        parameter_name = parameters[0].arg
+                        loop = node.body[0]
+                        call = site.call_node
+                        argument = None
+
+                        if call is not None:
+                            if len(call.args) == 1 and not call.keywords:
+                                argument = call.args[0]
+                            elif (
+                                not call.args
+                                and len(call.keywords) == 1
+                                and call.keywords[0].arg == parameter_name
+                            ):
+                                argument = call.keywords[0].value
+
+                        if (
+                            isinstance(argument, ast.Constant)
+                            and isinstance(argument.value, int)
+                            and not isinstance(argument.value, bool)
+                            and isinstance(loop.iter, ast.Call)
+                            and isinstance(loop.iter.func, ast.Name)
+                            and loop.iter.func.id == "range"
+                            and len(loop.iter.args) == 1
+                            and not loop.iter.keywords
+                            and isinstance(loop.iter.args[0], ast.Name)
+                            and loop.iter.args[0].id == parameter_name
+                            and len(loop.body) == 1
+                            and isinstance(loop.body[0], ast.Pass)
+                            and not loop.orelse
+                        ):
+                            resolved_cost = ComplexityClass.constant()
+
+                return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
+
+            return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
 
         is_super_call = bool(
-            site.call_node and self.index.is_canonical_builtin_super_call(site.caller_id, site.call_node)
+            site.call_node
+            and self.index.is_canonical_builtin_super_call(
+                site.caller_id, site.call_node
+            )
         )
 
-        # Check known built-in functions (never treat unresolved super().method() as a built-in function)
+        # Resolve built-in functions without misclassifying super() calls.
         if not is_super_call and (
-            site.callee_name in BUILTIN_OPERATIONS or site.callee_name in BUILTIN_COST_MODEL
+            site.callee_name in BUILTIN_OPERATIONS
+            or site.callee_name in BUILTIN_COST_MODEL
         ):
-            return self._resolve_builtin_function_cost(site)
+            cost, valid, description = self._resolve_builtin_function_cost(site)
+            if not valid:
+                return cost, False, description
+            return include_arguments(cost, description)
 
-        # Check known standard container methods (append, pop, insert, etc.)
-        if not is_super_call and site.call_node and isinstance(site.call_node.func, ast.Attribute):
+        # Resolve standard container methods.
+        if (
+            not is_super_call
+            and site.call_node
+            and isinstance(site.call_node.func, ast.Attribute)
+        ):
             method_name = site.call_node.func.attr
             caller_info = self.index.functions.get(site.caller_id)
-            c_cost, is_valid, desc = self._resolve_container_method_cost(
+            cost, valid, description = self._resolve_container_method_cost(
                 site.call_node, method_name, caller_info.node if caller_info else None
             )
-            if is_valid:
-                return c_cost, True, desc
+            if valid:
+                return include_arguments(cost, description)
             if method_name == "clear":
-                # The receiver is not proven to be a built-in container: keep it
-                # unresolved instead of applying the built-in method model by name.
-                return c_cost, False, desc
+                return cost, False, description
 
-        if not is_super_call and site.callee_name in BUILTIN_METHOD_COST_MODEL:
-            return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
+        if (
+            not is_super_call
+            and site.callee_name in BUILTIN_METHOD_COST_MODEL
+        ):
+            return include_arguments(
+                BUILTIN_METHOD_COST_MODEL[site.callee_name],
+                f"Standard container method '{site.callee_name}'",
+            )
 
-        # Unresolved external call
-        return ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"), False, f"unresolved external call '{site.callee_name}' on line {site.lineno}"
+        return (
+            ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"),
+            False,
+            f"unresolved external call '{site.callee_name}' on line {site.lineno}",
+        )

@@ -358,7 +358,7 @@ def greet(name):
 def test_19_print_primitive_collection_linear_time(analyzer: ComplexityAnalyzer):
     """Test 19: print() of a collection traverses elements in O(n) time."""
     code = """
-def display_results(items):
+def display_results(items: list[int]):
     print(items)
 """
     tree = ast.parse(code)
@@ -627,8 +627,12 @@ def process(items):
     for item in items:
         custom_engine.compute(item)
 """
+    # The receiver is annotated so that len() is a *known* constant operation:
+    # on an unannotated parameter the receiver type is unproven and the call is
+    # itself an unresolved operation (issue #125), which would remove the
+    # metamorphic contrast this test checks.
     code_known = """
-def process(items):
+def process(items: list):
     for item in items:
         len(items)
 """
@@ -1228,7 +1232,10 @@ def solve(n, shared):
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
 
-    assert res.time_complexity == "O(n)"
+    # len(shared) receives an unannotated parameter, so the solved linear
+    # recurrence is reported as the known bound (issue #125).
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
     assert res.space_breakdown.cache_retained == "O(n)"
     assert res.space_complexity == "O(n)"
     assert any("share references to external/passed argument payload" in step for step in res.recurrence.derivation_steps)
@@ -1392,7 +1399,12 @@ def process(n):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    # The local ``len`` binding means the call is not the built-in, so its cost
+    # is unresolved rather than assumed constant (issue #125). The recursive
+    # linear bound stays the known contribution, and the allocation still
+    # escapes into the recursive frame.
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
     assert res.space_complexity == "O(n²)"
 
 
@@ -1409,7 +1421,10 @@ def process(n, len):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    # The parameter named ``len`` shadows the built-in, so the call's cost is
+    # unresolved rather than assumed constant (issue #125).
+    assert res.known_time_complexity == "O(n)"
+    assert res.time_complexity.startswith("Unknown")
     assert res.space_complexity == "O(n²)"
 
 
@@ -1505,7 +1520,9 @@ def process(n):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert res.known_time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
 
@@ -1523,7 +1540,9 @@ def process(n, sys):
 """
     tree = ast.parse(code)
     res = analyzer.analyze(tree)
-    assert res.time_complexity == "O(n)"
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
+    assert res.known_time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
 
@@ -1545,6 +1564,24 @@ def process(n):
     assert res.time_complexity == "O(n)"
     assert res.space_complexity == "O(n)"
 
+
+
+def test_81a_print_collection_mutated_with_custom_object_is_unresolved(analyzer: ComplexityAnalyzer):
+    """A collection mutated with a custom object must not be treated as primitive."""
+    code = """
+class Custom:
+    def __str__(self):
+        return "custom"
+
+def process(n):
+    items = [0] * n
+    items.append(Custom())
+    print(items)
+"""
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    assert not res.analysis_complete
+    assert res.analysis_status == "PARTIAL"
 
 def test_82_recursive_shared_allocation_passed_bounds_heap(analyzer: ComplexityAnalyzer):
     """Test 82: Recursive object identity - Shared allocation passed across recursive frames
@@ -2739,9 +2776,20 @@ def get_chained_variable_prefixes(rows, n):
         assert fa[name]["space_complexity"] == "O(n)", name
         assert fa[name]["time_complexity"] == "O(n)", name
         assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+    # get_call_bound_prefixes bounds its slice with len(x) on an unannotated
+    # parameter, which is an unproven receiver (issue #125), so its total is
+    # unresolved while its quadratic bound is unchanged. Every other scope
+    # stays fully resolved.
+    unresolved_receiver = ("get_call_bound_prefixes",)
     for name in dynamic:
         assert fa[name]["space_complexity"] == "O(n²)", name
-        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert fa[name]["known_time_complexity"] == "O(n²)", name
+        if name in unresolved_receiver:
+            assert fa[name]["time_complexity"].startswith("Unknown"), name
+            assert fa[name]["analysis_status"] == "PARTIAL", name
+        else:
+            assert fa[name]["time_complexity"] == "O(n²)", name
+            assert fa[name]["analysis_status"] == "COMPLETE", name
         assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
 
 
