@@ -274,10 +274,11 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     cfg = _make_alembic_config()
     script = ScriptDirectory.from_config(cfg)
     head_rev = script.get_current_head()
-    # The authentication migration (5f3c9a1d7e42) is the single head and follows
-    # this provenance revision directly: d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42.
-    assert head_rev == "5f3c9a1d7e42"
-    assert script.get_revision(head_rev).down_revision == "baf001584dee"
+    # The complete migration chain adds the analysis snapshot after authentication.
+    # Chain: d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42 -> e210a6b9c4d1.
+    assert head_rev == "e210a6b9c4d1"
+    assert script.get_revision(head_rev).down_revision == "5f3c9a1d7e42"
+    assert script.get_revision("5f3c9a1d7e42").down_revision == "baf001584dee"
 
     # 1. Upgrade to pre-provenance revision d8912ef54321
     command.upgrade(cfg, "d8912ef54321")
@@ -308,8 +309,8 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     finally:
         pre_engine.dispose()
 
-    # 3. Upgrade to head (5f3c9a1d7e42, provenance included)
-    command.upgrade(cfg, "head")
+    # 3. Upgrade through the authentication migration (provenance included).
+    command.upgrade(cfg, "5f3c9a1d7e42")
 
     post_engine = create_engine(db_url)
     try:
@@ -395,7 +396,7 @@ def test_postgresql_alembic_sql_generation_and_ci_head_alignment(monkeypatch, ca
 
     # Keep PostgreSQL CI verification aligned with Alembic head
     ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
-    assert 'expected_head_revision = "5f3c9a1d7e42"' in ci_text
+    assert 'expected_head_revision = "e210a6b9c4d1"' in ci_text
     assert 'assert revision == expected_head_revision' in ci_text
     assert '"provenance"' in ci_text
 

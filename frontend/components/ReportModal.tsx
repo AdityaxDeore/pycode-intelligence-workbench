@@ -11,6 +11,7 @@ interface ReportModalProps {
   result: AnalyzeResponse;
   code: string;
   generatedAt: string;
+  fieldPresence: string[];
 }
 
 export const ReportModal: React.FC<ReportModalProps> = ({
@@ -19,6 +20,7 @@ export const ReportModal: React.FC<ReportModalProps> = ({
   result,
   code,
   generatedAt,
+  fieldPresence,
 }) => {
   const [copied, setCopied] = useState(false);
 
@@ -86,6 +88,7 @@ ${code}
       source: code,
       analysis: result,
       generatedAt,
+      fieldPresence,
     });
     const blob = new Blob([json], { type: "application/json" });
     const url = URL.createObjectURL(blob);

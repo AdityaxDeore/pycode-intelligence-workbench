@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 from sqlalchemy.orm import Session
 
@@ -88,6 +89,46 @@ class AnalysisService:
                 "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
             }
 
+            # Persist the exact analysis/source pair used by this report.
+            # AnalyzeResponse is the explicit allowlist; server configuration
+            # and persistence warning text are not part of the exported snapshot.
+            generated_at = datetime.now(timezone.utc).isoformat()
+            response.submission_id = submission.id
+            response.persistence_status = "saved"
+
+            # Large/core fields already have dedicated database columns.
+            # Keep them out of the JSON envelope to avoid storing the same
+            # potentially large graph and evidence payload twice.
+            analysis_fields_in_columns = {
+                "time_complexity",
+                "space_complexity",
+                "confidence",
+                "complexity_reasoning",
+                "statistics",
+                "structure",
+                "graph",
+                "detected_patterns",
+                "optimization_suggestions",
+                "provenance",
+            }
+
+            analysis_snapshot = {
+                "schema_version": "1.0.0",
+                "generated_at": generated_at,
+                "source": {
+                    "included": True,
+                    "code": request.code,
+                },
+                "analysis": response.model_dump(
+                    mode="json",
+                    exclude=analysis_fields_in_columns | {"persistence_warning"},
+                ),
+                "analysis_fields_in_columns": sorted(analysis_fields_in_columns),
+                "field_presence": sorted(
+                    response.model_fields_set - {"persistence_warning"}
+                ),
+            }
+
             result_record = AnalysisResult(
                 submission_id=submission.id,
                 time_complexity=response.time_complexity,
@@ -100,6 +141,7 @@ class AnalysisService:
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
                 comparison_snapshot=comparison_snapshot,
+                analysis_snapshot=analysis_snapshot,
                 provenance=response.provenance.model_dump(),
             )
             db.add(result_record)

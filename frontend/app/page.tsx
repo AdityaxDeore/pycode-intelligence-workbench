@@ -41,6 +41,7 @@ export default function Home() {
     result: AnalyzeResponse;
     code: string;
     generatedAt: string;
+    fieldPresence: string[];
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
@@ -92,6 +93,11 @@ export default function Home() {
         result: res,
         code,
         generatedAt: new Date().toISOString(),
+        fieldPresence: Object.keys(res).filter(
+          (key) =>
+            (res as unknown as Record<string, unknown>)[key] !== undefined &&
+            key !== "persistence_warning"
+        ),
       });
       if (!res.success && res.error) {
         setErrorMessage(
@@ -123,32 +129,62 @@ export default function Home() {
       setIsLoading(true);
       const detail = await getHistoryDetail(submissionId);
       setCode(detail.code);
-      // Construct analyze response from history detail
-      const restoredResult: AnalyzeResponse = {
-        success: true,
-        time_complexity: detail.time_complexity,
-        space_complexity: detail.space_complexity,
-        confidence: detail.confidence as AnalyzeResponse["confidence"],
-        complexity_reasoning: detail.complexity_reasoning,
-        statistics: detail.statistics,
-        structure: detail.structure,
-        graph: detail.graph_data,
-        detected_patterns: detail.detected_patterns,
-        optimization_suggestions: detail.optimization_suggestions,
-        functions: [],
-        loops: [],
-        recursion: {},
-        analysis_scope: "legacy_unknown",
-        analysis_complete: null,
-        analysis_status: "LEGACY_RECORD",
-        submission_id: detail.submission_id,
-        provenance: detail.provenance ?? null,
-      };
+      // Prefer the original persisted snapshot when available.
+      const persisted = detail.analysis_snapshot;
+
+      const restoredResult: AnalyzeResponse = persisted?.analysis &&
+        typeof persisted.analysis === "object"
+          ? (persisted.analysis as unknown as AnalyzeResponse)
+          : {
+              success: true,
+              time_complexity: detail.time_complexity,
+              space_complexity: detail.space_complexity,
+              confidence: detail.confidence as AnalyzeResponse["confidence"],
+              complexity_reasoning: detail.complexity_reasoning,
+              statistics: detail.statistics,
+              structure: detail.structure,
+              graph: detail.graph_data,
+              detected_patterns: detail.detected_patterns,
+              optimization_suggestions: detail.optimization_suggestions,
+              functions: [],
+              loops: [],
+              recursion: {},
+              analysis_scope: "legacy_unknown",
+              analysis_complete: null,
+              analysis_status: "LEGACY_RECORD",
+              submission_id: detail.submission_id,
+              provenance: detail.provenance ?? null,
+            };
+
+      const restoredCode =
+        persisted?.source?.included === true &&
+        typeof persisted.source.code === "string"
+          ? persisted.source.code
+          : detail.code;
+
+      const restoredFieldPresence = Array.isArray(persisted?.field_presence)
+        ? persisted.field_presence
+        : [
+            "time_complexity",
+            "space_complexity",
+            "confidence",
+            "complexity_reasoning",
+            "statistics",
+            "structure",
+            "graph",
+            "detected_patterns",
+            "optimization_suggestions",
+            "submission_id",
+            ...(detail.provenance !== undefined ? ["provenance"] : []),
+          ];
+
+      setCode(restoredCode);
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
         result: restoredResult,
-        code: detail.code,
-        generatedAt: detail.created_at,
+        code: restoredCode,
+        generatedAt: persisted?.generated_at || detail.created_at,
+        fieldPresence: restoredFieldPresence,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Unknown error";
@@ -427,6 +463,7 @@ export default function Home() {
           result={analysisSnapshot.result}
           code={analysisSnapshot.code}
           generatedAt={analysisSnapshot.generatedAt}
+          fieldPresence={analysisSnapshot.fieldPresence}
         />
       )}
     </div>

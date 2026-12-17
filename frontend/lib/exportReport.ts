@@ -149,6 +149,7 @@ export interface AnalysisSnapshot {
   report_version: string;
   generated_at: string;
   source: string;
+  field_presence: string[];
   analysis: SnapshotAnalysis;
 }
 
@@ -156,6 +157,7 @@ export interface SerializeSnapshotInput {
   source: string;
   analysis: AnalyzeResponse;
   generatedAt: string;
+  fieldPresence?: string[];
 }
 
 function normalizeRecurrence(value: RecurrenceInfo | null | undefined): SnapshotRecurrence | null {
@@ -389,6 +391,11 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
     report_version: REPORT_VERSION,
     generated_at: input.generatedAt,
     source: input.source,
+    field_presence: [...new Set(
+      (input.fieldPresence ?? Object.keys(analysis).filter(
+        (key) => analysis[key as keyof AnalyzeResponse] !== undefined
+      )).filter((key) => key !== "persistence_warning")
+    )].sort(),
     analysis: {
       success: analysis.success ?? null,
       time_complexity: analysis.time_complexity ?? null,
@@ -425,7 +432,7 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
       error: normalizeSyntaxError(analysis.error),
       submission_id: analysis.submission_id ?? null,
       persistence_status: analysis.persistence_status ?? null,
-      persistence_warning: analysis.persistence_warning ?? null,
+      persistence_warning: null,
       scope_metrics: normalizeScopeMetrics(analysis.scope_metrics),
       project_metrics: normalizeProjectMetrics(analysis.project_metrics),
     },

@@ -387,6 +387,16 @@ export interface HistoryItem {
  */
 export type HistoryDeleteOutcome = "deleted" | "not_found";
 
+export interface PersistedAnalysisSnapshot {
+  schema_version: string;
+  generated_at: string;
+  source: {
+    included: boolean;
+    code?: string;
+  } | null;
+  analysis: Record<string, unknown>;
+  field_presence: string[];
+}
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;
@@ -397,6 +407,7 @@ export interface HistoryDetail extends HistoryItem {
   optimization_suggestions: string[];
   comparison_snapshot?: Record<string, unknown> | null;
   provenance?: AnalysisProvenance | null;
+  analysis_snapshot?: PersistedAnalysisSnapshot | null;
 }
 
 export interface MetricDiff<T = unknown> {

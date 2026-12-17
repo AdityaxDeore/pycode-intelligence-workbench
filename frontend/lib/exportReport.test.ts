@@ -503,3 +503,84 @@ test("serializeScopeMetricsCsv: missing or empty scope_metrics emits header-only
   delete (analysis as unknown as Record<string, unknown>).scope_metrics;
   assert.equal(serializeScopeMetricsCsv(analysis), `${SCOPE_METRICS_CSV_HEADERS.join(",")}\n`);
 });
+
+
+import type { AnalysisSnapshot } from "./exportReport.ts";
+
+test("field_presence distinguishes absent fields from explicitly empty values", () => {
+  const analysis = completeAnalysis();
+  analysis.unresolved_costs = [];
+  delete (analysis as unknown as Record<string, unknown>).project_metrics;
+
+  const { parsed } = parseSnapshot(analysis);
+  const presence = parsed.field_presence as string[];
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.ok(presence.includes("unresolved_costs"));
+  assert.ok(!presence.includes("project_metrics"));
+  assert.ok(!presence.includes("persistence_warning"));
+
+  // The normalized payload remains backward-compatible.
+  assert.deepEqual(out.unresolved_costs, []);
+  assert.equal(out.project_metrics, null);
+});
+
+test("field_presence is sorted, unique, and excludes persistence warnings", () => {
+  const analysis = completeAnalysis();
+  const text = serializeAnalysisSnapshot({
+    source: SOURCE,
+    analysis,
+    generatedAt: GENERATED_AT,
+    fieldPresence: [
+      "statistics",
+      "time_complexity",
+      "statistics",
+      "persistence_warning",
+    ],
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+
+  assert.deepEqual(parsed.field_presence, [
+    "statistics",
+    "time_complexity",
+  ]);
+});
+
+test("versioned export supports typed JSON parse and round-trip", () => {
+  const analysis = completeAnalysis();
+  const text = serializeAnalysisSnapshot({
+    source: SOURCE,
+    analysis,
+    generatedAt: GENERATED_AT,
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+  const roundTrip = JSON.parse(
+    JSON.stringify(parsed),
+  ) as AnalysisSnapshot;
+
+  assert.equal(roundTrip.report_version, REPORT_VERSION);
+  assert.equal(roundTrip.generated_at, GENERATED_AT);
+  assert.equal(roundTrip.source, SOURCE);
+  assert.equal(roundTrip.analysis.time_complexity, "O(2^n)");
+  assert.deepEqual(roundTrip.field_presence, parsed.field_presence);
+  assert.deepEqual(roundTrip, parsed);
+});
+
+test("persistence warnings are never included in exported analysis values", () => {
+  const analysis = completeAnalysis();
+  analysis.persistence_warning = "Internal database connection details";
+
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.persistence_warning, null);
+  assert.ok(
+    !(parsed.field_presence as string[]).includes("persistence_warning"),
+  );
+  assert.equal(
+    JSON.stringify(parsed).includes("Internal database connection details"),
+    false,
+  );
+});

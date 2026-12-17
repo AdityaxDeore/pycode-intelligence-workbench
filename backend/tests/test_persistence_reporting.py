@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -58,6 +59,33 @@ def test_service_persistence_success(db_session: Session):
     assert saved_result.time_complexity == res.time_complexity
     assert saved_result.space_complexity == res.space_complexity
     assert saved_result.confidence == res.confidence
+
+    snapshot = saved_result.analysis_snapshot
+    assert isinstance(snapshot, dict)
+    assert snapshot["schema_version"] == "1.0.0"
+
+    generated_at = datetime.fromisoformat(snapshot["generated_at"])
+    assert generated_at.tzinfo is not None
+
+    assert snapshot["source"] == {
+        "included": True,
+        "code": SAMPLE_CODE,
+    }
+
+    assert isinstance(snapshot["analysis"], dict)
+    assert "persistence_warning" not in snapshot["analysis"]
+
+    for field in (
+        "time_complexity",
+        "space_complexity",
+        "confidence",
+        "statistics",
+        "structure",
+        "graph",
+    ):
+        assert field not in snapshot["analysis"]
+        assert field in snapshot["analysis_fields_in_columns"]
+        assert field in snapshot["field_presence"]
 
 
 def test_service_flush_failure_rolls_back_and_reports_warning(db_session: Session, caplog):
@@ -160,3 +188,28 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
     assert detail["submission_id"] == submission_id
     assert detail["title"] == "API Saved Snippet"
     assert detail["code"] == SAMPLE_CODE
+
+    snapshot = detail["analysis_snapshot"]
+    assert isinstance(snapshot, dict)
+    assert snapshot["schema_version"] == "1.0.0"
+    assert snapshot["source"] == {
+        "included": True,
+        "code": SAMPLE_CODE,
+    }
+
+    generated_at = datetime.fromisoformat(snapshot["generated_at"])
+    assert generated_at.tzinfo is not None
+
+    restored = snapshot["analysis"]
+    assert isinstance(restored, dict)
+
+    assert restored["time_complexity"] == detail["time_complexity"]
+    assert restored["space_complexity"] == detail["space_complexity"]
+    assert restored["confidence"] == detail["confidence"]
+    assert restored["statistics"] == detail["statistics"]
+    assert restored["structure"] == detail["structure"]
+    assert restored["graph"] == detail["graph_data"]
+    assert "persistence_warning" not in restored
+
+    assert isinstance(snapshot["field_presence"], list)
+    assert "time_complexity" in snapshot["field_presence"]
