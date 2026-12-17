@@ -1,4 +1,5 @@
 import ast
+import weakref
 from functools import partial
 from typing import Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
@@ -95,6 +96,13 @@ class OperationReport:
         self.has_list_copy: bool = False
         self.has_slice_in_loop: bool = False
         self.has_copy_in_loop: bool = False
+        # Slice expressions whose receiver is not established as a built-in
+        # list/str/tuple/bytes (issue #181). Their cost is not modelled as
+        # the built-in O(k) copy: cost composition reports each one through
+        # the unresolved-cost convention instead, so the scope is PARTIAL
+        # and the loop multiplier composes only the proven per-iteration
+        # work.
+        self.unresolved_slices: List[Dict[str, Any]] = []
         self.detected_allocations: List[Dict[str, Any]] = []
         self.space_complexity_from_allocations: str = "O(1)"
         self.space_reasoning: List[str] = []
@@ -107,11 +115,48 @@ class OperationReport:
         self.repeated_callbacks: List[Dict[str, Any]] = []
 
 
+# Built-in sequence types whose slicing is the modelled O(k) copy. A slice
+# receiver must be established as exactly one of these before that cost is
+# assigned (issue #181); any other receiver may dispatch to a user-defined
+# ``__getitem__`` whose cost this inventory does not establish.
+BUILTIN_SLICE_RECEIVER_TYPES = frozenset({"list", "str", "tuple", "bytes"})
+
+
+def _declared_class_name(annotation: Optional[ast.AST]) -> Optional[str]:
+    """Custom class name declared by an annotation, or None.
+
+    Handles ``View``, ``Annotated[View, ...]`` and the quoted forms.
+    Subscripted generics other than ``Annotated`` and attribute paths
+    (``module.View``) are not resolved here and stay unproven.
+    """
+    if annotation is None:
+        return None
+    if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+        declared = annotation.value.strip().strip("'\"").split("[", 1)[0].strip()
+        return declared if declared.isidentifier() else None
+    if isinstance(annotation, ast.Name):
+        return annotation.id
+    if (
+        isinstance(annotation, ast.Subscript)
+        and isinstance(annotation.value, ast.Name)
+        and annotation.value.id == "Annotated"
+        and isinstance(annotation.slice, ast.Tuple)
+        and annotation.slice.elts
+    ):
+        return _declared_class_name(annotation.slice.elts[0])
+    return None
+
+
 class LocalTypeInference:
     """Conservative, scope-aware local type inference for operation diagnostics."""
 
     @staticmethod
-    def infer_expr_type(node: Optional[ast.AST], env: Dict[str, str]) -> str:
+    def infer_expr_type(
+        node: Optional[ast.AST],
+        env: Dict[str, str],
+        shadowed_names: Optional[Set[str]] = None,
+    ) -> str:
+        shadowed = shadowed_names or set()
         if node is None:
             return "unknown"
         if isinstance(node, ast.Constant):
@@ -124,6 +169,8 @@ class LocalTypeInference:
                 return "float"
             if isinstance(node.value, str):
                 return "str"
+            if isinstance(node.value, bytes):
+                return "bytes"
             return "unknown"
         if isinstance(node, ast.JoinedStr):
             return "str"
@@ -138,6 +185,11 @@ class LocalTypeInference:
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fname = node.func.id
+                # A rebound constructor name no longer proves a built-in
+                # result type: ``list = make_custom`` then ``list(data)``
+                # may build any object.
+                if fname in shadowed:
+                    return "unknown"
                 if fname in ("str", "repr", "chr", "format"):
                     return "str"
                 if fname in ("int", "len", "ord"):
@@ -146,25 +198,50 @@ class LocalTypeInference:
                     return "float"
                 if fname in ("bool",):
                     return "bool"
-                if fname in ("list",):
+                if fname in ("list", "sorted"):
                     return "list"
+                if fname in ("tuple",):
+                    return "tuple"
+                if fname in ("bytes",):
+                    return "bytes"
                 if fname in ("dict",):
                     return "dict"
                 if fname in ("set",):
                     return "set"
             return "unknown"
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+            # Slicing a proven built-in sequence returns the same built-in
+            # type, so ``items[:]`` can itself be sliced as a built-in.
+            receiver_type = LocalTypeInference.infer_expr_type(node.value, env, shadowed)
+            return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else "unknown"
+        if isinstance(node, ast.IfExp):
+            body_type = LocalTypeInference.infer_expr_type(node.body, env, shadowed)
+            else_type = LocalTypeInference.infer_expr_type(node.orelse, env, shadowed)
+            return body_type if body_type == else_type else "unknown"
         if isinstance(node, ast.Name):
             return env.get(node.id, "unknown")
         if isinstance(node, ast.BinOp):
-            left_t = LocalTypeInference.infer_expr_type(node.left, env)
-            right_t = LocalTypeInference.infer_expr_type(node.right, env)
+            left_t = LocalTypeInference.infer_expr_type(node.left, env, shadowed)
+            right_t = LocalTypeInference.infer_expr_type(node.right, env, shadowed)
             if isinstance(node.op, ast.Add):
                 if left_t == "str" or right_t == "str":
                     return "str"
+                if left_t == right_t and left_t in BUILTIN_SLICE_RECEIVER_TYPES:
+                    return left_t
                 if left_t == "int" and right_t == "int":
                     return "int"
                 if left_t in ("int", "float") and right_t in ("int", "float"):
                     return "float"
+            if isinstance(node.op, ast.Mult):
+                # Sequence repetition keeps the built-in sequence type:
+                # ``[0] * n`` is a list however large ``n`` is. An
+                # unproven multiplier is assumed to be the integer count
+                # the repetition idiom requires, matching how the
+                # allocation analysis already reads ``[0] * n``.
+                if left_t in BUILTIN_SLICE_RECEIVER_TYPES and right_t in ("int", "unknown"):
+                    return left_t
+                if right_t in BUILTIN_SLICE_RECEIVER_TYPES and left_t in ("int", "unknown"):
+                    return right_t
             return "unknown"
         if isinstance(node, ast.UnaryOp):
             sub_t = LocalTypeInference.infer_expr_type(node.operand, env)
@@ -178,11 +255,22 @@ class LocalTypeInference:
     def infer_annotation_type(ann: Optional[ast.AST]) -> str:
         if ann is None:
             return "unknown"
+        if isinstance(ann, ast.Constant) and isinstance(ann.value, str):
+            # A quoted annotation (``items: "list[int]"``) carries the same
+            # declared-type evidence as the unquoted form.
+            declared = ann.value.strip().strip("'\"").split("[", 1)[0].strip()
+            if declared in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes"):
+                return declared
+            if declared in ("List", "Dict", "Set", "Tuple"):
+                return declared.lower()
+            return "unknown"
         if isinstance(ann, ast.Name):
-            if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple"):
+            if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes"):
                 return ann.id
         elif isinstance(ann, ast.Subscript):
             if isinstance(ann.value, ast.Name):
+                if ann.value.id == "Annotated" and isinstance(ann.slice, ast.Tuple) and ann.slice.elts:
+                    return LocalTypeInference.infer_annotation_type(ann.slice.elts[0])
                 if ann.value.id in ("List", "list"):
                     return "list"
                 if ann.value.id in ("Dict", "dict"):
@@ -883,23 +971,65 @@ class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
     def __init__(self):
-        self._module_shadow_cache: Dict[int, Set[str]] = {}
-        self._scope_shadow_cache: Dict[int, Set[str]] = {}
-        self._module_enclosing_cache: Dict[int, Dict[int, List[ast.AST]]] = {}
-        self._comp_shadow_cache: Dict[int, Dict[int, Set[str]]] = {}
+        # Caches are keyed by id(owner) but store only a weakref to the
+        # owner, verify identity on lookup, and evict the entry when the
+        # owner dies. Identity verification matters because a freed tree's
+        # id can be reused by an unrelated tree in a later analysis on the
+        # same analyzer, and a bare id hit would then return the previous
+        # tree's shadows. Weak ownership plus eviction matters because the
+        # analyzer outlives individual analyses (ComplexityAnalyzer retains
+        # its OperationAnalyzer across requests): strong owner references
+        # would retain every analyzed AST for the life of the server.
+        self._module_shadow_cache: Dict[int, Tuple[Any, Set[str]]] = {}
+        self._scope_shadow_cache: Dict[int, Tuple[Any, Set[str]]] = {}
+        # Enclosing-scope values are weakrefs to ancestor nodes for the
+        # same reason: storing the ancestor nodes themselves would retain
+        # the analyzed tree even with a weak owner reference.
+        self._module_enclosing_cache: Dict[int, Tuple[Any, Dict[int, List[Any]]]] = {}
+        self._comp_shadow_cache: Dict[int, Tuple[Any, Dict[int, Set[str]]]] = {}
+
+    @staticmethod
+    def _cache_get(cache: Dict[int, Tuple[Any, Any]], owner: Any) -> Optional[Any]:
+        entry = cache.get(id(owner))
+        if entry is not None and entry[0]() is owner:
+            return entry[1]
+        return None
+
+    @staticmethod
+    def _cache_put(cache: Dict[int, Tuple[Any, Any]], owner: Any, value: Any) -> Any:
+        key = id(owner)
+
+        def _evict(ref: Any, _cache: Dict[int, Tuple[Any, Any]] = cache, _key: int = key) -> None:
+            entry = _cache.get(_key)
+            if entry is not None and entry[0] is ref:
+                _cache.pop(_key, None)
+
+        try:
+            ref = weakref.ref(owner, _evict)
+        except TypeError:
+            # Owners that cannot be weak-referenced (e.g. a bare statement
+            # list when no tree is supplied) are not cached at all rather
+            # than retained strongly.
+            cache.pop(key, None)
+            return value
+        cache[key] = (ref, value)
+        return value
 
     def _get_enclosing_scopes(self, module_tree: ast.Module) -> Dict[int, List[ast.AST]]:
         """Map each function/lambda node id to its enclosing function/lambda ancestors."""
-        module_key = id(module_tree)
-        if module_key in self._module_enclosing_cache:
-            return self._module_enclosing_cache[module_key]
+        cached = self._cache_get(self._module_enclosing_cache, module_tree)
+        if cached is not None:
+            return {
+                node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
+                for node_id, refs in cached.items()
+            }
 
-        enclosing_map: Dict[int, List[ast.AST]] = {}
+        enclosing_map: Dict[int, List[Any]] = {}
         stack: List[Tuple[ast.AST, Tuple[ast.AST, ...]]] = [(module_tree, ())]
         while stack:
             node, ancestors = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                enclosing_map[id(node)] = list(ancestors)
+                enclosing_map[id(node)] = [weakref.ref(ancestor) for ancestor in ancestors]
                 child_ancestors = ancestors + (node,)
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     for def_child in (
@@ -918,20 +1048,24 @@ class OperationAnalyzer:
             for child in ast.iter_child_nodes(node):
                 stack.append((child, ancestors))
 
-        self._module_enclosing_cache[module_key] = enclosing_map
-        return enclosing_map
-
+        self._cache_put(self._module_enclosing_cache, module_tree, enclosing_map)
+        return {
+            node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
+            for node_id, refs in enclosing_map.items()
+        }
     def get_comprehension_shadows(
         self,
         statements: List[ast.AST],
         tree: Optional[ast.AST] = None,
     ) -> Dict[int, Set[str]]:
         """Return cached map of node id -> comprehension-local target bindings."""
-        scope_key = id(tree) if tree is not None else id(statements)
-        if scope_key not in self._comp_shadow_cache:
-            self._comp_shadow_cache[scope_key] = _collect_comprehension_shadows(list(statements))
-        return self._comp_shadow_cache[scope_key]
-
+        owner = tree if tree is not None else statements
+        cached = self._cache_get(self._comp_shadow_cache, owner)
+        if cached is None:
+            cached = self._cache_put(
+                self._comp_shadow_cache, owner, _collect_comprehension_shadows(list(statements))
+            )
+        return cached
     def get_shadowed_names(
         self,
         statements: List[ast.stmt],
@@ -942,33 +1076,41 @@ class OperationAnalyzer:
         """Return cached names that may shadow built-ins in this scope, enclosing
         function/module scopes, or enclosing comprehensions at ``target_node``.
         """
-        scope_key = id(tree) if tree is not None else id(statements)
-        if scope_key in self._scope_shadow_cache:
-            shadowed_names = set(self._scope_shadow_cache[scope_key])
+        owner = tree if tree is not None else statements
+        cached_scope = self._cache_get(self._scope_shadow_cache, owner)
+        if cached_scope is not None:
+            shadowed_names = set(cached_scope)
         else:
             shadowed_names = _collect_shadowed_names(tree, statements)
-            self._scope_shadow_cache[scope_key] = set(shadowed_names)
+            self._cache_put(self._scope_shadow_cache, owner, set(shadowed_names))
 
         if module_tree is not None:
-            module_key = id(module_tree)
-            if module_key not in self._module_shadow_cache:
-                self._module_shadow_cache[module_key] = _collect_shadowed_names(module_tree, module_tree.body)
-            shadowed_names.update(self._module_shadow_cache[module_key])
+            cached_module = self._cache_get(self._module_shadow_cache, module_tree)
+            if cached_module is None:
+                cached_module = self._cache_put(
+                    self._module_shadow_cache,
+                    module_tree,
+                    _collect_shadowed_names(module_tree, module_tree.body),
+                )
+            shadowed_names.update(cached_module)
 
             if tree is not None:
                 for ancestor in self._get_enclosing_scopes(module_tree).get(id(tree), ()):
-                    anc_key = id(ancestor)
-                    if anc_key not in self._scope_shadow_cache:
+                    cached_ancestor = self._cache_get(self._scope_shadow_cache, ancestor)
+                    if cached_ancestor is None:
                         anc_body, _ = _scope_body(ancestor)
-                        self._scope_shadow_cache[anc_key] = _collect_shadowed_names(ancestor, anc_body)
-                    shadowed_names.update(self._scope_shadow_cache[anc_key])
+                        cached_ancestor = self._cache_put(
+                            self._scope_shadow_cache,
+                            ancestor,
+                            _collect_shadowed_names(ancestor, anc_body),
+                        )
+                    shadowed_names.update(cached_ancestor)
 
         if target_node is not None:
             comp_shadows = self.get_comprehension_shadows(statements, tree=tree)
             shadowed_names.update(comp_shadows.get(id(target_node), ()))
 
         return shadowed_names
-
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
@@ -989,7 +1131,7 @@ class OperationAnalyzer:
         shadowed_names = self.get_shadowed_names(body, tree=tree, module_tree=module_tree)
         comp_shadows = self.get_comprehension_shadows(body, tree=tree)
         self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
-        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names)
+        self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
 
@@ -1068,6 +1210,7 @@ class OperationAnalyzer:
         for scope in scopes:
             part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree)
             merged.operations.extend(part.operations)
+            merged.unresolved_slices.extend(part.unresolved_slices)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
@@ -1184,6 +1327,7 @@ class OperationAnalyzer:
         scope_node: Optional[ast.AST] = None,
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
+        comp_shadows: Optional[Dict[int, Set[str]]] = None,
     ):
         # 1. Identify all nodes located inside loops of this scope
         loop_nodes: Set[int] = set()
@@ -1197,7 +1341,7 @@ class OperationAnalyzer:
                         loop_nodes.add(id(descendant))
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node, module_tree, shadowed_names=shadowed_names)
+        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
 
     def _analyze_scope_operations(
         self,
@@ -1208,10 +1352,202 @@ class OperationAnalyzer:
         tree: Optional[ast.AST] = None,
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
+        comp_shadows: Optional[Dict[int, Set[str]]] = None,
     ):
-        env: Dict[str, str] = {}
         if shadowed_names is None:
             shadowed_names = self.get_shadowed_names(statements, tree=tree, module_tree=module_tree)
+        comp_shadow_map = comp_shadows if comp_shadows is not None else _collect_comprehension_shadows(list(statements))
+
+        # Names bound by a form the environment below does not track (tuple
+        # unpacking, ``with``/``except``/``match`` bindings, imports, nested
+        # ``def``/``class`` names, walrus targets, ``del``, ``global`` /
+        # ``nonlocal``). A slice receiver mentioning such a name cannot
+        # borrow type evidence recorded for a different binding of it, so it
+        # stays unproven however the tracked assignments read (issue #181).
+        untracked_bound_names: Set[str] = set()
+
+        def collect_untracked(node: ast.AST):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                untracked_bound_names.add(node.name)
+                # Definition-time expressions run in this scope; the body
+                # is a separate scope whose bindings do not leak out here.
+                for expr in list(node.decorator_list) + list(getattr(node, "bases", [])):
+                    collect_untracked(expr)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    for expr in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                        collect_untracked(expr)
+                return
+            if isinstance(node, ast.Lambda):
+                for expr in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                    collect_untracked(expr)
+                return
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    # Only unpacking targets bind names here; a subscript
+                    # or attribute target mutates an object, it does not
+                    # rebind the name it is reached through.
+                    if isinstance(target, (ast.Tuple, ast.List)):
+                        untracked_bound_names.update(_collect_target_names(target))
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, (ast.Tuple, ast.List)):
+                    untracked_bound_names.update(_collect_target_names(node.target))
+            elif isinstance(node, ast.NamedExpr):
+                untracked_bound_names.update(_collect_target_names(node.target))
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if isinstance(item.optional_vars, (ast.Name, ast.Tuple, ast.List)):
+                        untracked_bound_names.update(_collect_target_names(item.optional_vars))
+            elif isinstance(node, ast.ExceptHandler):
+                if node.name:
+                    untracked_bound_names.add(node.name)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    untracked_bound_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, (ast.Global, ast.Nonlocal)):
+                untracked_bound_names.update(node.names)
+            elif isinstance(node, ast.Delete):
+                for target in node.targets:
+                    if isinstance(target, (ast.Name, ast.Tuple, ast.List)):
+                        untracked_bound_names.update(_collect_target_names(target))
+            elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+                for case in node.cases:
+                    _collect_pattern_names(case.pattern, untracked_bound_names)
+            for child in ast.iter_child_nodes(node):
+                collect_untracked(child)
+
+        for stmt in statements:
+            collect_untracked(stmt)
+
+        # Lambda bodies that run in this scope (immediately invoked or a
+        # ``key=`` callback) bind their parameters over the enclosing
+        # environment, so a slice receiver naming a lambda parameter
+        # cannot borrow the enclosing binding's type evidence either.
+        lambda_shadow_map: Dict[int, Set[str]] = {}
+
+        def collect_lambda_shadows(node: ast.AST, active: FrozenSet[str]):
+            if active:
+                lambda_shadow_map[id(node)] = set(active)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for expr in (
+                    list(node.decorator_list)
+                    + list(node.args.defaults)
+                    + [d for d in node.args.kw_defaults if d is not None]
+                ):
+                    collect_lambda_shadows(expr, active)
+                return
+            if isinstance(node, ast.ClassDef):
+                for expr in list(node.decorator_list) + list(node.bases) + [kw.value for kw in node.keywords]:
+                    collect_lambda_shadows(expr, active)
+                for stmt in node.body:
+                    collect_lambda_shadows(stmt, active)
+                return
+            if isinstance(node, ast.Lambda):
+                for expr in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                    collect_lambda_shadows(expr, active)
+                params = {
+                    argument.arg
+                    for argument in (
+                        list(node.args.posonlyargs)
+                        + list(node.args.args)
+                        + list(node.args.kwonlyargs)
+                    )
+                }
+                if node.args.vararg is not None:
+                    params.add(node.args.vararg.arg)
+                if node.args.kwarg is not None:
+                    params.add(node.args.kwarg.arg)
+                collect_lambda_shadows(node.body, frozenset(active | params))
+                return
+            for child in ast.iter_child_nodes(node):
+                collect_lambda_shadows(child, active)
+
+        for stmt in statements:
+            collect_lambda_shadows(stmt, frozenset())
+
+        def declared_type(annotation: Optional[ast.AST]) -> str:
+            """Annotation evidence, withdrawn when the built-in name is rebound.
+
+            A custom class annotation (``view: View``) is recorded under the
+            class name: it is not built-in slice evidence, but it is the
+            receiver evidence cost composition needs to resolve a custom
+            ``__getitem__`` statically (issue #181). Whether that name
+            really identifies one class in this source is verified there,
+            where the function index is available.
+            """
+            ann_type = LocalTypeInference.infer_annotation_type(annotation)
+            if ann_type in BUILTIN_SLICE_RECEIVER_TYPES and ann_type in shadowed_names:
+                return "unknown"
+            if ann_type != "unknown":
+                return ann_type
+            return _declared_class_name(annotation) or "unknown"
+
+        def constructed_class_name(node: Optional[ast.AST]) -> Optional[str]:
+            """Class name when ``node`` constructs it directly (``View(...)``).
+
+            A constructor call on a name that is not a known built-in type
+            is exact receiver evidence: the object is an instance of that
+            class, not merely annotated as one. A locally rebound name
+            (untracked binding) is excluded; whether the name identifies a
+            single class defined in this source -- and is not rebound at
+            module level -- is verified in cost composition, where the
+            function index is available.
+            """
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id not in untracked_bound_names
+                and node.func.id
+                not in (
+                    "list", "str", "tuple", "bytes", "dict", "set", "frozenset",
+                    "int", "float", "bool", "bytearray",
+                )
+            ):
+                return node.func.id
+            return None
+
+        def value_type(node: Optional[ast.AST], env_map: Dict[str, str]) -> str:
+            """Local type evidence for an assigned value.
+
+            Constructed custom-class instances are encoded ``Name()`` so
+            exact evidence survives aliasing and environment merges
+            distinctly from annotation evidence (plain ``Name``).
+            """
+            constructed = constructed_class_name(node)
+            if constructed is not None:
+                return f"{constructed}()"
+            return LocalTypeInference.infer_expr_type(node, env_map, shadowed_names)
+
+        # Seed the environment from the scope's own parameters: an annotated
+        # parameter carries the same declared-type evidence as an annotated
+        # assignment, ``*args`` is always a tuple and ``**kwargs`` a dict.
+        # Unannotated parameters start unproven.
+        env: Dict[str, str] = {}
+        if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = tree.args
+            for argument in list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs):
+                env[argument.arg] = declared_type(argument.annotation)
+            if arguments.vararg is not None:
+                env[arguments.vararg.arg] = "tuple"
+            if arguments.kwarg is not None:
+                env[arguments.kwarg.arg] = "dict"
+
+        def proven_slice_receiver_type(node: ast.AST, env_map: Dict[str, str], comp_shadowed: Set[str]) -> Optional[str]:
+            """The proven built-in type of a slice receiver, or None.
+
+            Evidence comes only from the local type environment, literals
+            and unrebound built-in constructors. A receiver mentioning a
+            comprehension target or an untracked binding of the same name
+            is a different object from the one the environment describes.
+            """
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name) and (
+                    child.id in comp_shadowed or child.id in untracked_bound_names
+                ):
+                    return None
+            receiver_type = LocalTypeInference.infer_expr_type(
+                node, env_map, shadowed_names | comp_shadowed
+            )
+            return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else None
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
@@ -1220,16 +1556,84 @@ class OperationAnalyzer:
                 in_loop = id(child) in loop_nodes
                 lineno = getattr(child, "lineno", 0)
 
-                # Slicing detection: lst[1:], s[:k]
+                # Slicing detection: lst[1:], s[:k]. The built-in O(k)
+                # copy model applies only to a receiver established as a
+                # built-in list/str/tuple/bytes (issue #181). A custom or
+                # unknown receiver may dispatch to a user-defined
+                # ``__getitem__``, so it is recorded as unresolved instead
+                # of silently receiving built-in semantics, and it never
+                # sets ``has_slice_in_loop`` for the loop composer.
                 if isinstance(child, ast.Subscript) and isinstance(child.slice, ast.Slice):
-                    report.operations.append({
-                        "name": "slice",
-                        "cost": "O(k)",
-                        "line": lineno,
-                        "in_loop": in_loop
-                    })
-                    if in_loop:
-                        report.has_slice_in_loop = True
+                    receiver_type = proven_slice_receiver_type(
+                        child.value,
+                        env_map,
+                        comp_shadow_map.get(id(child), set())
+                        | lambda_shadow_map.get(id(child), set()),
+                    )
+                    if receiver_type is not None:
+                        report.operations.append({
+                            "name": "slice",
+                            "cost": "O(k)",
+                            "line": lineno,
+                            "in_loop": in_loop,
+                            "receiver_type": receiver_type,
+                        })
+                        if in_loop:
+                            report.has_slice_in_loop = True
+                    else:
+                        # Custom receiver evidence for cost composition: a
+                        # name whose environment entry is a custom class
+                        # (annotation evidence, or exact ``Name()``
+                        # constructed evidence), or a direct constructor
+                        # call. Comprehension/lambda targets and untracked
+                        # bindings shadow the environment, as for built-in
+                        # evidence. The operation inventory itself does not
+                        # price the custom ``__getitem__``; composition
+                        # resolves it against the function index or leaves
+                        # the slice unresolved.
+                        receiver_class: Optional[str] = None
+                        receiver_exact = False
+                        shadowed_here = (
+                            comp_shadow_map.get(id(child), set())
+                            | lambda_shadow_map.get(id(child), set())
+                        )
+                        receiver_node = child.value
+                        if isinstance(receiver_node, ast.Name) and (
+                            receiver_node.id not in shadowed_here
+                            and receiver_node.id not in untracked_bound_names
+                        ):
+                            env_type = env_map.get(receiver_node.id, "unknown")
+                            if env_type.endswith("()"):
+                                receiver_class = env_type[:-2]
+                                receiver_exact = True
+                            elif env_type not in (
+                                "unknown", "list", "str", "tuple", "bytes",
+                                "dict", "set", "int", "float", "bool",
+                            ):
+                                receiver_class = env_type
+                        elif isinstance(receiver_node, ast.Call):
+                            receiver_class = constructed_class_name(receiver_node)
+                            receiver_exact = receiver_class is not None
+                        reason = (
+                            f"slice on line {lineno} has no established built-in "
+                            "list/str/tuple/bytes receiver, so its cost is unresolved "
+                            "instead of the built-in O(k) slice model"
+                        )
+                        report.operations.append({
+                            "name": "slice",
+                            "cost": "Unknown",
+                            "line": lineno,
+                            "in_loop": in_loop,
+                            "receiver_class": receiver_class,
+                        })
+                        report.unresolved_slices.append({
+                            "line": lineno,
+                            "col_offset": getattr(child, "col_offset", 0),
+                            "in_loop": in_loop,
+                            "reason": reason,
+                            "receiver_class": receiver_class,
+                            "receiver_exact": receiver_exact,
+                        })
 
                 # List copying & sorting & inserts
                 elif isinstance(child, ast.Call):
@@ -1323,20 +1727,36 @@ class OperationAnalyzer:
             """
             # Track variable types from assignments
             if isinstance(stmt, ast.AnnAssign):
-                ann_type = LocalTypeInference.infer_annotation_type(stmt.annotation)
-                val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
-                chosen = ann_type if ann_type != "unknown" else val_type
+                # The value is evaluated before the target is bound, so a
+                # slice in it still sees the receiver's previous evidence.
+                inspect_node_operations(stmt, current_env)
+                ann_type = declared_type(stmt.annotation)
+                val_type = value_type(stmt.value, current_env)
+                # Exact constructed evidence for the annotated class wins
+                # over annotation evidence; otherwise the annotation is
+                # the declared type.
+                chosen = (
+                    val_type
+                    if val_type == f"{ann_type}()" or ann_type == "unknown"
+                    else ann_type
+                )
                 if isinstance(stmt.target, ast.Name):
                     current_env[stmt.target.id] = chosen
-                inspect_node_operations(stmt, current_env)
                 return {"normal"}, {}
 
             if isinstance(stmt, ast.Assign):
-                val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
+                inspect_node_operations(stmt, current_env)
+                val_type = value_type(stmt.value, current_env)
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
                         current_env[t.id] = val_type
-                inspect_node_operations(stmt, current_env)
+                    elif isinstance(t, (ast.Tuple, ast.List)):
+                        # Unpacking binds each element separately; none of
+                        # them inherits the whole value's type evidence.
+                        # Subscript/attribute targets only mutate the
+                        # object, so they keep the name's evidence.
+                        for name in _collect_target_names(t):
+                            current_env[name] = "unknown"
                 return {"normal"}, {}
 
             if isinstance(stmt, ast.AugAssign):
@@ -1346,7 +1766,7 @@ class OperationAnalyzer:
                 if in_loop and isinstance(stmt.op, ast.Add):
                     target_name = stmt.target.id if isinstance(stmt.target, ast.Name) else None
                     target_type = current_env.get(target_name, "unknown") if target_name else "unknown"
-                    val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
+                    val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env, shadowed_names)
 
                     # Only flag string concatenation if variable or value is confirmed str
                     if target_type == "str" or val_type == "str":
