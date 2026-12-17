@@ -13,14 +13,17 @@ This middleware enforces a byte limit at the ASGI boundary instead:
    stops there, so the remainder of an oversized body is never consumed and
    the application never sees a partial body.
 
-Bodies within the limit are buffered (at most ``max_body_bytes``) and
-replayed to the application unchanged. The parser's source-size and line
-limits stay in place as defence in depth.
+Bodies within the limit are buffered (at most ``max_body_bytes``) as the
+original chunks and replayed to the application chunk by chunk, preserving
+``more_body`` semantics. The chunks are never concatenated into a second copy,
+and each is released by this middleware as soon as it has been delivered.
+The parser's source-size and line limits stay in place as defence in depth.
 """
 
 from __future__ import annotations
 
 import json
+from collections import deque
 from typing import Any, Awaitable, Callable, MutableMapping
 
 Scope = MutableMapping[str, Any]
@@ -71,14 +74,26 @@ class RequestBodySizeLimitMiddleware:
             if not message.get("more_body", False):
                 break
 
-        buffered = b"".join(chunks)
-        replayed = False
+        # Replay the captured chunks one message at a time instead of joining
+        # them into a second full copy. Each chunk is popped as it is handed to
+        # the application, so this middleware stops referencing it once the
+        # application has received it, and peak buffering here stays at the
+        # captured body (never body + joined copy).
+        pending = deque(chunks)
+        del chunks
+        body_sent = False
 
         async def replay_receive() -> Message:
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": buffered, "more_body": False}
+            nonlocal body_sent
+            if pending:
+                chunk = pending.popleft()
+                if not pending:
+                    body_sent = True
+                return {"type": "http.request", "body": chunk, "more_body": bool(pending)}
+            if not body_sent:
+                # Empty body: still deliver exactly one terminating message.
+                body_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
             # After the body, defer to the server (e.g. for http.disconnect).
             return await receive()
 

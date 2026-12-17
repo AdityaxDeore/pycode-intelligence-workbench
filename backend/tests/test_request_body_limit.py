@@ -137,6 +137,62 @@ def test_chunked_body_at_limit_is_reassembled_for_the_app():
     assert downstream.body == b"".join(chunks)
 
 
+class MessageRecordingApp:
+    """Downstream app that records every receive() message it is given."""
+
+    def __init__(self, extra_receives=0):
+        self.messages = []
+        self.extra = []
+        self.extra_receives = extra_receives
+
+    async def __call__(self, scope, receive, send):
+        while True:
+            message = await receive()
+            self.messages.append(message)
+            if not message.get("more_body", False):
+                break
+        for _ in range(self.extra_receives):
+            self.extra.append(await receive())
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+
+def test_chunked_body_is_replayed_chunk_by_chunk_with_more_body():
+    downstream = MessageRecordingApp()
+    chunks = [b"a" * 10, b"b" * 20, b"c" * 5]
+    status, _, _, _ = _run(RequestBodySizeLimitMiddleware(downstream, LIMIT), _scope(), chunks)
+    assert status == 200
+    # Same chunks, same order, not concatenated into one message.
+    assert [m["body"] for m in downstream.messages] == chunks
+    assert [m["more_body"] for m in downstream.messages] == [True, True, False]
+    assert all(m["type"] == "http.request" for m in downstream.messages)
+
+
+def test_replayed_chunks_are_the_captured_objects_not_a_joined_copy():
+    downstream = MessageRecordingApp()
+    chunks = [b"x" * 30, b"y" * 30]
+    _run(RequestBodySizeLimitMiddleware(downstream, LIMIT), _scope(), chunks)
+    for sent, received in zip(chunks, downstream.messages):
+        assert received["body"] is sent
+
+
+def test_body_is_delivered_exactly_once_then_defers_to_server():
+    downstream = MessageRecordingApp(extra_receives=1)
+    chunks = [b"a" * 8, b"b" * 8]
+    _run(RequestBodySizeLimitMiddleware(downstream, LIMIT), _scope(), chunks)
+    assert b"".join(m["body"] for m in downstream.messages) == b"".join(chunks)
+    # After the final chunk the wrapper must not replay the body again.
+    assert downstream.extra == [{"type": "http.disconnect"}]
+
+
+def test_empty_body_is_delivered_as_single_terminating_message():
+    downstream = MessageRecordingApp(extra_receives=1)
+    status, _, _, _ = _run(RequestBodySizeLimitMiddleware(downstream, LIMIT), _scope(0), [])
+    assert status == 200
+    assert downstream.messages == [{"type": "http.request", "body": b"", "more_body": False}]
+    assert downstream.extra == [{"type": "http.disconnect"}]
+
+
 def test_chunked_body_over_limit_is_rejected_mid_stream():
     downstream = RecordingApp()
     chunks = [b"a" * 16] * 10  # 160 bytes, limit 64: the 5th chunk crosses it
