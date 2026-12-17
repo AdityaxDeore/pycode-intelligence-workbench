@@ -38,6 +38,7 @@ The request payload is governed by `AnalyzeRequest` in `backend/app/schemas/anal
 | `code` | `str` | **Yes** | *None* | `min_length=1` | Raw Python source code string to be analyzed statically. |
 | `title` | `Optional[str]` | No | `"Untitled Snippet"` | `max_length=255`, nullable | User-defined snippet title or label. Used when saving to history. |
 | `project_id` | `Optional[str]` | No | `None` | Nullable string | Optional foreign key / identifier associating the submission with a project record. |
+| `target_python_version` | `Optional[str]` | No | `None` | `'major.minor'` (`3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to active backend Python version) | Optional target Python syntax version passed to `ast.parse(..., feature_version=...)`. When omitted, uses `settings.DEFAULT_TARGET_PYTHON_VERSION` or the running interpreter version. Controls **syntax acceptance only**; semantic complexity rules remain unified. |
 
 ### 2.2 Example Request Body
 
