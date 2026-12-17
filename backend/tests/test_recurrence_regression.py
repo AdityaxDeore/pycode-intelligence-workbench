@@ -441,6 +441,188 @@ def fib_memo(n):
     res = analyzer.analyze(tree)
     assert res.time_complexity == "O(n)"
     assert res.recurrence.is_solved is True
+    assert res.recurrence.has_memoization is True
+    assert res.recurrence.memoization_status == "proven"
+    assert any("mapping 'memo'" in item for item in res.recurrence.memoization_evidence)
+
+
+def test_memoization_requires_same_mapping_lookup_and_store(analyzer, parser):
+    """Issue #185: reads from cache must not combine with writes to memo."""
+    code = """
+def recurse(n, cache, memo):
+    if n in cache:
+        return recurse(n - 1, cache, memo)
+    memo[n] = n
+    if n <= 0:
+        return 0
+    return recurse(n - 1, cache, memo)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+    assert any("cache" in item and "memo" in item for item in rel.memoization_evidence)
+
+    res = analyzer.analyze(tree)
+    assert "Memoization" not in (res.recurrence.expression or "")
+    assert res.recurrence.has_memoization is False
+    assert res.recurrence.memoization_status == "ambiguous"
+    assert res.recurrence.memoization_evidence
+    assert res.time_complexity == "O(2^n)"
+    assert res.analysis_status == "PARTIAL"
+    assert res.analysis_complete is False
+    assert any("memoization" in item.lower() for item in res.limitations)
+    assert any(item["operation"] == "memoization" for item in res.unresolved_costs)
+
+    cache_hit_code = """
+memo = {}
+cache = {}
+def recurse(n):
+    if n in cache:
+        return cache[n]
+    if n <= 1:
+        return n
+    memo[n] = recurse(n - 1) + recurse(n - 2)
+    return memo[n]
+"""
+    tree2, err2 = parser.parse_code(cache_hit_code)
+    assert err2 is None
+    rel2 = analyzer.recursion_analyzer.analyze(tree2)[0]
+    assert rel2.has_memoization is False
+    assert rel2.memoization_status == "ambiguous"
+    assert any("membership guards" in item for item in rel2.memoization_evidence)
+    res2 = analyzer.analyze(tree2)
+    assert res2.time_complexity == "O(2^n)"
+    assert res2.analysis_status == "PARTIAL"
+
+
+def test_memoization_same_mapping_with_local_result_variable(analyzer, parser):
+    """Issue #185: same mapping with recursive result stored through a local variable is proven."""
+    code = """
+memo = {}
+def fib(n):
+    if n in memo:
+        return memo[n]
+    if n <= 1:
+        return n
+    result = fib(n - 1) + fib(n - 2)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is True
+    assert res.recurrence.memoization_status == "proven"
+    assert res.time_complexity == "O(n)"
+    assert res.analysis_status == "COMPLETE"
+
+
+def test_memoization_same_mapping_tuple_keys(analyzer, parser):
+    """Issue #185: same tuple key in guard, lookup, and store is coherent."""
+    code = """
+def grid(r, c, memo):
+    if (r, c) in memo:
+        return memo[(r, c)]
+    if r == 0 or c == 0:
+        return 1
+    memo[(r, c)] = grid(r - 1, c, memo) + grid(r, c - 1, memo)
+    return memo[(r, c)]
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is True
+    assert rel.memoization_status == "proven"
+    assert rel.has_cross_role_alias is False
+
+
+def test_memoization_mismatched_keys_are_partial(analyzer, parser):
+    """Issue #185: lookup and store keys must match before proving memoization."""
+    code = """
+def recurse(n, memo):
+    if n in memo:
+        return memo[n]
+    if n <= 1:
+        return n
+    memo[n + 1] = recurse(n - 1, memo) + recurse(n - 2, memo)
+    return memo[n + 1]
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+    assert any("mismatched lookup/store keys" in item for item in rel.memoization_evidence)
+
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is False
+    assert res.time_complexity == "O(2^n)"
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_memoization_store_without_recursive_result_is_partial(analyzer, parser):
+    """Issue #185: storing unrelated values in the same mapping is not a memo proof."""
+    code = """
+def recurse(n, memo):
+    if n in memo:
+        return memo[n]
+    if n <= 0:
+        return 0
+    memo[n] = n
+    return recurse(n - 1, memo)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+    assert any("do not include a recursive call" in item for item in rel.memoization_evidence)
+
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is False
+    assert "Memoization" not in (res.recurrence.expression or "")
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_memoization_unrelated_map_rebind_and_assignment_are_partial(analyzer, parser):
+    """Issue #185: unrelated map rebinding or unrelated mapping assignment cannot prove memoization."""
+    rebound_code = """
+def recurse(n, memo):
+    if n in memo:
+        return memo[n]
+    if n <= 1:
+        return n
+    memo = {}
+    memo[n] = recurse(n - 1, memo) + recurse(n - 2, memo)
+    return memo[n]
+"""
+    unrelated_store_code = """
+def recurse(n, memo, scratch):
+    if n in memo:
+        return memo[n]
+    if n <= 1:
+        return n
+    scratch[n] = n
+    memo[n] = recurse(n - 1, memo, scratch) + recurse(n - 2, memo, scratch)
+    return memo[n]
+"""
+    for code in (rebound_code, unrelated_store_code):
+        tree, err = parser.parse_code(code)
+        assert err is None
+        rel = analyzer.recursion_analyzer.analyze(tree)[0]
+        if code is rebound_code:
+            assert rel.has_memoization is False
+            assert rel.memoization_status == "ambiguous"
+            assert any("rebound by an ordinary assignment" in item for item in rel.memoization_evidence)
+            res = analyzer.analyze(tree)
+            assert res.analysis_status == "PARTIAL"
+        else:
+            assert rel.has_memoization is True
+            assert rel.memoization_status == "proven"
+            res = analyzer.analyze(tree)
+            assert res.time_complexity == "O(n)"
 
 
 # ========================================================

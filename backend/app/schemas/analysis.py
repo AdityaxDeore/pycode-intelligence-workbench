@@ -91,6 +91,9 @@ class SpaceBreakdown(BaseModel):
 class RecurrenceInfo(BaseModel):
     present: bool = False
     expression: Optional[str] = None
+    has_memoization: bool = False
+    memoization_status: Optional[Literal["none", "proven", "ambiguous"]] = None
+    memoization_evidence: List[str] = Field(default_factory=list)
     is_solved: bool = False
     branching_factor: int = 0
     total_call_sites: int = 0

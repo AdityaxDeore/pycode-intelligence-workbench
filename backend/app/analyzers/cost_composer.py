@@ -896,6 +896,9 @@ class CostComposer:
             cost.recurrence_info = RecurrenceInfo(
                 present=True,
                 expression=recurrence_rel.recurrence_str,
+                has_memoization=recurrence_rel.has_memoization,
+                memoization_status=recurrence_rel.memoization_status,
+                memoization_evidence=recurrence_rel.memoization_evidence,
                 is_solved=recurrence_rel.is_solved,
                 branching_factor=recurrence_rel.branching_factor,
                 total_call_sites=recurrence_rel.total_call_sites,
@@ -956,6 +959,30 @@ class CostComposer:
                 else:
                     reasoning_parts.append(f"Dominant computational cost derived as {known_time_class.big_o}.")
             cost.complexity_reasoning = " ".join(reasoning_parts)
+
+        if recurrence_rel is not None and recurrence_rel.memoization_status == "ambiguous":
+            memo_messages = list(recurrence_rel.memoization_evidence) or [
+                "Ambiguous memoization pattern: cache-like mapping accesses do not form a coherent same-mapping lookup/store proof."
+            ]
+            for message in memo_messages:
+                if message not in recurrence_rel.derivation_steps:
+                    recurrence_rel.derivation_steps.append(message)
+                if message not in cost.limitations:
+                    cost.limitations.append(message)
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+            if recurrence_rel.confidence == "HIGH":
+                recurrence_rel.confidence = "MEDIUM"
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.unresolved_costs.append({
+                "operation": "memoization",
+                "line": getattr(func_info.node, "lineno", 1),
+                "context": "recursion",
+                "loop_depth": 0,
+                "reason": " ".join(memo_messages),
+            })
 
         # Check unknown decorators
         if func_info.has_unknown_decorator:
