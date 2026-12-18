@@ -106,7 +106,7 @@ jobs:
               "analysis_results",
           }
 
-          # Columns added by the authentication and ownership migration:
+          # Columns added/constrained by recent migrations:
           # (data_type, is_nullable, character_maximum_length)
           expected_new_columns = {
               ("users", "issuer"): ("character varying", "YES", 255),

@@ -274,11 +274,12 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     cfg = _make_alembic_config()
     script = ScriptDirectory.from_config(cfg)
     head_rev = script.get_current_head()
-    # The complete migration chain adds the analysis snapshot after authentication.
-    # Chain: d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42 -> e210a6b9c4d1.
+    # The analysis snapshot follows the NOT NULL submission migration.
+    # Chain: d8912ef54321 -> baf001584dee -> 5f3c9a1d7e42 -> 9a4e7c2b1d08 -> e210a6b9c4d1.
     assert head_rev == "e210a6b9c4d1"
-    assert script.get_revision(head_rev).down_revision == "5f3c9a1d7e42"
     assert script.get_revision("5f3c9a1d7e42").down_revision == "baf001584dee"
+    assert script.get_revision("9a4e7c2b1d08").down_revision == "5f3c9a1d7e42"
+    assert script.get_revision(head_rev).down_revision == "9a4e7c2b1d08"
 
     # 1. Upgrade to pre-provenance revision d8912ef54321
     command.upgrade(cfg, "d8912ef54321")
@@ -309,8 +310,8 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
     finally:
         pre_engine.dispose()
 
-    # 3. Upgrade through the authentication migration (provenance included).
-    command.upgrade(cfg, "5f3c9a1d7e42")
+    # 3. Upgrade through the complete migration chain, including the analysis snapshot.
+    command.upgrade(cfg, "head")
 
     post_engine = create_engine(db_url)
     try:
@@ -321,7 +322,7 @@ def test_alembic_upgrade_preserves_existing_rows_and_downgrade_removes_only_prov
 
         with post_engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "5f3c9a1d7e42"
+            assert rev == "e210a6b9c4d1"
 
             row = conn.execute(
                 text(
