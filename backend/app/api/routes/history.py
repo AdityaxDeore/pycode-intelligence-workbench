@@ -210,14 +210,14 @@ def get_history(
     items = []
     for result in results:
         submission = result.submission
-        code = submission.code if submission else ""
+        code = submission.code
         snippet = code[:120] + "..." if len(code) > 120 else code
 
         items.append(
             HistoryItemResponse(
                 id=result.id,
                 submission_id=result.submission_id,
-                title=submission.title if submission else "Untitled",
+                title=submission.title,
                 code_snippet=snippet,
                 time_complexity=result.time_complexity,
                 space_complexity=result.space_complexity,
@@ -367,8 +367,8 @@ def get_history_detail(
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
-        title=sub.title if sub else "Untitled",
-        code=sub.code if sub else "",
+        title=sub.title,
+        code=sub.code,
         time_complexity=result.time_complexity,
         space_complexity=result.space_complexity,
         confidence=result.confidence,
