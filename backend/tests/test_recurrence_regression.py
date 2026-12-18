@@ -1857,3 +1857,73 @@ def test_bounded_lru_cache_modulo_with_proven_integer_operand(parser, body):
 
     assert rel.has_memoization is True
     assert rel.cache_eviction_risk is False
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # A source class named int shadows the built-in: the annotation
+        # names a custom type whose __mod__ need not yield residues.
+        "class int:\n    pass\n\n",
+        # An assignment rebinding int withdraws the annotation proof.
+        "int = float\n\n",
+        # Importing int from elsewhere is not the built-in.
+        "from elsewhere import int\n\n",
+        # A wildcard import may rebind int.
+        "from elsewhere import *\n\n",
+    ],
+)
+def test_bounded_lru_cache_shadowed_int_annotation_is_not_proof(parser, prefix):
+    """An ``int`` annotation is trusted only when the name is proven to
+    resolve to the built-in type, not by spelling alone."""
+    body = (
+        "def f(n: int):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    code = (
+        "from functools import lru_cache\n\n"
+        + prefix
+        + "@lru_cache(maxsize=4)\n"
+        + body
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = RecursionAnalyzer().analyze(tree)[0]
+
+    assert rel.has_memoization is False
+    assert rel.cache_eviction_risk is True
+
+
+@pytest.mark.parametrize(
+    "prefix,annotation",
+    [
+        ("from builtins import int\n\n", "int"),
+        ("from builtins import int as Integer\n\n", "Integer"),
+        ("import builtins\n\n", "builtins.int"),
+    ],
+)
+def test_bounded_lru_cache_builtins_int_annotation_is_proof(
+    parser, prefix, annotation
+):
+    """An annotation proven to resolve to ``builtins.int`` -- directly,
+    aliased, or qualified -- keeps the finite working-set proof."""
+    body = (
+        f"def f(n: {annotation}):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    code = (
+        "from functools import lru_cache\n\n"
+        + prefix
+        + "@lru_cache(maxsize=4)\n"
+        + body
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = RecursionAnalyzer().analyze(tree)[0]
+
+    assert rel.has_memoization is True
+    assert rel.cache_eviction_risk is False

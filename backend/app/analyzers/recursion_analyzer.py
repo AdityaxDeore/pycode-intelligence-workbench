@@ -749,8 +749,11 @@ class RecursionAnalyzer:
         residues and a custom ``__mod__`` can return anything -- so an
         annotated ``float`` parameter, an unannotated parameter, or any
         other unproven operand stays conservative. Integer evidence is
-        an ``int``/``bool`` parameter annotation (withdrawn if the
-        parameter is rebound to an unproven value), an integer constant,
+        an ``int``/``bool`` parameter annotation whose name is proven
+        to resolve to the built-in type -- a source class, assignment
+        or import rebinding ``int`` (or an alias imported from anywhere
+        but ``builtins``) withdraws it, as does rebinding the parameter
+        to an unproven value -- an integer constant,
         arithmetic composed from proven integers, a local bound once to
         a proven-integer expression, or an unshadowed ``int()``/``len()``
         call (``abs``/``min``/``max`` of proven integers likewise). The
@@ -793,18 +796,6 @@ class RecursionAnalyzer:
         if func_node.args.kwarg is not None:
             all_args.append(func_node.args.kwarg)
 
-        def _annotation_is_int(annotation: Optional[ast.expr]) -> bool:
-            if isinstance(annotation, ast.Name):
-                return annotation.id in ("int", "bool")
-            if isinstance(annotation, ast.Constant) and isinstance(
-                annotation.value, str
-            ):
-                return annotation.value.strip() in ("int", "bool")
-            return False
-
-        int_names: Set[str] = {
-            arg.arg for arg in all_args if _annotation_is_int(arg.annotation)
-        }
         # Names bound anywhere in the function: a parameter rebound to an
         # unproven value loses its annotation evidence, and a built-in
         # name bound locally is not the built-in.
@@ -842,7 +833,6 @@ class RecursionAnalyzer:
                 if node.args.kwarg is not None:
                     nested_args.append(node.args.kwarg)
                 shadow_names.update(arg.arg for arg in nested_args)
-        int_names -= shadow_names
         for stmt in ast.walk(func_node):
             if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(
                 stmt.targets[0], ast.Name
@@ -852,10 +842,6 @@ class RecursionAnalyzer:
                 stmt.target, ast.Name
             ) and stmt.value is not None:
                 plain_assignments.setdefault(stmt.target.id, []).append(stmt.value)
-        # A plain assignment target is in bound_names; int evidence for a
-        # parameter survives only when it is never rebound that way.
-        int_names -= bound_names
-
         def _builtin_is_proven(name: str) -> bool:
             if name in bound_names or name in params:
                 return False
@@ -868,6 +854,63 @@ class RecursionAnalyzer:
                     function_index, "_has_module_wildcard_import", False
                 ) and origins in (set(), {f"builtins.{name}"})
             return True
+
+        def _annotation_is_int(annotation: Optional[ast.expr]) -> bool:
+            """Whether an annotation names the built-in ``int``/``bool``.
+
+            Spelling alone is not proof: a source ``class int``, an
+            assignment, or ``from elsewhere import int`` makes the
+            annotation name a custom type whose ``__mod__`` need not
+            produce a finite residue set. The name must be proven to
+            resolve to the built-in -- unbound in this source (or an
+            explicit ``builtins`` import, possibly aliased) with no
+            wildcard import that could rebind it. Without a function
+            index the resolution cannot be verified, so the annotation
+            is not trusted.
+            """
+            if function_index is None:
+                return False
+            name: Optional[str] = None
+            if isinstance(annotation, ast.Name):
+                name = annotation.id
+            elif isinstance(annotation, ast.Constant) and isinstance(
+                annotation.value, str
+            ):
+                declared = annotation.value.strip()
+                name = declared if declared.isidentifier() else None
+            elif (
+                isinstance(annotation, ast.Attribute)
+                and isinstance(annotation.value, ast.Name)
+                and annotation.value.id == "builtins"
+                and annotation.attr in ("int", "bool")
+            ):
+                origins = function_index.name_origins.get("builtins", set())
+                return (
+                    not getattr(
+                        function_index, "_has_module_wildcard_import", False
+                    )
+                    and origins == {"builtins"}
+                    and "builtins" not in bound_names
+                    and "builtins" not in params
+                )
+            if name is None or name in bound_names or name in params:
+                return False
+            if name in ("int", "bool"):
+                return _builtin_is_proven(name)
+            # An alias is proof only when it is imported from builtins
+            # itself: ``from builtins import int as Integer``.
+            origins = function_index.name_origins.get(name, set())
+            return not getattr(
+                function_index, "_has_module_wildcard_import", False
+            ) and origins in ({"builtins.int"}, {"builtins.bool"})
+
+        int_names: Set[str] = {
+            arg.arg for arg in all_args if _annotation_is_int(arg.annotation)
+        }
+        # A parameter rebound to an unproven value (or shadowed by a
+        # nested parameter) loses its annotation evidence.
+        int_names -= shadow_names
+        int_names -= bound_names
 
         def _is_proven_int(expr: ast.expr) -> bool:
             if isinstance(expr, ast.Constant):
