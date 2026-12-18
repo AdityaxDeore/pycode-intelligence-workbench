@@ -98,6 +98,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.models.models import AnalysisResult, CodeSubmission
 from app.services.history_trends_service import HistoryTrendsService
 
 
@@ -114,15 +115,28 @@ def _trend_record(
             "scope_metrics": scope_metrics or [],
         }
 
-    return SimpleNamespace(
+    submission = CodeSubmission(
+        id=submission_id,
+        title=submission_id,
+        code="",
+    )
+
+    return AnalysisResult(
+        id=f"result-{submission_id}",
         submission_id=submission_id,
-        submission=SimpleNamespace(title=submission_id),
+        submission=submission,
         created_at=datetime.now(timezone.utc),
         comparison_snapshot=snapshot,
         statistics=statistics or {},
+        structure={"nodes": [], "edges": []},
+        graph_data={"active_complexity": "O(n)", "growth_points": []},
+        detected_patterns=[],
+        optimization_suggestions=[],
         time_complexity="O(n)",
         space_complexity="O(1)",
         confidence="HIGH",
+        complexity_reasoning="Test record.",
+        provenance=None,
     )
 
 
@@ -247,3 +261,118 @@ def test_trends_respect_incompatible_metric_groups(monkeypatch):
     assert metric.points[1].value is None
     assert metric.points[1].status == "UNAVAILABLE"
     assert "incompatible" in metric.points[1].reason.lower()
+
+
+def test_trends_include_categorical_headline_complexity(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.history_trends_service.ComparisonService.compare_records",
+        lambda base, target: _compatible_comparison(),
+    )
+
+    first = _trend_record("run-1")
+    second = _trend_record("run-2")
+    first.time_complexity = "O(n)"
+    second.time_complexity = "O(n log n)"
+    first.space_complexity = "O(1)"
+    second.space_complexity = "O(n)"
+
+    result = HistoryTrendsService.build([first, second])
+    series = {item.metric: item for item in result.series}
+
+    assert series["headline.time_complexity"].metric_group == "headline_complexity"
+    assert [
+        point.category_value
+        for point in series["headline.time_complexity"].points
+    ] == ["O(n)", "O(n log n)"]
+
+    assert [
+        point.category_value
+        for point in series["headline.space_complexity"].points
+    ] == ["O(1)", "O(n)"]
+
+    assert all(
+        point.value is None
+        for point in series["headline.time_complexity"].points
+    )
+
+
+def test_trends_mark_missing_complexity_unavailable(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.history_trends_service.ComparisonService.compare_records",
+        lambda base, target: _compatible_comparison(),
+    )
+
+    first = _trend_record("run-1")
+    second = _trend_record("run-2")
+    second.time_complexity = None
+
+    result = HistoryTrendsService.build([first, second])
+    metric = next(
+        item for item in result.series
+        if item.metric == "headline.time_complexity"
+    )
+
+    assert metric.points[0].category_value == "O(n)"
+    assert metric.points[0].status == "AVAILABLE"
+    assert metric.points[1].category_value is None
+    assert metric.points[1].status == "UNAVAILABLE"
+
+
+def test_trends_respect_mixed_snapshot_schema_versions():
+    first = _trend_record("run-1")
+    second = _trend_record("run-2")
+
+    first.comparison_snapshot["schema_version"] = "1.0.0"
+    second.comparison_snapshot["schema_version"] = "2.0.0"
+
+    result = HistoryTrendsService.build([first, second])
+    series = {item.metric: item for item in result.series}
+
+    for key in (
+        "headline.time_complexity",
+        "headline.space_complexity",
+    ):
+        points = series[key].points
+        assert points[0].status == "AVAILABLE"
+        assert points[1].status == "UNAVAILABLE"
+        assert points[1].category_value is None
+        assert "incompatible" in points[1].reason.lower()
+
+
+def test_trends_keep_renamed_scopes_as_separate_series(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.history_trends_service.ComparisonService.compare_records",
+        lambda base, target: _compatible_comparison(),
+    )
+
+    first_scopes = [{
+        "scope_id": "module.old_name@10",
+        "scope_type": "function",
+        "name": "old_name",
+        "cyclomatic": {"cyclomatic_complexity": 2},
+    }]
+
+    second_scopes = [{
+        "scope_id": "module.new_name@10",
+        "scope_type": "function",
+        "name": "new_name",
+        "cyclomatic": {"cyclomatic_complexity": 5},
+    }]
+
+    result = HistoryTrendsService.build([
+        _trend_record("run-1", scope_metrics=first_scopes),
+        _trend_record("run-2", scope_metrics=second_scopes),
+    ])
+
+    series = {item.metric: item for item in result.series}
+    old_key = "scope.function:module.old_name.cyclomatic_complexity"
+    new_key = "scope.function:module.new_name.cyclomatic_complexity"
+
+    assert old_key in series
+    assert new_key in series
+
+    assert series[old_key].points[0].value == 2.0
+    assert series[old_key].points[1].status == "UNAVAILABLE"
+
+    assert series[new_key].points[0].status == "UNAVAILABLE"
+    assert series[new_key].points[1].value == 5.0

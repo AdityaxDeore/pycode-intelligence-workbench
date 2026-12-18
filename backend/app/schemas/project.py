@@ -192,6 +192,7 @@ class HistoryTrendPoint(BaseModel):
     submission_id: str
     created_at: datetime
     value: Optional[float] = None
+    category_value: Optional[str] = None
     status: Literal["AVAILABLE", "UNAVAILABLE"]
     reason: Optional[str] = None
 

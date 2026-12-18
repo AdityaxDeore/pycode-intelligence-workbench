@@ -521,6 +521,7 @@ export interface HistoryTrendPoint {
   submission_id: string;
   created_at: string;
   value: number | null;
+  category_value?: string | null;
   status: "AVAILABLE" | "UNAVAILABLE";
   reason?: string | null;
 }

@@ -65,6 +65,22 @@ class HistoryTrendsService:
             str, Tuple[str, str, Optional[str], Optional[float], Optional[str]]
         ] = {}
 
+        # Big-O complexity is categorical data, not a numeric measurement.
+        metrics["headline.time_complexity"] = (
+            "Time complexity",
+            "headline_complexity",
+            None,
+            None,
+            None,
+        )
+        metrics["headline.space_complexity"] = (
+            "Space complexity",
+            "headline_complexity",
+            None,
+            None,
+            None,
+        )
+
         stats = snapshot.get("statistics")
         if not isinstance(stats, dict):
             stats = record.statistics if isinstance(record.statistics, dict) else {}
@@ -171,6 +187,7 @@ class HistoryTrendsService:
                     "status": "BASELINE",
                     "reasons": [],
                     "unavailable_groups": [],
+                    "schema_compatible": True,
                 })
                 continue
 
@@ -182,6 +199,7 @@ class HistoryTrendsService:
                 "status": compatibility.status,
                 "reasons": compatibility.reasons,
                 "unavailable_groups": compatibility.unavailable_groups,
+                "schema_compatible": getattr(comparison, "schema_compatible", True),
             })
 
         runs: List[HistoryTrendRun] = []
@@ -229,7 +247,13 @@ class HistoryTrendsService:
                 compatibility = run_compatibility[index]
                 unavailable_groups = compatibility["unavailable_groups"]
 
-                if metric_group in unavailable_groups:
+                if (
+                    metric_group in unavailable_groups
+                    or (
+                        metric_group == "headline_complexity"
+                        and not compatibility["schema_compatible"]
+                    )
+                ):
                     points.append(
                         HistoryTrendPoint(
                             submission_id=record.submission_id,
@@ -254,6 +278,51 @@ class HistoryTrendsService:
                     continue
 
                 _, _, _, value, reason = metric
+
+                if key in (
+                    "headline.time_complexity",
+                    "headline.space_complexity",
+                ):
+                    snapshot = cls._snapshot(record)
+                    headline = snapshot.get("headline")
+                    headline = headline if isinstance(headline, dict) else {}
+
+                    attribute = (
+                        "time_complexity"
+                        if key == "headline.time_complexity"
+                        else "space_complexity"
+                    )
+                    category_value = headline.get(attribute)
+                    if not isinstance(category_value, str) or not category_value.strip():
+                        category_value = getattr(record, attribute, None)
+
+                    if (
+                        not isinstance(category_value, str)
+                        or not category_value.strip()
+                    ):
+                        points.append(
+                            HistoryTrendPoint(
+                                submission_id=record.submission_id,
+                                created_at=record.created_at,
+                                value=None,
+                                category_value=None,
+                                status="UNAVAILABLE",
+                                reason="Complexity value is missing.",
+                            )
+                        )
+                    else:
+                        points.append(
+                            HistoryTrendPoint(
+                                submission_id=record.submission_id,
+                                created_at=record.created_at,
+                                value=None,
+                                category_value=category_value.strip(),
+                                status="AVAILABLE",
+                                reason=None,
+                            )
+                        )
+                    continue
+
                 if value is None:
                     points.append(
                         HistoryTrendPoint(

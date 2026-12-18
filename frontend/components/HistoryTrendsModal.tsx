@@ -94,6 +94,8 @@ export function HistoryTrendsModal({
         title: run.title,
         date: formatDate(run.created_at),
         value: point?.status === "AVAILABLE" ? point.value : null,
+        categoryValue:
+          point?.status === "AVAILABLE" ? point.category_value ?? null : null,
         status: point?.status ?? "UNAVAILABLE",
         reason: point?.reason ?? "No metric data was returned for this run.",
       };
@@ -105,6 +107,10 @@ export function HistoryTrendsModal({
   const availableCount = activeSeries?.points.filter(
     (point) => point.status === "AVAILABLE"
   ).length ?? 0;
+
+  const isCategoricalMetric =
+    activeSeries?.metric === "headline.time_complexity" ||
+    activeSeries?.metric === "headline.space_complexity";
 
   return (
     <div
@@ -252,7 +258,36 @@ export function HistoryTrendsModal({
                       )}
                     </div>
 
-                    {availableCount > 0 ? (
+                    {isCategoricalMetric ? (
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+                        <p className="mb-3 text-xs text-zinc-500">
+                          Complexity classifications across the selected runs.
+                          Big-O values are categorical, not numeric measurements.
+                        </p>
+                        <div className="flex flex-wrap gap-3">
+                          {chartData.map((item) => (
+                            <div
+                              key={item.runLabel}
+                              className="min-w-32 flex-1 rounded-lg border border-zinc-800 bg-zinc-900 p-3"
+                            >
+                              <p className="text-xs text-zinc-500">{item.runLabel}</p>
+                              <p className="mt-1 truncate text-xs text-zinc-300">
+                                {item.title}
+                              </p>
+                              {item.status === "AVAILABLE" ? (
+                                <p className="mt-2 text-lg font-semibold text-emerald-400">
+                                  {item.categoryValue}
+                                </p>
+                              ) : (
+                                <p className="mt-2 text-xs text-amber-300">
+                                  Unavailable
+                                </p>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : availableCount > 0 ? (
                       <div className="h-72 w-full">
                         <ResponsiveContainer width="100%" height="100%">
                           <LineChart
@@ -332,8 +367,10 @@ export function HistoryTrendsModal({
                           {item.status === "AVAILABLE" ? (
                             <span className="flex shrink-0 items-center gap-1 text-sm font-medium text-emerald-400">
                               <CheckCircle2 className="h-4 w-4" />
-                              {item.value}
-                              {activeSeries.unit ? ` ${activeSeries.unit}` : ""}
+                              {isCategoricalMetric ? item.categoryValue : item.value}
+                              {!isCategoricalMetric && activeSeries.unit
+                                ? ` ${activeSeries.unit}`
+                                : ""}
                             </span>
                           ) : (
                             <span
