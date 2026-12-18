@@ -10,6 +10,10 @@ class AnalyzeRequest(BaseModel):
     code: str = Field(..., min_length=1, description="Python source code to analyze")
     title: Optional[str] = Field(default="Untitled Snippet", max_length=255)
     project_id: Optional[str] = None
+    include_source: bool = Field(
+        default=False,
+        description="Whether to include source code in the persisted analysis snapshot",
+    )
 
 
 class CodeStructureNode(BaseModel):

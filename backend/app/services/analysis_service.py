@@ -116,8 +116,8 @@ class AnalysisService:
                 "schema_version": "1.0.0",
                 "generated_at": generated_at,
                 "source": {
-                    "included": True,
-                    "code": request.code,
+                    "included": request.include_source,
+                    **({"code": request.code} if request.include_source else {}),
                 },
                 "analysis": response.model_dump(
                     mode="json",

@@ -33,7 +33,11 @@ def test_service_persistence_skipped_when_db_is_none():
 
 def test_service_persistence_success(db_session: Session):
     service = AnalysisService()
-    req = AnalyzeRequest(title="Saved Snippet", code=SAMPLE_CODE)
+    req = AnalyzeRequest(
+        title="Saved Snippet",
+        code=SAMPLE_CODE,
+        include_source=True,
+    )
 
     res = service.analyze_code(req, db=db_session)
 
@@ -163,7 +167,7 @@ def test_api_analyze_reports_persistence_failure_without_creating_history(client
 def test_api_analyze_success_persists_and_returns_in_history(client: TestClient):
     response = client.post(
         "/api/analyze",
-        json={"title": "API Saved Snippet", "code": SAMPLE_CODE},
+        json={"title": "API Saved Snippet", "code": SAMPLE_CODE, "include_source": True},
     )
 
     assert response.status_code == 200
@@ -213,3 +217,25 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
 
     assert isinstance(snapshot["field_presence"], list)
     assert "time_complexity" in snapshot["field_presence"]
+
+
+def test_service_persistence_excludes_source_by_default(db_session: Session):
+    service = AnalysisService()
+    req = AnalyzeRequest(title="Private Snippet", code=SAMPLE_CODE)
+
+    res = service.analyze_code(req, db=db_session)
+
+    assert res.success is True
+    assert res.persistence_status == "saved"
+
+    saved_result = (
+        db_session.query(AnalysisResult)
+        .filter(AnalysisResult.submission_id == res.submission_id)
+        .first()
+    )
+
+    assert saved_result is not None
+    assert saved_result.analysis_snapshot["source"] == {
+        "included": False,
+    }
+    assert "code" not in saved_result.analysis_snapshot["source"]

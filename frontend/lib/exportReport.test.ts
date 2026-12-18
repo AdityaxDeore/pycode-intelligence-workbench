@@ -168,7 +168,7 @@ function completeAnalysis(): AnalyzeResponse {
 }
 
 function parseSnapshot(analysis: AnalyzeResponse, source = SOURCE) {
-  const text = serializeAnalysisSnapshot({ source, analysis, generatedAt: GENERATED_AT });
+  const text = serializeAnalysisSnapshot({ source, includeSource: true, analysis, generatedAt: GENERATED_AT });
   return { text, parsed: JSON.parse(text) as Record<string, unknown> };
 }
 
@@ -177,7 +177,7 @@ test("complete response: preserves the full snapshot with exact numbers", () => 
   assert.equal(REPORT_VERSION, "1.0");
   assert.equal(parsed.report_version, "1.0");
   assert.equal(parsed.generated_at, GENERATED_AT);
-  assert.equal(parsed.source, SOURCE);
+  assert.deepEqual(parsed.source, { included: true, code: SOURCE });
   const analysis = parsed.analysis as Record<string, unknown>;
   assert.equal(analysis.time_complexity, "O(2^n)");
   assert.equal(analysis.tight_bound, "Theta(2^n)");
@@ -199,10 +199,83 @@ test("complete response: preserves the full snapshot with exact numbers", () => 
   assert.ok(text.endsWith("\n"));
 });
 
+test("cost evidence: preserves all structured evidence and metadata", () => {
+  const analysis = completeAnalysis();
+  analysis.cost_evidence_schema_version = "1.0";
+  analysis.cost_evidence_truncated = true;
+  analysis.cost_evidence = [{
+    evidence_id: "evidence-1",
+    scope_id: "fib@1",
+    scope_name: "fib",
+    operation: "recursive call",
+    operation_kind: "call",
+    source_kind: "resolved_user_function",
+    line: 4,
+    column: 11,
+    target: "fib",
+    receiver_evidence: ["function call"],
+    arguments: ["n - 1"],
+    operation_bound: "O(2^n)",
+    loop_depth: 0,
+    loop_multiplier: null,
+    enclosing_loop_id: null,
+    composition: "Recursive branching",
+    assumptions: ["Two recursive branches"],
+    limitations: ["Input-dependent recursion"],
+    confidence: "HIGH",
+  }];
+
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.cost_evidence_schema_version, "1.0");
+  assert.equal(out.cost_evidence_truncated, true);
+  assert.deepEqual(out.cost_evidence, [{
+    evidence_id: "evidence-1",
+    scope_id: "fib@1",
+    scope_name: "fib",
+    operation: "recursive call",
+    operation_kind: "call",
+    source_kind: "resolved_user_function",
+    line: 4,
+    column: 11,
+    target: "fib",
+    receiver_evidence: ["function call"],
+    arguments: ["n - 1"],
+    operation_bound: "O(2^n)",
+    loop_depth: 0,
+    loop_multiplier: null,
+    enclosing_loop_id: null,
+    composition: "Recursive branching",
+    assumptions: ["Two recursive branches"],
+    limitations: ["Input-dependent recursion"],
+    confidence: "HIGH",
+  }]);
+});
+
+test("cost evidence: legacy missing fields become null and empty values stay intact", () => {
+  const analysis = completeAnalysis();
+  const { parsed } = parseSnapshot(analysis);
+  const out = parsed.analysis as Record<string, unknown>;
+
+  assert.equal(out.cost_evidence, null);
+  assert.equal(out.cost_evidence_schema_version, null);
+  assert.equal(out.cost_evidence_truncated, null);
+
+  analysis.cost_evidence = [];
+  analysis.cost_evidence_schema_version = "1.0";
+  analysis.cost_evidence_truncated = false;
+
+  const updated = parseSnapshot(analysis).parsed.analysis as Record<string, unknown>;
+
+  assert.deepEqual(updated.cost_evidence, []);
+  assert.equal(updated.cost_evidence_schema_version, "1.0");
+  assert.equal(updated.cost_evidence_truncated, false);
+});
 test("serializing the same snapshot twice is byte-identical", () => {
   const analysis = completeAnalysis();
-  const first = serializeAnalysisSnapshot({ source: SOURCE, analysis, generatedAt: GENERATED_AT });
-  const second = serializeAnalysisSnapshot({ source: SOURCE, analysis, generatedAt: GENERATED_AT });
+  const first = serializeAnalysisSnapshot({ source: SOURCE, includeSource: true, analysis, generatedAt: GENERATED_AT });
+  const second = serializeAnalysisSnapshot({ source: SOURCE, includeSource: true, analysis, generatedAt: GENERATED_AT });
   assert.equal(first, second);
 });
 
@@ -307,10 +380,26 @@ test("snapshot pairing: the exported source is the source passed in", () => {
   const otherSource = "x = 1\n";
   const first = parseSnapshot(analysis, SOURCE);
   const second = parseSnapshot(analysis, otherSource);
-  assert.equal(first.parsed.source, SOURCE);
-  assert.equal(second.parsed.source, otherSource);
+  assert.deepEqual(first.parsed.source, { included: true, code: SOURCE });
+  assert.deepEqual(second.parsed.source, { included: true, code: otherSource });
   assert.notEqual(first.text, second.text);
 });
+
+test("source exclusion omits source code from the JSON snapshot", () => {
+  const privateSource = "PRIVATE_SOURCE_SENTINEL = 123";
+  const text = serializeAnalysisSnapshot({
+    source: privateSource,
+    includeSource: false,
+    analysis: completeAnalysis(),
+    generatedAt: GENERATED_AT,
+  });
+
+  const parsed = JSON.parse(text) as AnalysisSnapshot;
+  assert.deepEqual(parsed.source, { included: false });
+  assert.equal("code" in parsed.source, false);
+  assert.ok(!text.includes(privateSource));
+});
+
 
 test("nested optional metrics normalize to null at any depth", () => {
   const analysis = completeAnalysis();
@@ -529,6 +618,7 @@ test("field_presence is sorted, unique, and excludes persistence warnings", () =
   const analysis = completeAnalysis();
   const text = serializeAnalysisSnapshot({
     source: SOURCE,
+    includeSource: true,
     analysis,
     generatedAt: GENERATED_AT,
     fieldPresence: [
@@ -551,6 +641,7 @@ test("versioned export supports typed JSON parse and round-trip", () => {
   const analysis = completeAnalysis();
   const text = serializeAnalysisSnapshot({
     source: SOURCE,
+    includeSource: true,
     analysis,
     generatedAt: GENERATED_AT,
   });
@@ -562,7 +653,7 @@ test("versioned export supports typed JSON parse and round-trip", () => {
 
   assert.equal(roundTrip.report_version, REPORT_VERSION);
   assert.equal(roundTrip.generated_at, GENERATED_AT);
-  assert.equal(roundTrip.source, SOURCE);
+  assert.deepEqual(roundTrip.source, { included: true, code: SOURCE });
   assert.equal(roundTrip.analysis.time_complexity, "O(2^n)");
   assert.deepEqual(roundTrip.field_presence, parsed.field_presence);
   assert.deepEqual(roundTrip, parsed);

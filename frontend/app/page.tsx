@@ -30,6 +30,7 @@ import {
 
 export default function Home() {
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
+  const [includeSource, setIncludeSource] = useState(false);
   const [activeTab, setActiveTab] = useState<"chart" | "structure" | "call_graph">("chart");
   const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -40,6 +41,7 @@ export default function Home() {
   const [analysisSnapshot, setAnalysisSnapshot] = useState<{
     result: AnalyzeResponse;
     code: string;
+    includeSource: boolean;
     generatedAt: string;
     fieldPresence: string[];
   } | null>(null);
@@ -56,7 +58,9 @@ export default function Home() {
   // are set together on analyze/restore and cleared together on reset).
   // When the editor no longer matches it, the dashboard is marked stale.
   const isResultStale =
-    analysisResult !== null && isAnalysisStale(analysisSnapshot?.code, code);
+    analysisResult !== null &&
+    (isAnalysisStale(analysisSnapshot?.code, code) ||
+      analysisSnapshot?.includeSource !== includeSource);
 
   // Verify backend health on mount
   useEffect(() => {
@@ -87,11 +91,12 @@ export default function Home() {
     setErrorMessage(null);
 
     try {
-      const res = await analyzeCode(code);
+      const res = await analyzeCode(code, undefined, includeSource);
       setAnalysisResult(res);
       setAnalysisSnapshot({
         result: res,
         code,
+        includeSource,
         generatedAt: new Date().toISOString(),
         fieldPresence: Object.keys(res).filter(
           (key) =>
@@ -156,11 +161,13 @@ export default function Home() {
               provenance: detail.provenance ?? null,
             };
 
+      const restoredIncludeSource = persisted?.source?.included === true;
       const restoredCode =
-        persisted?.source?.included === true &&
-        typeof persisted.source.code === "string"
+        restoredIncludeSource && typeof persisted?.source?.code === "string"
           ? persisted.source.code
           : detail.code;
+
+      setIncludeSource(restoredIncludeSource);
 
       const restoredFieldPresence = Array.isArray(persisted?.field_presence)
         ? persisted.field_presence
@@ -183,6 +190,7 @@ export default function Home() {
       setAnalysisSnapshot({
         result: restoredResult,
         code: restoredCode,
+        includeSource: restoredIncludeSource,
         generatedAt: persisted?.generated_at || detail.created_at,
         fieldPresence: restoredFieldPresence,
       });
@@ -212,6 +220,8 @@ export default function Home() {
             code={code}
             onChange={setCode}
             onAnalyze={handleAnalyze}
+            includeSource={includeSource}
+            onIncludeSourceChange={setIncludeSource}
             onReset={handleReset}
             isLoading={isLoading}
             onSelectExample={handleSelectExample}
@@ -462,6 +472,7 @@ export default function Home() {
           onClose={() => setIsReportOpen(false)}
           result={analysisSnapshot.result}
           code={analysisSnapshot.code}
+          includeSource={analysisSnapshot.includeSource}
           generatedAt={analysisSnapshot.generatedAt}
           fieldPresence={analysisSnapshot.fieldPresence}
         />

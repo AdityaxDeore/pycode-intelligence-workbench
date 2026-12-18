@@ -10,6 +10,8 @@ vi.mock("@/components/CodeEditor", () => ({
     code: string;
     onChange: (value: string) => void;
     onAnalyze: () => void;
+    includeSource: boolean;
+    onIncludeSourceChange: (checked: boolean) => void;
     onReset?: () => void;
   }) => (
     <div>
@@ -18,6 +20,15 @@ vi.mock("@/components/CodeEditor", () => ({
         value={props.code}
         onChange={(event) => props.onChange(event.target.value)}
       />
+      <label>
+        <input
+          type="checkbox"
+          aria-label="Include source code in JSON export"
+          checked={props.includeSource}
+          onChange={(event) => props.onIncludeSourceChange(event.target.checked)}
+        />
+        Include source code in JSON export
+      </label>
       <button onClick={props.onAnalyze}>Analyze Code</button>
       <button
         onClick={() => {
@@ -177,7 +188,7 @@ describe("Home stale analysis results", () => {
     fireEvent.click(screen.getByRole("button", { name: "Re-run Analyze" }));
 
     await waitFor(() => expect(screen.getByTestId("time-complexity").textContent).toBe("O(n)"));
-    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(EDITED);
+    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(EDITED, undefined, false);
     expect(screen.queryByTestId("stale-result-notice")).toBeNull();
   });
 
@@ -201,5 +212,15 @@ describe("Home stale analysis results", () => {
 
     expect(screen.queryByTestId("stale-result-notice")).toBeNull();
     expect(screen.queryByTestId("analysis-dashboard")).toBeNull();
+  });
+
+  it("passes the source inclusion setting to the analysis API", async () => {
+    mockedAnalyzeCode.mockResolvedValueOnce(resultFor("O(n²)"));
+    render(<Home />);
+
+    fireEvent.click(screen.getByLabelText("Include source code in JSON export"));
+    await analyzeAndWait("O(n²)");
+
+    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(ORIGINAL, undefined, true);
   });
 });

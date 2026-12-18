@@ -1,4 +1,4 @@
-﻿"""add complete analysis snapshot to analysis_results
+"""add complete analysis snapshot to analysis_results
 
 Revision ID: e210a6b9c4d1
 Revises: 5f3c9a1d7e42
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 
 
 revision: str = "e210a6b9c4d1"
-down_revision: Union[str, Sequence[str], None] = "5f3c9a1d7e42"
+down_revision: Union[str, Sequence[str], None] = "9a4e7c2b1d08"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
