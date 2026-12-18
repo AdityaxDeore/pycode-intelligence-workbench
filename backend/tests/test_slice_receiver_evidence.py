@@ -650,11 +650,15 @@ def test_constructed_receiver_with_identity_new_still_resolves():
                     return 1
 
             def process(n):
+                view = View()
                 for _ in range(n):
-                    part = View()[:]
+                    part = view[:]
             """
         )
     )
+    # The slice resolves; the scope stays PARTIAL only because the
+    # View() constructor call is a separate unresolved call site.
     assert _slice_costs(scope) == []
-    assert scope["time_complexity"] == "O(n)"
-    assert scope["analysis_status"] == "COMPLETE"
+    assert scope["known_time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "PARTIAL"
+    assert [u["operation"] for u in scope["unresolved_costs"]] == ["View"]
