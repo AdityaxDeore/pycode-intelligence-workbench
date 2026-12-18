@@ -3519,6 +3519,19 @@ class CostComposer:
                 f"'{receiver_class}', but a subclass in this source binds its "
                 "own __getitem__, so the dispatch target is ambiguous"
             )
+        if entry.get("receiver_exact"):
+            # A direct constructor call is exact evidence only when
+            # instantiating the class provably produces an instance of
+            # it: a custom __new__ (own or inherited, including on a
+            # list/str subclass) can return an object of another type,
+            # whose __getitem__ is not the resolved method.
+            allocator = self._unestablished_allocator(class_def)
+            if allocator is not None:
+                return None, (
+                    f"slice on line {lineno} has a constructed receiver, but "
+                    f"{allocator}, so its __getitem__ cost is unresolved "
+                    "instead of the built-in O(k) slice model"
+                )
         method, method_basis, _ = self._resolve_getitem_method(class_def)
         if method is None:
             return None, (

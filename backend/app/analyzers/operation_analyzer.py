@@ -830,6 +830,107 @@ def _has_dynamic_inner_allocation(elt: ast.AST, shadowed_names: Optional[Set[str
     return False
 
 
+def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) -> bool:
+    """Return True when ``node`` is a receiver whose ``__getitem__`` result
+    size is statically established for :func:`_is_proven_constant_element`.
+
+    Established receivers are collection/string literals, unshadowed
+    ``range`` and constant-sized materializing-constructor calls, and
+    subscripts of established receivers (``[[1, 2], [3]][0][0]``). Any
+    other receiver -- a name, attribute, call result, or slice of an
+    unproven value -- may dispatch to a custom ``__getitem__`` that
+    returns an input-sized allocation, so it proves nothing.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+        return True
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (str, bytes))
+    if isinstance(node, ast.Call):
+        if not (isinstance(node.func, ast.Name) and node.func.id not in active):
+            return False
+        if node.func.id == "range":
+            return True
+        return (
+            node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS
+            and _classify_materializing_call_size(node, set(active)) == "constant"
+        )
+    if isinstance(node, ast.Subscript):
+        return _is_established_subscript_receiver(node.value, active)
+    return False
+
+
+def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
+    """Return True when evaluating ``elt`` once is proven to allocate O(1) space.
+
+    This is stricter than "not a dynamic inner allocation": an unproven call
+    (``transform(x)``, ``data.copy()``, or a shadowed ``list(...)``) may
+    return an input-sized collection, so a fixed number of such elements
+    cannot be claimed constant and stays conservative. Only calls the
+    analyzer models exactly are proven: an unshadowed ``range`` (a lazy
+    iterator) and an unshadowed materializing constructor whose element
+    count is constant (``list(range(10))``).
+
+    Indexed and attribute access are implicit calls, so they get the same
+    treatment: ``view[index]`` may dispatch to a custom ``__getitem__``
+    and ``obj.payload`` may invoke a property/descriptor, either of which
+    can return an input-sized allocation even when the outer comprehension
+    runs a fixed number of times. A subscript is therefore proven only
+    when its receiver is statically established -- a collection/string
+    literal, an unshadowed constant-sized materializing constructor or
+    ``range``, or a subscript of one of those -- and attribute access is
+    never proven here. Lambda and generator-expression bodies do not run
+    when the element is created, so they are not inspected; nested
+    comprehension targets shadow built-ins for the expressions that see
+    them, following comprehension scoping.
+    """
+    shadowed = shadowed_names or set()
+    if _has_dynamic_inner_allocation(elt, shadowed):
+        return False
+    stack: List[Tuple[ast.AST, FrozenSet[str]]] = [(elt, frozenset(shadowed))]
+    while stack:
+        node, active = stack.pop()
+        if isinstance(node, (ast.Lambda, ast.GeneratorExp)):
+            continue
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+            comp_active = set(active)
+            for gen in node.generators:
+                stack.append((gen.iter, frozenset(comp_active)))
+                comp_active.update(_collect_target_names(gen.target))
+                for if_expr in gen.ifs:
+                    stack.append((if_expr, frozenset(comp_active)))
+            if isinstance(node, ast.DictComp):
+                stack.append((node.key, frozenset(comp_active)))
+                stack.append((node.value, frozenset(comp_active)))
+            else:
+                stack.append((node.elt, frozenset(comp_active)))
+            continue
+        if isinstance(node, ast.Attribute):
+            # Property/descriptor access is an implicit call whose result
+            # size is not established by the attribute name alone.
+            return False
+        if isinstance(node, ast.Subscript):
+            # Indexed access is an implicit __getitem__ call: only a
+            # statically established receiver (see docstring) proves the
+            # result size. The receiver/index children are still visited
+            # below, so an unproven access nested inside a literal
+            # receiver (``[view[0], 2][0]``) is rejected too.
+            if not _is_established_subscript_receiver(node.value, active):
+                return False
+        if isinstance(node, ast.Call):
+            if not (isinstance(node.func, ast.Name) and node.func.id not in active):
+                return False
+            if node.func.id == "range":
+                pass
+            elif node.func.id in MATERIALIZING_COLLECTION_CONSTRUCTORS:
+                if _classify_materializing_call_size(node, set(active)) != "constant":
+                    return False
+            else:
+                return False
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, active))
+    return True
+
+
 def _collect_expr_named_exprs(expr: Optional[ast.AST], shadowed: Set[str]) -> None:
     """Collect ``ast.NamedExpr`` targets inside ``expr`` without entering nested scopes.
 
@@ -1053,6 +1154,7 @@ class OperationAnalyzer:
             node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
             for node_id, refs in enclosing_map.items()
         }
+
     def get_comprehension_shadows(
         self,
         statements: List[ast.AST],
@@ -1066,6 +1168,7 @@ class OperationAnalyzer:
                 self._comp_shadow_cache, owner, _collect_comprehension_shadows(list(statements))
             )
         return cached
+
     def get_shadowed_names(
         self,
         statements: List[ast.stmt],
@@ -1111,6 +1214,7 @@ class OperationAnalyzer:
             shadowed_names.update(comp_shadows.get(id(target_node), ()))
 
         return shadowed_names
+
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
@@ -1243,13 +1347,18 @@ class OperationAnalyzer:
                 if isinstance(node, ast.DictComp):
                     key_shadowed = shadowed | comp_shadow_map.get(id(node.key), set())
                     val_shadowed = shadowed | comp_shadow_map.get(id(node.value), set())
-                    is_matrix = (
+                    has_dynamic_inner = (
                         _has_dynamic_inner_allocation(node.key, key_shadowed)
                         or _has_dynamic_inner_allocation(node.value, val_shadowed)
                     )
+                    element_is_constant = (
+                        _is_proven_constant_element(node.key, key_shadowed)
+                        and _is_proven_constant_element(node.value, val_shadowed)
+                    )
                 else:
                     elt_shadowed = shadowed | comp_shadow_map.get(id(node.elt), set())
-                    is_matrix = _has_dynamic_inner_allocation(node.elt, elt_shadowed)
+                    has_dynamic_inner = _has_dynamic_inner_allocation(node.elt, elt_shadowed)
+                    element_is_constant = _is_proven_constant_element(node.elt, elt_shadowed)
                 # The element test alone is not enough: a comprehension
                 # that runs a fixed number of times allocates at most a
                 # constant multiple of the per-iteration size, so
@@ -1258,11 +1367,11 @@ class OperationAnalyzer:
                 # generator must iterate a provably constant-sized
                 # collection for the cap to apply; a single
                 # input-dependent generator keeps the matrix.
-                if is_matrix and all(
+                all_generators_constant = all(
                     _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
                     for gen in node.generators
-                ):
-                    is_matrix = False
+                )
+                is_matrix = has_dynamic_inner and not all_generators_constant
 
                 if is_matrix:
                     report.detected_allocations.append({
@@ -1283,16 +1392,37 @@ class OperationAnalyzer:
                             comp_kind = "Dict"
                         else:
                             comp_kind = "List"
-                        report.detected_allocations.append({
-                            "type": f"1D {comp_kind} Comprehension",
-                            "complexity": "O(n)",
-                            "line": getattr(node, "lineno", 0),
-                            "snippet": f"{comp_kind} comprehension allocation"
-                        })
-                        report.space_complexity_from_allocations = "O(n)"
-                        report.space_reasoning.append(
-                            f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
-                        )
+                        if all_generators_constant and element_is_constant:
+                            # Every generator iterates a provably
+                            # fixed-size source and each element is proven
+                            # constant-sized, so the whole collection is
+                            # O(1) auxiliary space: record it as such
+                            # without raising the allocation bound (a
+                            # larger allocation elsewhere still wins).
+                            # A fixed number of input-sized or unproven
+                            # elements stays O(n) below, as does an
+                            # unprovable generator size.
+                            report.detected_allocations.append({
+                                "type": f"1D {comp_kind} Comprehension",
+                                "complexity": "O(1)",
+                                "line": getattr(node, "lineno", 0),
+                                "snippet": f"{comp_kind} comprehension allocation"
+                            })
+                            report.space_reasoning.append(
+                                f"{comp_kind} comprehension iterates only fixed-size sources, "
+                                "so it creates a constant-sized collection requiring O(1) auxiliary space."
+                            )
+                        else:
+                            report.detected_allocations.append({
+                                "type": f"1D {comp_kind} Comprehension",
+                                "complexity": "O(n)",
+                                "line": getattr(node, "lineno", 0),
+                                "snippet": f"{comp_kind} comprehension allocation"
+                            })
+                            report.space_complexity_from_allocations = "O(n)"
+                            report.space_reasoning.append(
+                                f"{comp_kind} comprehension creates a new collection sized proportionally to input, requiring O(n) auxiliary space."
+                            )
 
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
                 is_list_mult = False
@@ -1485,12 +1615,14 @@ class OperationAnalyzer:
             """Class name when ``node`` constructs it directly (``View(...)``).
 
             A constructor call on a name that is not a known built-in type
-            is exact receiver evidence: the object is an instance of that
-            class, not merely annotated as one. A locally rebound name
+            is candidate exact receiver evidence, not proof by itself:
+            ``View(...)`` returns whatever ``View.__new__`` returns, which
+            may be an object of another type. A locally rebound name
             (untracked binding) is excluded; whether the name identifies a
-            single class defined in this source -- and is not rebound at
-            module level -- is verified in cost composition, where the
-            function index is available.
+            single class defined in this source, is not rebound at module
+            level, and provably instantiates to an instance of itself
+            (no unestablished ``__new__``) is verified in cost
+            composition, where the function index is available.
             """
             if (
                 isinstance(node, ast.Call)
