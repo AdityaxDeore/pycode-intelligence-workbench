@@ -162,6 +162,72 @@ def test_nested_loops_record_source_locations_and_loop_multipliers(client: TestC
     assert all(record["source_kind"] == "inferred" for record in loops)
 
 
+def test_logarithmic_loop_reports_log_multiplier_not_depth(client: TestClient):
+    data = _analyze(
+        client,
+        """def halve(n):
+    steps = 0
+    while n > 1:
+        n //= 2
+        steps += 1
+    return steps
+""",
+    )
+
+    loops = [record for record in data["cost_evidence"] if record["operation_kind"] == "loop"]
+    assert len(loops) == 1
+    record = loops[0]
+    assert record["operation_bound"] == "O(log n)"
+    assert record["loop_multiplier"] == "log n"
+    assert "Loop depth 1 contributes multiplier log n" in record["composition"]
+
+
+def test_nested_loops_with_different_bounds_compose_actual_multiplier(
+    client: TestClient,
+):
+    data = _analyze(
+        client,
+        """def mixed(n, m):
+    total = 0
+    for i in range(n):
+        for j in range(m):
+            total += i * j
+    return total
+""",
+    )
+
+    loops = [record for record in data["cost_evidence"] if record["operation_kind"] == "loop"]
+    assert len(loops) == 2
+    outer, inner = loops
+    assert outer["loop_multiplier"] == "n"
+    assert inner["operation_bound"] == "O(m)"
+    assert inner["loop_multiplier"] == "n*m"
+    assert "Loop depth 2 contributes multiplier n*m" in inner["composition"]
+
+
+def test_nested_logarithmic_loop_composes_with_outer_linear_bound(
+    client: TestClient,
+):
+    data = _analyze(
+        client,
+        """def scan(n, m):
+    total = 0
+    for i in range(n):
+        while m > 1:
+            m //= 2
+            total += 1
+    return total
+""",
+    )
+
+    loops = [record for record in data["cost_evidence"] if record["operation_kind"] == "loop"]
+    assert len(loops) == 2
+    outer, inner = loops
+    assert outer["loop_multiplier"] == "n"
+    assert inner["loop_multiplier"] == "n log n"
+    assert "Loop depth 2 contributes multiplier n log n" in inner["composition"]
+
+
 def test_resolved_user_call_and_key_callback_evidence(client: TestClient):
     data = _analyze(
         client,
@@ -286,6 +352,8 @@ def test_async_for_loop_is_partial_and_has_unresolved_evidence(client: TestClien
     assert record["source_kind"] == "inferred"
     assert record["operation_bound"] == "Unknown"
     assert record["confidence"] == "LOW"
+    assert record["loop_multiplier"] is None
+    assert "multiplier unresolved" in record["composition"]
     assert any("asynchronous iteration" in item.lower() for item in record["limitations"])
 
 

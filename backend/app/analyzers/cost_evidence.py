@@ -10,6 +10,7 @@ capped.
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from app.analyzers.complexity_classes import ComplexityClass
@@ -51,14 +52,40 @@ def _clip_list(items: Any) -> List[str]:
     return result
 
 
-def _loop_multiplier(depth: int) -> Optional[str]:
-    if depth <= 0:
+def _class_to_multiplier(value: Optional[ComplexityClass]) -> Optional[str]:
+    if value is None or value.category in ("unknown", "unsupported"):
         return None
-    degree = int(depth) if float(depth).is_integer() else depth
-    return "n" if depth == 1 else f"n^{degree}"
+    raw = value._raw_expression()
+    if raw.startswith("Unknown") or raw.startswith("Unsupported"):
+        return None
+    for superscript, exponent in (
+        ("²", "^2"),
+        ("³", "^3"),
+        ("⁴", "^4"),
+        ("⁵", "^5"),
+    ):
+        raw = raw.replace(superscript, exponent)
+    return raw
 
 
-def _safe_subtree_bound(loop: LoopInfo) -> str:
+def _safe_subtree_bound(
+    loop: LoopInfo, index: Optional[Dict[str, LoopInfo]] = None
+) -> str:
+    if index is not None:
+        def combined(current: LoopInfo) -> Optional[ComplexityClass]:
+            own = _cumulative_loop_class(current, index)
+            if own is None:
+                return None
+            result = own
+            for child in current.children:
+                child_value = combined(child)
+                if child_value is None:
+                    return None
+                result = ComplexityClass.dominant_of(result, child_value)
+            return result
+
+        result = combined(loop)
+        return result.big_o if result is not None else "Unknown"
     try:
         return loop.compute_tree_complexity().big_o
     except Exception:
@@ -69,6 +96,89 @@ def _iter_loops(loops: List[LoopInfo]):
     for loop in loops:
         yield loop
         yield from _iter_loops(loop.children)
+
+
+def _loop_index(cost: "FunctionCost") -> Dict[str, LoopInfo]:
+    index: Dict[str, LoopInfo] = {}
+    for loop in _iter_loops(cost.loops):
+        index[loop.loop_id] = loop
+        index.setdefault(f"loop@{loop.lineno}", loop)
+    return index
+
+
+def _loop_bound_class(loop: LoopInfo) -> Optional[ComplexityClass]:
+    if loop.loop_type == "async_for" or loop.bound_symbol == "unknown":
+        return None
+    notation = loop.complexity_class or "Unknown"
+    symbol = (loop.bound_symbol or "").strip()
+    if (
+        notation == "O(n)"
+        and not loop.is_dependent_on_outer
+        and symbol not in ("", "n", "constant", "unknown")
+        and re.fullmatch(r"[a-zA-Z](?:\s*[+*]\s*[a-zA-Z])*", symbol)
+    ):
+        notation = f"O({symbol})"
+    bound = ComplexityClass.from_big_o(notation)
+    if bound.category in ("unknown", "unsupported"):
+        return None
+    return bound
+
+
+def _cumulative_loop_class(
+    loop: LoopInfo, index: Dict[str, LoopInfo]
+) -> Optional[ComplexityClass]:
+    """Product of the loop's own bound and every ancestor loop bound."""
+    bounds: List[ComplexityClass] = []
+    seen = set()
+    current: Optional[LoopInfo] = loop
+    while current is not None:
+        if current.loop_id in seen:
+            return None
+        seen.add(current.loop_id)
+        bound = _loop_bound_class(current)
+        if bound is None:
+            return None
+        bounds.append(bound)
+        if not current.parent_id:
+            break
+        current = index.get(current.parent_id)
+        if current is None:
+            return None
+    combined = ComplexityClass.constant()
+    for bound in reversed(bounds):
+        combined = ComplexityClass.multiply(combined, bound)
+    if combined.category in ("unknown", "unsupported"):
+        return None
+    return combined
+
+
+def _loop_context_for_line(
+    cost: "FunctionCost", line: Optional[int], depth: int
+) -> Optional[ComplexityClass]:
+    if depth <= 0 or line is None:
+        return None
+    index = _loop_index(cost)
+    candidates = [
+        loop
+        for loop in _iter_loops(cost.loops)
+        if loop.depth == depth and loop.lineno <= line
+    ]
+    if not candidates:
+        return None
+    loop = max(candidates, key=lambda item: (item.lineno, item.column or 0))
+    return _cumulative_loop_class(loop, index)
+
+
+def _call_loop_context(
+    cost: "FunctionCost", site: "CallSite"
+) -> Optional[ComplexityClass]:
+    if not site.is_in_loop:
+        return None
+    index = _loop_index(cost)
+    loop = index.get(site.enclosing_loop_id) if site.enclosing_loop_id else None
+    if loop is not None:
+        return _cumulative_loop_class(loop, index)
+    return _loop_context_for_line(cost, site.lineno, max(1, site.loop_depth))
 
 
 def _builtin_call_classification(
@@ -135,6 +245,7 @@ def _call_composition(
     complete: bool,
     bound: str,
     loop_depth: int,
+    loop_multiplier_class: Optional[ComplexityClass] = None,
 ) -> str:
     if not complete:
         known = cost.known_time_complexity or cost.time_complexity.big_o
@@ -149,21 +260,17 @@ def _call_composition(
         )
     if site.is_in_loop:
         depth = max(1, loop_depth)
-        multiplier = _loop_multiplier(depth) or "n"
+        if loop_multiplier_class is None:
+            return (
+                f"Enclosed in loop depth {depth} whose iteration bound is unresolved; "
+                f"per-iteration bound {bound} is not multiplied into a proven contribution."
+            )
+        multiplier = _class_to_multiplier(loop_multiplier_class) or "1"
         if call_cost > ComplexityClass.constant() and call_cost.category not in (
             "unknown",
             "unsupported",
         ):
-            is_independent = any(
-                classification.get("category") == "INDEPENDENT_INPUT_SIZE"
-                for classification in site.arg_classifications
-            )
-            if is_independent and call_cost.category == "linear":
-                scaled = ComplexityClass.multi_variable("n*m")
-            else:
-                scaled = ComplexityClass.multiply(
-                    ComplexityClass.polynomial(float(depth)), call_cost
-                )
+            scaled = ComplexityClass.multiply(loop_multiplier_class, call_cost)
             return (
                 f"Enclosed in loop depth {depth} (multiplier {multiplier}); scaled "
                 f"contribution {scaled.big_o}; aggregate {cost.time_complexity.big_o}."
@@ -183,6 +290,7 @@ def _call_evidence(
 ) -> CostEvidence:
     call_cost, complete, description = composer._resolve_call_site_cost(site)
     depth = max(1, site.loop_depth) if site.is_in_loop else 0
+    loop_multiplier_class = _call_loop_context(cost, site)
     bound = (
         "Unknown"
         if not complete or site.is_in_async_loop
@@ -266,10 +374,18 @@ def _call_evidence(
         arguments=arguments,
         operation_bound=bound,
         loop_depth=depth,
-        loop_multiplier=_loop_multiplier(depth),
+        loop_multiplier=_class_to_multiplier(loop_multiplier_class),
         enclosing_loop_id=site.enclosing_loop_id,
         composition=_clip(
-            _call_composition(cost, site, call_cost, complete, bound, depth)
+            _call_composition(
+                cost,
+                site,
+                call_cost,
+                complete,
+                bound,
+                depth,
+                loop_multiplier_class,
+            )
         ),
         assumptions=_clip_list(assumptions),
         limitations=limitations,
@@ -278,8 +394,13 @@ def _call_evidence(
 
 
 def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
-    bound = loop.complexity_class or "Unknown"
-    unknown_bound = bound.startswith("Unknown") or loop.loop_type == "async_for"
+    loop_index = _loop_index(cost)
+    own_bound = _loop_bound_class(loop)
+    bound = own_bound.big_o if own_bound is not None else (loop.complexity_class or "Unknown")
+    unknown_bound = own_bound is None or loop.loop_type == "async_for"
+    multiplier = _class_to_multiplier(
+        _cumulative_loop_class(loop, loop_index)
+    )
     evidence = _clip_list(
         [
             f"iterable: {loop.iterable_str}" if loop.iterable_str else None,
@@ -288,6 +409,13 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
         ]
     )
     limitations = _clip_list([loop.reasoning] if unknown_bound else [])
+    if multiplier is None:
+        limitations = _clip_list(
+            limitations
+            + [
+                "Enclosing loop bound is unresolved; no proven loop multiplier is reported."
+            ]
+        )
     if loop.loop_type == "async_for":
         limitations = _clip_list(
             limitations
@@ -307,12 +435,12 @@ def _loop_evidence(cost: "FunctionCost", loop: LoopInfo) -> CostEvidence:
         arguments=[],
         operation_bound=bound,
         loop_depth=loop.depth,
-        loop_multiplier=_loop_multiplier(loop.depth),
+        loop_multiplier=multiplier,
         enclosing_loop_id=loop.parent_id,
         composition=_clip(
             f"Loop depth {loop.depth} contributes multiplier "
-            f"{_loop_multiplier(loop.depth) or '1'}; subtree bound "
-            f"{_safe_subtree_bound(loop)}; aggregate {cost.time_complexity.big_o}."
+            f"{multiplier or 'unresolved'}; subtree bound "
+            f"{_safe_subtree_bound(loop, loop_index)}; aggregate {cost.time_complexity.big_o}."
         ),
         assumptions=[],
         limitations=limitations,
@@ -338,9 +466,12 @@ def _operation_evidence(
         assumptions.append(
             "Membership cost is inferred from local container type evidence or a name heuristic."
         )
+    multiplier = _class_to_multiplier(
+        _loop_context_for_line(cost, op.get("line"), depth)
+    )
     if depth > 0:
         composition = (
-            f"Inside loop depth {depth} (multiplier {_loop_multiplier(depth) or 'n'}); "
+            f"Inside loop depth {depth} (multiplier {multiplier or 'unresolved'}); "
             f"operation cost {bound} contributes to repeated loop work; aggregate "
             f"{cost.time_complexity.big_o}."
         )
@@ -363,7 +494,7 @@ def _operation_evidence(
         arguments=[],
         operation_bound=bound,
         loop_depth=depth,
-        loop_multiplier=_loop_multiplier(depth),
+        loop_multiplier=multiplier,
         enclosing_loop_id=None,
         composition=_clip(composition),
         assumptions=_clip_list(assumptions),
@@ -375,6 +506,10 @@ def _operation_evidence(
 def _allocation_evidence(cost: "FunctionCost", allocation: Dict[str, Any]) -> CostEvidence:
     type_name = str(allocation.get("type") or "allocation")
     bound = str(allocation.get("complexity") or "Unknown")
+    depth = int(allocation.get("loop_depth") or 0)
+    multiplier = _class_to_multiplier(
+        _loop_context_for_line(cost, allocation.get("line"), depth)
+    )
     return CostEvidence(
         evidence_id="",
         scope_id=cost.func_id,
@@ -388,8 +523,8 @@ def _allocation_evidence(cost: "FunctionCost", allocation: Dict[str, Any]) -> Co
         receiver_evidence=_clip_list([allocation.get("snippet") or type_name]),
         arguments=[],
         operation_bound=bound,
-        loop_depth=int(allocation.get("loop_depth") or 0),
-        loop_multiplier=_loop_multiplier(int(allocation.get("loop_depth") or 0)),
+        loop_depth=depth,
+        loop_multiplier=multiplier,
         enclosing_loop_id=None,
         composition=_clip(
             f"Auxiliary space contribution {bound} from {type_name}; space is combined "
@@ -571,6 +706,9 @@ def _generic_unresolved_evidence(
     context = entry.get("context")
     reason = str(entry.get("reason") or "Operation cost is unresolved.")
     depth = int(entry.get("loop_depth") or 0)
+    multiplier = _class_to_multiplier(
+        _loop_context_for_line(cost, entry.get("line"), depth)
+    )
     known = cost.known_time_complexity or cost.time_complexity.big_o
     return CostEvidence(
         evidence_id="",
@@ -586,7 +724,7 @@ def _generic_unresolved_evidence(
         arguments=[],
         operation_bound="Unknown",
         loop_depth=depth,
-        loop_multiplier=_loop_multiplier(depth),
+        loop_multiplier=multiplier,
         enclosing_loop_id=None,
         composition=_clip(
             f"Unresolved operation excluded from proven bounds; known contribution remains "
