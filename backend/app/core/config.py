@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     MAX_REQUEST_BODY_BYTES: int = 1_048_576  # 1 MiB
     MAX_BRACKET_NESTING: int = 128
 
+    # Optional default target Python syntax version ('major.minor', e.g. '3.11').
+    # When None, SafeASTParser uses the active backend interpreter version.
+    DEFAULT_TARGET_PYTHON_VERSION: Optional[str] = None
+
     # ------------------------------------------------------------------
     # Authentication and authorization
     # ------------------------------------------------------------------
