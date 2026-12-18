@@ -552,3 +552,113 @@ def test_shadow_caches_do_not_retain_analyzed_trees():
     assert analyzer._scope_shadow_cache == {}
     assert analyzer._module_enclosing_cache == {}
     assert analyzer._comp_shadow_cache == {}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A custom __new__ returning another type: View(...) is not a
+        # View, so View.__getitem__ is not the dispatch target.
+        """
+        class View:
+            def __new__(cls):
+                return []
+
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = View()[:]
+        """,
+        # Same through a local binding of the constructed value.
+        """
+        class View:
+            def __new__(cls):
+                return "text"
+
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            view = View()
+            for _ in range(n):
+                part = view[:]
+        """,
+        # An inherited __new__ decides what instantiation returns too.
+        """
+        class Base:
+            def __new__(cls):
+                return []
+
+        class View(Base):
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = View()[:]
+        """,
+        # A list subclass with a custom __new__ is not proven to
+        # produce a list (or a MyList) either.
+        """
+        class MyList(list):
+            def __new__(cls):
+                return "text"
+
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = MyList()[:]
+        """,
+        # Nor is a str subclass whose __new__ returns another object.
+        """
+        class MyStr(str):
+            def __new__(cls):
+                return []
+
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = MyStr()[:]
+        """,
+    ],
+)
+def test_constructed_receiver_with_custom_new_stays_unresolved(source):
+    scope = _scope(_analyze(source))
+    entries = _slice_costs(scope)
+    assert len(entries) == 1, scope["unresolved_costs"]
+    assert "__new__" in entries[0]["reason"]
+    assert scope["time_complexity"].startswith("Unknown")
+    assert scope["known_time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "PARTIAL"
+
+
+def test_constructed_receiver_with_identity_new_still_resolves():
+    scope = _scope(
+        _analyze(
+            """
+            class View:
+                def __new__(cls):
+                    return super().__new__(cls)
+
+                def __getitem__(self, key):
+                    return 1
+
+            def process(n):
+                view = View()
+                for _ in range(n):
+                    part = view[:]
+            """
+        )
+    )
+    # The slice resolves; the scope stays PARTIAL only because the
+    # View() constructor call is a separate unresolved call site.
+    assert _slice_costs(scope) == []
+    assert scope["known_time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "PARTIAL"
+    assert [u["operation"] for u in scope["unresolved_costs"]] == ["View"]
