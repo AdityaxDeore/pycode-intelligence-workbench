@@ -964,6 +964,215 @@ class RecursionAnalyzer:
                         return True
             return False
 
+        execution_nodes = list(iter_execution_nodes(
+            func_node.body, scope="function", eager_annotations=eager_annotations
+        ))
+        recursive_lines = [
+            getattr(node, "lineno", 10**9)
+            for node in execution_nodes
+            if self._is_recursive_call(node, func_node.name)
+        ]
+        first_recursive_line = min(recursive_lines) if recursive_lines else None
+
+        def is_direct_cache_read(node: ast.AST, target_map: str, target_key: str) -> bool:
+            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                return (
+                    node.value.id == target_map
+                    and self._memo_key_dump(node.slice) == target_key
+                )
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == target_map
+                and node.args
+            ):
+                return self._memo_key_dump(node.args[0]) == target_key
+            return False
+
+        local_cache_reads: Dict[str, List[Tuple[str, str]]] = {}
+        for node in execution_nodes:
+            value: Optional[ast.expr] = None
+            targets: List[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                value = node.value
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                value = node.value
+                targets = [node.target]
+            elif isinstance(node, ast.NamedExpr):
+                value = node.value
+                targets = [node.target]
+            if value is None:
+                continue
+            read_matches: List[Tuple[str, str]] = []
+            for sub in iter_execution_nodes(
+                [value], scope="function", eager_annotations=eager_annotations
+            ):
+                if (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.value, ast.Name)
+                    and is_cache_name(sub.value.id)
+                ):
+                    read_matches.append((sub.value.id, self._memo_key_dump(sub.slice)))
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and isinstance(sub.func.value, ast.Name)
+                    and is_cache_name(sub.func.value.id)
+                    and sub.args
+                ):
+                    read_matches.append(
+                        (sub.func.value.id, self._memo_key_dump(sub.args[0]))
+                    )
+            if not read_matches:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    local_cache_reads.setdefault(target.id, []).extend(read_matches)
+
+        def expr_is_cache_derived(
+            expr: Optional[ast.expr], target_map: str, target_key: str
+        ) -> bool:
+            if expr is None:
+                return False
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if is_direct_cache_read(sub, target_map, target_key):
+                    return True
+                if isinstance(sub, ast.Name) and any(
+                    m == target_map and k == target_key
+                    for m, k in local_cache_reads.get(sub.id, [])
+                ):
+                    return True
+            return False
+
+        def subtree_has_recursive_call(nodes: List[ast.AST]) -> bool:
+            return any(
+                self._is_recursive_call(sub, func_node.name)
+                for root in nodes
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                )
+            )
+
+        def subtree_has_store(
+            nodes: List[ast.AST], target_map: str, target_key: str
+        ) -> bool:
+            for root in nodes:
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    if isinstance(sub, ast.Assign):
+                        targets = sub.targets
+                    elif isinstance(sub, ast.AnnAssign):
+                        targets = [sub.target]
+                    else:
+                        continue
+                    for target in targets:
+                        if (
+                            isinstance(target, ast.Subscript)
+                            and isinstance(target.value, ast.Name)
+                            and target.value.id == target_map
+                            and self._memo_key_dump(target.slice) == target_key
+                        ):
+                            return True
+            return False
+
+        def branch_has_safe_cached_return(
+            nodes: List[ast.AST], target_map: str, target_key: str
+        ) -> bool:
+            if subtree_has_recursive_call(nodes):
+                return False
+            for root in nodes:
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    if isinstance(sub, ast.Return) and expr_is_cache_derived(
+                        sub.value, target_map, target_key
+                    ):
+                        return True
+            return False
+
+        def has_effective_lookup(target_map: str, target_key: str) -> bool:
+            """Prove the cache read guards a path that returns without recursive work."""
+            if first_recursive_line is None:
+                return True
+
+            def has_later_cached_return(after_line: int) -> bool:
+                return any(
+                    isinstance(sub, ast.Return)
+                    and getattr(sub, "lineno", 0) > after_line
+                    and expr_is_cache_derived(sub.value, target_map, target_key)
+                    for sub in execution_nodes
+                )
+
+            for node in execution_nodes:
+                if not isinstance(node, ast.If):
+                    continue
+                if getattr(node, "lineno", 10**9) >= first_recursive_line:
+                    continue
+                test_nodes = list(iter_execution_nodes(
+                    [node.test], scope="function", eager_annotations=eager_annotations
+                ))
+                membership_ops = [
+                    sub.ops[0]
+                    for sub in test_nodes
+                    if isinstance(sub, ast.Compare)
+                    and len(sub.ops) == 1
+                    and isinstance(sub.ops[0], (ast.In, ast.NotIn))
+                    and isinstance(sub.comparators[0], ast.Name)
+                    and sub.comparators[0].id == target_map
+                    and self._memo_key_dump(sub.left) == target_key
+                ]
+                if membership_ops:
+                    if isinstance(membership_ops[0], ast.In) and branch_has_safe_cached_return(
+                        node.body, target_map, target_key
+                    ):
+                        return True
+                    if (
+                        isinstance(membership_ops[0], ast.NotIn)
+                        and subtree_has_recursive_call(node.body)
+                        and subtree_has_store(node.body, target_map, target_key)
+                        and has_later_cached_return(
+                            getattr(node, "end_lineno", node.lineno)
+                        )
+                    ):
+                        return True
+
+                test_uses_value = any(
+                    is_direct_cache_read(sub, target_map, target_key)
+                    or (
+                        isinstance(sub, ast.Name)
+                        and any(
+                            m == target_map and k == target_key
+                            for m, k in local_cache_reads.get(sub.id, [])
+                        )
+                    )
+                    for sub in test_nodes
+                )
+                if not test_uses_value:
+                    continue
+                if branch_has_safe_cached_return(node.body, target_map, target_key):
+                    return True
+                if branch_has_safe_cached_return(node.orelse, target_map, target_key):
+                    return True
+                if (
+                    (
+                        subtree_has_recursive_call(node.body)
+                        and subtree_has_store(node.body, target_map, target_key)
+                    )
+                    or (
+                        subtree_has_recursive_call(node.orelse)
+                        and subtree_has_store(node.orelse, target_map, target_key)
+                    )
+                ) and has_later_cached_return(getattr(node, "end_lineno", node.lineno)):
+                    return True
+            return False
+
         coherent: List[Tuple[str, ast.expr]] = []
         ambiguity_reasons: List[str] = []
 
@@ -1034,6 +1243,14 @@ class RecursionAnalyzer:
                 ambiguity_reasons.append(
                     f"Ambiguous memoization pattern: stores into mapping '{map_name}' do not include a recursive call "
                     f"to '{func_node.name}'."
+                )
+                continue
+
+            key_dump = next(iter(key_dumps))
+            if not has_effective_lookup(map_name, key_dump):
+                ambiguity_reasons.append(
+                    f"Ambiguous memoization pattern: cache lookup on mapping '{map_name}' "
+                    "is not used on a return or control-flow path that avoids recursive work."
                 )
                 continue
 

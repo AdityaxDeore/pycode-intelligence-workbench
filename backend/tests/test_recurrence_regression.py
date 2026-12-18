@@ -586,6 +586,55 @@ def recurse(n, memo):
     assert res.analysis_status == "PARTIAL"
 
 
+def test_memoization_discarded_get_does_not_prove_memoization(analyzer, parser):
+    """Issue #185: a discarded memo.get(n) must not prove that the cache reduces recursion."""
+    code = """
+def fib(n, memo):
+    if n <= 1:
+        return n
+    memo.get(n)
+    memo[n] = fib(n - 1, memo) + fib(n - 2, memo)
+    return memo[n]
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+    assert any(
+        "control-flow path" in item for item in rel.memoization_evidence
+    )
+
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is False
+    assert res.recurrence.memoization_status == "ambiguous"
+    assert res.time_complexity == "O(2^n)"
+    assert res.analysis_status == "PARTIAL"
+    assert any("memoization" in item.lower() for item in res.limitations)
+
+
+def test_memoization_get_return_fast_path_is_proven(analyzer, parser):
+    """Issue #185: memo.get(n) used by a return fast path proves memoization."""
+    code = """
+def fib(n, memo):
+    cached = memo.get(n)
+    if cached is not None:
+        return cached
+    if n <= 1:
+        return n
+    result = fib(n - 1, memo) + fib(n - 2, memo)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is True
+    assert res.recurrence.memoization_status == "proven"
+    assert res.time_complexity == "O(n)"
+    assert res.analysis_status == "COMPLETE"
+
+
 def test_memoization_unrelated_map_rebind_and_assignment_are_partial(analyzer, parser):
     """Issue #185: unrelated map rebinding or unrelated mapping assignment cannot prove memoization."""
     rebound_code = """
