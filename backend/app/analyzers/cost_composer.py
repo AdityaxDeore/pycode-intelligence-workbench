@@ -2811,6 +2811,8 @@ class CostComposer:
         node: Optional[ast.AST],
         depth: int = 0,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Static evidence about the object the expression ``node`` produces.
 
@@ -2843,13 +2845,20 @@ class CostComposer:
                 return self._builtin_receiver("bytes", "bytes literal")
             return LengthReceiver.unknown("a constant of a type that has no length")
         if isinstance(node, ast.BinOp):
-            return self._resolve_operated_receiver(scope_id, node, depth, local_receivers)
+            return self._resolve_operated_receiver(
+                scope_id, node, depth, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
         if isinstance(node, ast.Call):
-            return self._resolve_constructed_receiver(scope_id, node, local_receivers)
+            return self._resolve_constructed_receiver(
+                scope_id, node, local_receivers, strict_string_conversion=strict_string_conversion
+            )
         if isinstance(node, ast.Name):
             if local_receivers is not None and node.id in local_receivers:
                 return local_receivers[node.id]
-            return self._resolve_named_receiver(scope_id, node.id, depth)
+            return self._resolve_named_receiver(
+                scope_id, node.id, depth, strict_string_conversion=strict_string_conversion
+            )
         # Attribute reads, subscripts, arithmetic, conditional expressions and
         # awaited values carry no type evidence this analysis can establish.
         return LengthReceiver.unknown(
@@ -2862,6 +2871,8 @@ class CostComposer:
         node: ast.BinOp,
         depth: int,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Receiver evidence for a binary expression over built-in sequences.
 
@@ -2879,7 +2890,8 @@ class CostComposer:
         if isinstance(node.op, ast.Mult):
             for repeated, count in ((node.left, node.right), (node.right, node.left)):
                 sequence = self._resolve_length_receiver(
-                    scope_id, repeated, depth + 1, local_receivers
+                    scope_id, repeated, depth + 1, local_receivers,
+                    strict_string_conversion=strict_string_conversion,
                 )
                 if sequence.kind != "builtin" or sequence.detail not in sequence_types:
                     continue
@@ -2893,7 +2905,8 @@ class CostComposer:
                 # defined here is not: its ``__rmul__`` decides the result
                 # type, so the repetition establishes nothing.
                 counter = self._resolve_length_receiver(
-                    scope_id, count, depth + 1, local_receivers
+                    scope_id, count, depth + 1, local_receivers,
+                    strict_string_conversion=strict_string_conversion,
                 )
                 if counter.kind == "class":
                     return LengthReceiver.unknown(
@@ -2910,8 +2923,14 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Add):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
-            right = self._resolve_length_receiver(scope_id, node.right, depth + 1, local_receivers)
+            left = self._resolve_length_receiver(
+                scope_id, node.left, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
+            right = self._resolve_length_receiver(
+                scope_id, node.right, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
             if (
                 left.kind == "builtin"
                 and left.detail in sequence_types
@@ -2928,7 +2947,10 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Mod):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
+            left = self._resolve_length_receiver(
+                scope_id, node.left, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
             if left.kind == "builtin" and left.detail in ("str", "bytes"):
                 return self._builtin_receiver(
                     left.detail,
@@ -2945,6 +2967,8 @@ class CostComposer:
         scope_id: str,
         call: ast.Call,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Receiver evidence for the result of a call expression."""
         if not isinstance(call.func, ast.Name):
@@ -2960,7 +2984,7 @@ class CostComposer:
                 f"'{self._unparse(call)}' is not established"
             )
         if name in SIZED_BUILTIN_TYPES:
-            if name == "str" and (
+            if strict_string_conversion and name == "str" and (
                 call.keywords or len(call.args) > 1
                 or call.args and not isinstance(call.args[0], ast.Constant)
             ):
@@ -3139,7 +3163,9 @@ class CostComposer:
             f"annotation '{self._unparse(annotation)}' does not establish a sized type"
         )
 
-    def _resolve_named_receiver(self, scope_id: str, name: str, depth: int) -> LengthReceiver:
+    def _resolve_named_receiver(
+        self, scope_id: str, name: str, depth: int, *, strict_string_conversion: bool = False
+    ) -> LengthReceiver:
         """Receiver evidence for a name, from every binding it has in its own scope.
 
         Every binding of the name inside the scope is collected and they must
@@ -3189,14 +3215,21 @@ class CostComposer:
             else list(getattr(info.node, "body", []))
         )
 
-        for node in iter_binding_nodes(statements, eager_annotations=self.index.eager_annotations):
+        binding_nodes = (
+            iter_binding_nodes(statements, eager_annotations=self.index.eager_annotations)
+            if strict_string_conversion else iter_scope_nodes(statements)
+        )
+        for node in binding_nodes:
             if isinstance(node, ast.Assign):
                 if not self._targets_bind_name(node.targets, name):
                     continue
                 if any(
                     isinstance(target, ast.Name) and target.id == name for target in node.targets
                 ):
-                    bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                    bindings.append(self._resolve_length_receiver(
+                        scope_id, node.value, depth + 1,
+                        strict_string_conversion=strict_string_conversion,
+                    ))
                 else:
                     bindings.append(LengthReceiver.unknown(
                         f"'{name}' is bound by unpacking on line {getattr(node, 'lineno', 0)}"
@@ -3215,7 +3248,10 @@ class CostComposer:
                 # have to agree, which keeps ``buffer: list = [0] * n`` constant
                 # while leaving ``value: list = Custom()`` unresolved.
                 bindings.append(self._annotation_receiver(scope_id, node.annotation))
-                bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                bindings.append(self._resolve_length_receiver(
+                    scope_id, node.value, depth + 1,
+                    strict_string_conversion=strict_string_conversion,
+                ))
             elif isinstance(node, ast.AugAssign):
                 if isinstance(node.target, ast.Name) and node.target.id == name:
                     bindings.append(LengthReceiver.unknown(
@@ -3272,7 +3308,7 @@ class CostComposer:
                     bindings.append(LengthReceiver.unknown(
                         f"'{name}' is bound to a definition, not to a sized object"
                     ))
-            elif name in bound_names(node):
+            elif strict_string_conversion and name in bound_names(node):
                 bindings.append(LengthReceiver.unknown(
                     f"'{name}' has an unsupported binding on line {getattr(node, 'lineno', 0)}"
                 ))
@@ -3297,7 +3333,7 @@ class CostComposer:
                 return LengthReceiver.unknown(
                     f"'{name}' is bound to more than one kind of object in '{info.name}'"
                 )
-        if not merged.assumed:
+        if strict_string_conversion and not merged.assumed:
             assumption = next((binding for binding in bindings if binding.assumed), None)
             if assumption is not None:
                 return assumption
@@ -4050,7 +4086,9 @@ class CostComposer:
                 isinstance(node, ast.Name) for node in ast.walk(value)
             ):
                 return None
-            evidence = self._resolve_length_receiver(site.caller_id, value)
+            evidence = self._resolve_length_receiver(
+                site.caller_id, value, strict_string_conversion=True
+            )
             if evidence.kind != "builtin":
                 return None
             if evidence.assumed:
