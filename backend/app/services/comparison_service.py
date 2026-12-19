@@ -541,8 +541,17 @@ class ComparisonService:
         b_items = base_snap.get(inventory_key)
         t_items = target_snap.get(inventory_key)
 
-        # Distinguish missing inventory from empty inventory
-        if not schema_compatible or b_items is None or t_items is None:
+        # Distinguish missing/malformed inventory from empty inventory.
+        # A non-list inventory, or one containing non-dict entries, cannot be
+        # compared occurrence-by-occurrence; report it as unavailable rather
+        # than counting entries that the added/removed lists would drop.
+        if (
+            not schema_compatible
+            or not isinstance(b_items, list)
+            or not isinstance(t_items, list)
+            or any(not isinstance(item, dict) for item in b_items)
+            or any(not isinstance(item, dict) for item in t_items)
+        ):
             return UnresolvedInventoryDiff(
                 base_count=len(b_items) if isinstance(b_items, list) else None,
                 target_count=len(t_items) if isinstance(t_items, list) else None,
@@ -553,12 +562,44 @@ class ComparisonService:
                 retained=[],
             )
 
-        b_map = {item_key_fn(item): item for item in b_items if isinstance(item, dict)}
-        t_map = {item_key_fn(item): item for item in t_items if isinstance(item, dict)}
+        # Count-aware (multiset) comparison by the identity key: duplicate
+        # occurrences sharing a key (e.g. two unresolved calls to the same
+        # callee on one line) must each be preserved, otherwise the
+        # added/removed/retained lists and the status derived from them
+        # disagree with the occurrence counts and delta.
+        b_by_key: Dict[str, List[int]] = defaultdict(list)
+        for index, item in enumerate(b_items):
+            b_by_key[item_key_fn(item)].append(index)
+        t_by_key: Dict[str, List[int]] = defaultdict(list)
+        for index, item in enumerate(t_items):
+            t_by_key[item_key_fn(item)].append(index)
 
-        added = [item for k, item in t_map.items() if k not in b_map]
-        removed = [item for k, item in b_map.items() if k not in t_map]
-        retained = [item for k, item in t_map.items() if k in b_map]
+        matched_base: Set[int] = set()
+        matched_target: Set[int] = set()
+        for key, t_indices in t_by_key.items():
+            b_indices = b_by_key.get(key, [])
+            # Pair exact payloads first so that, when same-key occurrences
+            # differ in details outside the key (col_offset, loop_depth,
+            # reason), the occurrence left unmatched is the one that
+            # actually appeared/disappeared.
+            for t_index in t_indices:
+                for b_index in b_indices:
+                    if b_index not in matched_base and b_items[b_index] == t_items[t_index]:
+                        matched_base.add(b_index)
+                        matched_target.add(t_index)
+                        break
+            # Pair any remaining same-key occurrences in order; they are
+            # retained under the existing key identity, showing the target
+            # payload.
+            remaining_base = [i for i in b_indices if i not in matched_base]
+            remaining_target = [i for i in t_indices if i not in matched_target]
+            for b_index, t_index in zip(remaining_base, remaining_target):
+                matched_base.add(b_index)
+                matched_target.add(t_index)
+
+        added = [item for index, item in enumerate(t_items) if index not in matched_target]
+        removed = [item for index, item in enumerate(b_items) if index not in matched_base]
+        retained = [item for index, item in enumerate(t_items) if index in matched_target]
 
         delta = len(t_items) - len(b_items)
         status = "IDENTICAL" if len(added) == 0 and len(removed) == 0 else "CHANGED"
