@@ -733,6 +733,78 @@ def test_memoization_deleted_or_branch_rebound_cache_alias_is_partial(
     assert rel.memoization_status == "ambiguous"
 
 
+def test_memoization_cache_alias_rebound_on_alternate_branch_is_partial(analyzer, parser):
+    """Issue #185: a later cache read in another branch cannot prove the alias."""
+    code = """
+def fib(n, memo, flag):
+    cached = None
+    if flag:
+        cached = 0
+    else:
+        cached = memo.get(n)
+    if cached is not None:
+        return cached
+    if n <= 1:
+        return n
+    result = fib(n - 1, memo, flag) + fib(n - 2, memo, flag)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is False
+    assert res.recurrence.memoization_status == "ambiguous"
+    assert res.time_complexity == "O(2^n)"
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_memoization_cache_alias_in_loop_body_is_not_proof_after_loop(analyzer, parser):
+    """Issue #185: a cache read inside a loop does not prove an alias after it."""
+    code = """
+def fib(n, memo):
+    for _ in range(1):
+        cached = memo.get(n)
+    if cached is not None:
+        return cached
+    if n <= 1:
+        return n
+    result = fib(n - 1, memo) + fib(n - 2, memo)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+
+
+def test_memoization_cache_alias_bound_on_every_branch_is_proven(analyzer, parser):
+    """Issue #185: matching cache reads on all branches preserve alias evidence."""
+    code = """
+def fib(n, memo, flag):
+    if flag:
+        cached = memo.get(n)
+    else:
+        cached = memo.get(n)
+    if cached is not None:
+        return cached
+    if n <= 1:
+        return n
+    result = fib(n - 1, memo, flag) + fib(n - 2, memo, flag)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is True
+    assert res.recurrence.memoization_status == "proven"
+    assert res.time_complexity == "O(n)"
+    assert res.analysis_status == "COMPLETE"
+
+
 def test_memoization_reassigned_alias_from_cache_read_is_proven(analyzer, parser):
     """Issue #185: a later cache read independently re-establishes the alias proof."""
     code = """

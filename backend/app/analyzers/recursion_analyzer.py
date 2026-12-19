@@ -1508,31 +1508,12 @@ class RecursionAnalyzer:
                 return self._memo_key_dump(node.args[0]) == target_key
             return False
 
-        # Reaching-definition style alias tracking: every binding (assignment,
-        # augmented assignment, deletion, loop/with/except target) is recorded
-        # with its source line. An alias is cache-derived at a use only when the
-        # most recent binding before that use came from the matching cache read.
-        # This invalidates stale evidence after reassignment, deletion, or a
-        # branch-local rebinding.
-        alias_events: Dict[str, List[Tuple[int, int, List[Tuple[str, str]]]]] = {}
-        event_order = 0
-
-        def record_alias_event(
-            target: ast.AST, line: int, matches: List[Tuple[str, str]]
-        ) -> None:
-            nonlocal event_order
-            names: List[str] = []
-            if isinstance(target, ast.Name):
-                names = [target.id]
-            elif isinstance(target, (ast.Tuple, ast.List)):
-                for element in target.elts:
-                    if isinstance(element, ast.Name):
-                        names.append(element.id)
-            for name in names:
-                event_order += 1
-                alias_events.setdefault(name, []).append(
-                    (line, event_order, list(matches))
-                )
+        # Control-flow-aware must-alias tracking. An alias is cache-derived at a
+        # use only when every path reaching that use last bound the name to a
+        # matching cache read. Branch and loop paths are joined by keeping only
+        # bindings proven on both sides, so reassignment, deletion, augmented
+        # assignment, and branch- or loop-local rebinding invalidate evidence.
+        env_snapshots: Dict[int, Dict[str, List[Tuple[str, str]]]] = {}
 
         def cache_read_matches_in(expr: Optional[ast.expr]) -> List[Tuple[str, str]]:
             if expr is None:
@@ -1560,61 +1541,195 @@ class RecursionAnalyzer:
                     )
             return matches
 
-        for node in execution_nodes:
-            line = getattr(node, "lineno", 10**9)
+        def clear_target(env: Dict[str, List[Tuple[str, str]]], target: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                env.pop(target.id, None)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for element in target.elts:
+                    clear_target(env, element)
+
+        def assign_target(
+            env: Dict[str, List[Tuple[str, str]]],
+            target: ast.AST,
+            matches: List[Tuple[str, str]],
+        ) -> None:
+            if isinstance(target, ast.Name):
+                if matches:
+                    env[target.id] = list(dict.fromkeys(matches))
+                else:
+                    env.pop(target.id, None)
+            else:
+                clear_target(env, target)
+
+        def join_env(
+            left: Dict[str, List[Tuple[str, str]]],
+            right: Dict[str, List[Tuple[str, str]]],
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            joined: Dict[str, List[Tuple[str, str]]] = {}
+            for name in set(left) & set(right):
+                common = [m for m in left[name] if m in right[name]]
+                if common:
+                    joined[name] = common
+            return joined
+
+        def snapshot_tree(nodes: List[ast.AST], env: Dict[str, List[Tuple[str, str]]]) -> None:
+            snapshot = {name: list(matches) for name, matches in env.items() if matches}
+            for root in nodes:
+                if root is None:
+                    continue
+                env_snapshots[id(root)] = snapshot
+                for sub in iter_execution_nodes(
+                    [root], scope="function", eager_annotations=eager_annotations
+                ):
+                    env_snapshots[id(sub)] = snapshot
+
+        def apply_named_exprs(
+            expr: Optional[ast.AST], env: Dict[str, List[Tuple[str, str]]]
+        ) -> None:
+            if expr is None:
+                return
+            for sub in iter_execution_nodes(
+                [expr], scope="function", eager_annotations=eager_annotations
+            ):
+                if isinstance(sub, ast.NamedExpr):
+                    assign_target(env, sub.target, cache_read_matches_in(sub.value))
+
+        try_types: Tuple[type, ...] = (
+            (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        )
+
+        def pattern_names(pattern: ast.AST) -> List[str]:
+            names: List[str] = []
+            for sub in ast.walk(pattern):
+                if isinstance(sub, ast.MatchAs) and sub.name:
+                    names.append(sub.name)
+                elif isinstance(sub, ast.MatchStar) and sub.name:
+                    names.append(sub.name)
+                elif isinstance(sub, ast.MatchMapping) and sub.rest:
+                    names.append(sub.rest)
+            return names
+
+        def block_env(
+            stmts: List[ast.stmt], env: Dict[str, List[Tuple[str, str]]]
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            current = dict(env)
+            for stmt in stmts:
+                current = statement_env(stmt, current)
+            return current
+
+        def statement_env(
+            node: ast.AST, env: Dict[str, List[Tuple[str, str]]]
+        ) -> Dict[str, List[Tuple[str, str]]]:
+            current = dict(env)
             if isinstance(node, ast.Assign):
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
                 read_matches = cache_read_matches_in(node.value)
                 for target in node.targets:
-                    record_alias_event(
-                        target,
-                        line,
-                        read_matches if isinstance(target, ast.Name) else [],
-                    )
+                    assign_target(current, target, read_matches)
             elif isinstance(node, ast.AnnAssign):
-                read_matches = cache_read_matches_in(node.value)
-                record_alias_event(
-                    node.target,
-                    line,
-                    read_matches if isinstance(node.target, ast.Name) else [],
-                )
+                if node.value is not None:
+                    snapshot_tree([node.value], current)
+                    apply_named_exprs(node.value, current)
+                assign_target(current, node.target, cache_read_matches_in(node.value))
             elif isinstance(node, ast.AugAssign):
-                record_alias_event(node.target, line, [])
-            elif isinstance(node, ast.NamedExpr):
-                record_alias_event(
-                    node.target, line, cache_read_matches_in(node.value)
-                )
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
+                clear_target(current, node.target)
             elif isinstance(node, ast.Delete):
                 for target in node.targets:
-                    record_alias_event(target, line, [])
+                    clear_target(current, target)
+            elif isinstance(node, ast.Return):
+                if node.value is not None:
+                    snapshot_tree([node.value], current)
+                    apply_named_exprs(node.value, current)
+            elif isinstance(node, ast.Expr):
+                snapshot_tree([node.value], current)
+                apply_named_exprs(node.value, current)
+            elif isinstance(node, ast.Assert):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+            elif isinstance(node, ast.Raise) and node.exc is not None:
+                snapshot_tree([node.exc], current)
+                apply_named_exprs(node.exc, current)
+            elif isinstance(node, ast.If):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+                body_env = block_env(node.body, current)
+                else_env = block_env(node.orelse, current)
+                return join_env(body_env, else_env)
+            elif isinstance(node, ast.While):
+                snapshot_tree([node.test], current)
+                apply_named_exprs(node.test, current)
+                body_env = block_env(node.body, current)
+                after_loop = join_env(current, body_env)
+                else_env = block_env(node.orelse, after_loop)
+                return join_env(after_loop, else_env)
             elif isinstance(node, (ast.For, ast.AsyncFor)):
-                record_alias_event(node.target, line, [])
+                snapshot_tree([node.iter], current)
+                apply_named_exprs(node.iter, current)
+                loop_entry = dict(current)
+                clear_target(loop_entry, node.target)
+                body_env = block_env(node.body, loop_entry)
+                after_loop = join_env(current, body_env)
+                else_env = block_env(node.orelse, after_loop)
+                return join_env(after_loop, else_env)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
                 for item in node.items:
+                    snapshot_tree([item.context_expr], current)
+                    apply_named_exprs(item.context_expr, current)
                     if item.optional_vars is not None:
-                        record_alias_event(item.optional_vars, line, [])
-            elif isinstance(node, ast.ExceptHandler) and node.name:
-                record_alias_event(ast.Name(id=node.name), line, [])
+                        clear_target(current, item.optional_vars)
+                return block_env(node.body, current)
+            elif isinstance(node, try_types):
+                body_env = block_env(node.body, current)
+                normal_env = block_env(node.orelse, body_env)
+                outcomes = [normal_env]
+                for handler in node.handlers:
+                    handler_env = dict(join_env(current, body_env))
+                    if handler.type is not None:
+                        snapshot_tree([handler.type], handler_env)
+                    if handler.name:
+                        handler_env.pop(handler.name, None)
+                    outcomes.append(block_env(handler.body, handler_env))
+                merged = outcomes[0]
+                for outcome in outcomes[1:]:
+                    merged = join_env(merged, outcome)
+                return block_env(node.finalbody, merged)
+            elif isinstance(node, ast.Match):
+                snapshot_tree([node.subject], current)
+                apply_named_exprs(node.subject, current)
+                outcomes = [current]
+                for case in node.cases:
+                    case_env = dict(current)
+                    for name in pattern_names(case.pattern):
+                        case_env.pop(name, None)
+                    if case.guard is not None:
+                        snapshot_tree([case.guard], case_env)
+                        apply_named_exprs(case.guard, case_env)
+                    outcomes.append(block_env(case.body, case_env))
+                merged = outcomes[0]
+                for outcome in outcomes[1:]:
+                    merged = join_env(merged, outcome)
+                return merged
+            return current
 
-        def alias_matches_at(name: str, use_line: int) -> List[Tuple[str, str]]:
-            events = alias_events.get(name)
-            if not events:
+        block_env(func_node.body, {})
+
+        def alias_matches_at(name: str, use_node: ast.AST) -> List[Tuple[str, str]]:
+            snapshot = env_snapshots.get(id(use_node))
+            if snapshot is None:
                 return []
-            latest: Optional[List[Tuple[str, str]]] = None
-            for line, _order, matches in events:
-                if line <= use_line:
-                    latest = matches
-                else:
-                    break
-            return latest or []
+            return snapshot.get(name, [])
 
         def expr_is_cache_derived(
             expr: Optional[ast.expr],
             target_map: str,
             target_key: str,
-            use_line: int,
         ) -> bool:
             if expr is None:
                 return False
+            snapshot = env_snapshots.get(id(expr), {})
             for sub in iter_execution_nodes(
                 [expr], scope="function", eager_annotations=eager_annotations
             ):
@@ -1622,7 +1737,7 @@ class RecursionAnalyzer:
                     return True
                 if isinstance(sub, ast.Name) and any(
                     m == target_map and k == target_key
-                    for m, k in alias_matches_at(sub.id, use_line)
+                    for m, k in snapshot.get(sub.id, [])
                 ):
                     return True
             return False
@@ -1672,7 +1787,6 @@ class RecursionAnalyzer:
                         sub.value,
                         target_map,
                         target_key,
-                        getattr(sub, "lineno", 10**9),
                     ):
                         return True
             return False
@@ -1690,7 +1804,6 @@ class RecursionAnalyzer:
                         sub.value,
                         target_map,
                         target_key,
-                        getattr(sub, "lineno", 10**9),
                     )
                     for sub in execution_nodes
                 )
@@ -1728,14 +1841,13 @@ class RecursionAnalyzer:
                     ):
                         return True
 
-                test_line = getattr(node, "lineno", 10**9)
                 test_uses_value = any(
                     is_direct_cache_read(sub, target_map, target_key)
                     or (
                         isinstance(sub, ast.Name)
                         and any(
                             m == target_map and k == target_key
-                            for m, k in alias_matches_at(sub.id, test_line)
+                            for m, k in alias_matches_at(sub.id, node.test)
                         )
                     )
                     for sub in test_nodes
