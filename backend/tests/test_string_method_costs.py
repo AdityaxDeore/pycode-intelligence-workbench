@@ -75,6 +75,7 @@ def test_replace_scales_both_terms_in_nested_loops():
                     text.replace(old, new)
     """)
     assert scope["time_complexity"] == "O(n²*s*p + n²*s*r)"
+    assert scope["tight_bound"] == "Unknown"
     assert len(string_patterns(scope)) == 1
 
 

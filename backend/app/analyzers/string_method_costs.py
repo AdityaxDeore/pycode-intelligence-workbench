@@ -159,8 +159,11 @@ def scale_string_call(
         return [ComplexityClass.from_big_o(f"O({term.strip()})")
                 for term in cost.big_o[2:-1].split("+")]
 
-    return ComplexityClass.dominant_of(*(
+    composed = ComplexityClass.dominant_of(*(
         ComplexityClass.multiply(outer, inner)
         for outer in terms(multiplier)
         for inner in terms(bound)
     ))
+    # The generic symbolic product can construct a tight monomial even if
+    # its operands are only upper bounds. String models never assert theta.
+    return ComplexityClass.from_big_o(composed.big_o, is_tight=False)
