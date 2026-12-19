@@ -806,7 +806,7 @@ class CostComposer:
                                 f"Comprehension loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
                             )
                             loop_reasons.append(
-                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside comprehension of depth {loop_depth} "
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside comprehension of depth {site.loop_depth} "
                                 f"scales total time to {scaled_cost.big_o}."
                             )
 
