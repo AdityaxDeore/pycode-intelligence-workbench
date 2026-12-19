@@ -23,6 +23,8 @@ class RecurrenceRelation:
         retains_all_outputs: bool = False,
         recursion_inside_loop_size: Optional[str] = None,
         is_bounded_cache: bool = False,
+        bounded_cache_capacity: Optional[int] = None,
+        cache_eviction_risk: bool = False,
         local_allocation_work: Optional[ComplexityClass] = None,
         allocation_released_before_recursion: bool = False,
         has_shared_argument: bool = False,
@@ -50,6 +52,11 @@ class RecurrenceRelation:
         self.recursion_inside_loop_size = recursion_inside_loop_size
         self.loop_branching = loop_branching
         self.is_bounded_cache = is_bounded_cache
+        # Proven constant LRU capacity (None when unbounded, unknown, or
+        # absent). cache_eviction_risk marks a trusted cache that was not
+        # credited as memoization because eviction may force recomputation.
+        self.bounded_cache_capacity = bounded_cache_capacity
+        self.cache_eviction_risk = cache_eviction_risk
         self.local_allocation_work = local_allocation_work
         self.allocation_released_before_recursion = allocation_released_before_recursion
         self.has_shared_argument = has_shared_argument
@@ -137,35 +144,62 @@ class RecurrenceSolver:
         # 2. Recursive calls repeated by a loop
         if rel.reduction_type == "in_loop":
             cls._solve_in_loop(rel, var)
-            return rel
 
         # 3. Multi-term decrement: T(n) = T(n-1) + T(n-2) + ...
-        if rel.reduction_type == "multi_term":
+        elif rel.reduction_type == "multi_term":
             cls._solve_multi_term(rel, var)
-            return rel
 
         # 4. Divide-and-Conquer: T(n) = a T(n / c) + f(n)
-        if rel.reduction_type == "divide_and_conquer":
+        elif rel.reduction_type == "divide_and_conquer":
             cls._solve_divide_and_conquer(rel, var)
-            return rel
 
         # 5. Linear decrement: T(n) = a T(n - b) + f(n)
-        if rel.reduction_type == "linear_decrement":
+        elif rel.reduction_type == "linear_decrement":
             cls._solve_linear_decrement(rel, var)
-            return rel
 
         # 6. Fallback / Unsupported recurrence
-        rel.is_solved = False
-        rel.recurrence_str = f"T({var}) = {rel.branching_factor}T(...) + f({var})"
-        rel.solved_complexity = ComplexityClass.unsupported("Non-standard recurrence relation")
-        rel.confidence = "UNSUPPORTED"
-        rel.derivation_steps = [
-            f"Recursive structure detected for function '{rel.func_name}'.",
-            "Recurrence relation could not be safely mapped to a supported symbolic closed form.",
-            "In accordance with rigorous static analysis principles, exact asymptotic bound is reported as Unsupported.",
-        ]
-        rel.confidence_reasons = ["Complex recurrence parameters cannot be proven statically without dynamic bounds."]
+        else:
+            rel.is_solved = False
+            rel.recurrence_str = f"T({var}) = {rel.branching_factor}T(...) + f({var})"
+            rel.solved_complexity = ComplexityClass.unsupported("Non-standard recurrence relation")
+            rel.confidence = "UNSUPPORTED"
+            rel.derivation_steps = [
+                f"Recursive structure detected for function '{rel.func_name}'.",
+                "Recurrence relation could not be safely mapped to a supported symbolic closed form.",
+                "In accordance with rigorous static analysis principles, exact asymptotic bound is reported as Unsupported.",
+            ]
+            rel.confidence_reasons = ["Complex recurrence parameters cannot be proven statically without dynamic bounds."]
+
+        if rel.cache_eviction_risk:
+            cls._note_uncredited_bounded_cache(rel)
         return rel
+
+    @staticmethod
+    def _note_uncredited_bounded_cache(rel: RecurrenceRelation):
+        """Record why a trusted bounded/unknown-capacity cache did not
+        reduce the recurrence: eviction may force recomputation, so the
+        conservative unmemoized recurrence above is retained."""
+        if rel.bounded_cache_capacity is not None:
+            if rel.bounded_cache_capacity <= 0:
+                detail = "functools.lru_cache with maxsize=0 disables caching"
+            else:
+                detail = (
+                    f"functools.lru_cache is bounded to "
+                    f"maxsize={rel.bounded_cache_capacity} entries"
+                )
+        else:
+            detail = (
+                "functools.lru_cache capacity is not a proven constant, so "
+                "neither unbounded caching nor a sufficient capacity is proven"
+            )
+        note = (
+            f"Bounded-cache eviction not credited as memoization: {detail}, "
+            "and the recursive working set is not proven to fit, so evicted "
+            "states may be recomputed. The conservative unmemoized recurrence "
+            "is reported instead of the state-space bound."
+        )
+        rel.derivation_steps.append(note)
+        rel.confidence_reasons.append(note)
 
     @classmethod
     def _solve_linear_decrement(cls, rel: RecurrenceRelation, var: str):
@@ -482,7 +516,11 @@ class RecurrenceSolver:
         else:
             inner_expr = state_desc.strip()
 
-        if "min(" in state_desc:
+        if inner_expr == "1":
+            # Proven finite recursive working set (e.g. modulo-bounded
+            # states retained by a sufficient bounded cache).
+            state_class = ComplexityClass.constant()
+        elif "min(" in state_desc:
             state_class = ComplexityClass.multi_variable(inner_expr)
         elif "*" in state_desc:
             state_class = ComplexityClass.multi_variable(inner_expr)
