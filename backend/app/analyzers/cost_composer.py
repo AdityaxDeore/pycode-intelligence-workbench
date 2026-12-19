@@ -464,6 +464,8 @@ class CostComposer:
         self.operation_analyzer = operation_analyzer
         self.loop_tree_evaluator = loop_tree_evaluator
         self.computed_costs: Dict[str, FunctionCost] = {}
+        # Operation diagnostics retained per execution scope for cost evidence.
+        self.operation_reports: Dict[str, OperationReport] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
         # them never mutates analysis state.
@@ -675,6 +677,7 @@ class CostComposer:
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
         )
+        self.operation_reports[func_id] = op_report
 
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
