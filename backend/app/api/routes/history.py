@@ -19,8 +19,11 @@ from app.schemas.project import (
     HistoryDetailResponse,
     HistoryCompareRequest,
     HistoryComparisonResponse,
+    HistoryTrendsRequest,
+    HistoryTrendsResponse,
 )
 from app.services.comparison_service import ComparisonService
+from app.services.history_trends_service import HistoryTrendsService
 
 
 router = APIRouter(prefix="/history", tags=["History"])
@@ -275,6 +278,51 @@ def compare_history_records(
         )
 
     return ComparisonService.compare_records(base_result, target_result)
+
+
+@router.post(
+    "/trends",
+    response_model=HistoryTrendsResponse,
+    summary="Build metric trends across multiple historical analysis runs",
+)
+def get_history_trends(
+    request: HistoryTrendsRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    submission_ids = request.submission_ids
+
+    if len(set(submission_ids)) != len(submission_ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Duplicate analysis run IDs are not allowed.",
+        )
+
+    records = []
+
+    for requested_id in submission_ids:
+        result = (
+            _owned_result_query(db, current_user)
+            .filter(AnalysisResult.submission_id == requested_id)
+            .first()
+        )
+
+        if result is None:
+            result = (
+                _owned_result_query(db, current_user)
+                .filter(AnalysisResult.id == requested_id)
+                .first()
+            )
+
+        if result is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or more requested analysis runs were not found.",
+            )
+
+        records.append(result)
+
+    return HistoryTrendsService.build(records)
 
 
 @router.get("/compare", response_model=HistoryComparisonResponse, summary="Compare two historical analysis runs via query parameters")
