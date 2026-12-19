@@ -38,6 +38,7 @@ The request payload is governed by `AnalyzeRequest` in `backend/app/schemas/anal
 | `code` | `str` | **Yes** | *None* | `min_length=1` | Raw Python source code string to be analyzed statically. |
 | `title` | `Optional[str]` | No | `"Untitled Snippet"` | `max_length=255`, nullable | User-defined snippet title or label. Used when saving to history. |
 | `project_id` | `Optional[str]` | No | `None` | Nullable string | Optional foreign key / identifier associating the submission with a project record. |
+| `target_python_version` | `Optional[str]` | No | `None` | `'major.minor'` (`3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to active backend Python version) | Optional target Python syntax version passed to `ast.parse(..., feature_version=...)`. When omitted, uses `settings.DEFAULT_TARGET_PYTHON_VERSION` or the running interpreter version. Controls **syntax acceptance only**; semantic complexity rules remain unified. |
 
 ### 2.2 Example Request Body
 
@@ -89,6 +90,8 @@ Incoming HTTP POST Request
 
 | Input Condition | Validation Layer | HTTP Status | Response Format |
 |---|---|---|---|
+| Request body > `MAX_REQUEST_BODY_BYTES` (1 MiB), by `Content-Length` or streamed byte count | `RequestBodySizeLimitMiddleware` (before JSON decoding) | **413** | `{"detail": "Request body exceeds the maximum allowed size (1048576 bytes)."}` |
+| Malformed `Content-Length` header | `RequestBodySizeLimitMiddleware` | **400** | `{"detail": "Invalid Content-Length header."}` |
 | Missing `code` field | FastAPI / Pydantic | **422** | Standard FastAPI validation error object (`{"detail": [...]}`) |
 | Empty string `""` | Pydantic (`min_length=1`) | **422** | FastAPI validation error object (`String should have at least 1 character`) |
 | Whitespace-only string (`"   "`) | Route handler (`payload.code.strip()`) | **400** | `{"detail": "Source code cannot be empty."}` |
@@ -102,6 +105,7 @@ Incoming HTTP POST Request
 
 ### 3.2 Resource Boundaries
 
+- **HTTP Request-Body Limit**: `MAX_REQUEST_BODY_BYTES` (`1,048,576` bytes) in `backend/app/core/config.py` (overridable via environment variable) is enforced by an ASGI middleware (`backend/app/core/body_size_limit.py`) before FastAPI decodes the JSON body. A declared `Content-Length` over the limit is rejected without reading the body; otherwise streamed (including chunked) bytes are counted and the request is rejected as soon as the total passes the limit. It is kept well above `MAX_CODE_LENGTH_BYTES` because JSON escaping expands source text; the parser limits below remain as defence in depth.
 - **Configurable Pre-Parse Boundaries**: `MAX_CODE_LENGTH_BYTES` (`100,000` bytes) and `MAX_CODE_LINES` (`3,000` lines) are defined in `backend/app/core/config.py` as application settings and can be modified via environment variables.
 - **Parser Constant Post-Parse Boundaries**: `MAX_AST_NODES` (`10,000` nodes) and `MAX_AST_DEPTH` (`200` levels) are defined as constants directly inside `SafeASTParser` (`backend/app/analyzers/ast_parser.py`).
 - **Iterative AST Traversal**: Post-parse node counting and depth inspection use an explicit stack-based iterative traversal to prevent Python call-stack exhaustion during inspection of deeply nested trees.
@@ -201,6 +205,16 @@ The root response contract is `AnalyzeResponse` in `backend/app/schemas/analysis
 |---|---|---|---|
 | `scope_metrics` | `List[UnifiedScopeMetrics]` | Default: `[]` | Canonical inventory of per-scope metrics (cyclomatic, structural, Halstead) in lexical preorder. |
 | `project_metrics` | `Optional[ProjectMetricsSummary]` | Optional (`None`) | Project-wide summary aggregating procedural averages, diagnostic counts, and 5D statistical correlations. |
+
+### 5.8 Structured Cost Evidence (Issue #209)
+
+| Field Name | Type | Optional / Default | Description |
+|---|---|---|---|
+| `cost_evidence` | `List[CostEvidence]` | Default: `[]` | Bounded per-operation evidence inventory linking operations to source locations, per-operation bounds, loop multipliers, composition and limitations. |
+| `cost_evidence_schema_version` | `str` | Default: `"1.0"` | Version of the `CostEvidence` schema. |
+| `cost_evidence_truncated` | `bool` | Default: `false` | `true` when the inventory reached the 200-record cap and additional operations were omitted. |
+
+The headline scope's records are listed first. Each record has `source_kind` equal to `proven_builtin`, `resolved_user_function`, `inferred`, or `unresolved`. Strings are clipped to 280 characters and lists to 8 entries, so the inventory cannot grow with unbounded AST text. `complexity_reasoning` keeps the existing explanation and appends a cross-reference to the headline scope's evidence count and schema version when records exist. Older consumers can ignore the new fields; historical responses and syntax-error responses default to an empty list.
 
 ---
 
@@ -457,6 +471,35 @@ The correlation engine (`backend/app/analyzers/correlation_engine.py`) computes 
 - **Insufficient Sample Size (`INSUFFICIENT_SAMPLE`)**: If the eligible sample size is less than 3 ($n < 3$), Pearson $r$ and Spearman $\rho$ are set to `null`, and `status` is set to `"INSUFFICIENT_SAMPLE"`.
 - **Zero Variance (`ZERO_VARIANCE`)**: If variance in either cyclomatic complexity or the target metric is zero across observations, correlation cannot be computed mathematically; coefficients are `null` and `status` is `"ZERO_VARIANCE"`.
 - **Descriptive Nature (`DESCRIPTIVE_ONLY`)**: When $n \ge 3$ and variance is non-zero, coefficients are computed with status `"DESCRIPTIVE_ONLY"`. The report carries an explicit disclaimer that statistical correlation reflects descriptive co-variation only and does not establish causality or predict runtime performance.
+
+### 6.8 `CostEvidence` (`backend/app/schemas/analysis.py`)
+```python
+class CostEvidence(BaseModel):
+    evidence_id: str
+    scope_id: str
+    scope_name: str
+    operation: str
+    operation_kind: Literal[
+        "call", "builtin_operation", "loop", "callback",
+        "recurrence", "allocation", "class_definition",
+    ]
+    source_kind: Literal[
+        "proven_builtin", "resolved_user_function", "inferred", "unresolved",
+    ]
+    line: Optional[int] = None
+    column: Optional[int] = None             # 1-based source column
+    target: Optional[str] = None             # Resolved target or built-in model
+    receiver_evidence: List[str] = []        # Receiver/resolution evidence
+    arguments: List[str] = []                # Bounded argument descriptions
+    operation_bound: str = "Unknown"         # Per-operation modeled bound
+    loop_depth: int = 0
+    loop_multiplier: Optional[str] = None    # e.g. "n" or "n^2"
+    enclosing_loop_id: Optional[str] = None
+    composition: str = ""                    # Contribution to the aggregate bound
+    assumptions: List[str] = []
+    limitations: List[str] = []
+    confidence: Literal["HIGH", "MEDIUM", "LOW", "UNSUPPORTED"] = "HIGH"
+```
 
 ---
 
