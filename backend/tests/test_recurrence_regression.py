@@ -1597,3 +1597,336 @@ def f(first, second, *rest):
     assert [name for name, _ in mapped] == ["first"]
 
 
+
+# ========================================================
+# BOUNDED LRU CACHE EVICTION (issue #184)
+# ========================================================
+
+def _bounded_lru_relation(parser, decorator, body=None):
+    if body is None:
+        body = (
+            "def fib(n):\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return fib(n - 1) + fib(n - 2)\n"
+        )
+    code = f"from functools import cache, lru_cache\n\n{decorator}\n{body}"
+    tree, err = parser.parse_code(code)
+    assert err is None
+    return RecursionAnalyzer().analyze(tree)[0], tree
+
+
+@pytest.mark.parametrize(
+    "decorator,capacity",
+    [
+        ("@lru_cache(maxsize=1)", 1),
+        ("@lru_cache(maxsize=2)", 2),
+        ("@lru_cache(2)", 2),
+        ("@lru_cache(maxsize=128)", 128),
+        # The functools default is maxsize=128, whether the decorator is
+        # used bare or called without a maxsize argument.
+        ("@lru_cache", 128),
+        ("@lru_cache()", 128),
+        ("@lru_cache(typed=True)", 128),
+    ],
+)
+def test_bounded_lru_cache_is_not_full_memoization_for_branching_recurrence(
+    analyzer, parser, decorator, capacity
+):
+    """A fixed-capacity cache can evict states a branching recurrence still
+    needs, so it must not collapse the recurrence to the state-space bound
+    unless the working set is proven to fit (issue #184)."""
+    rel, tree = _bounded_lru_relation(parser, decorator)
+
+    assert rel.has_memoization is False
+    assert rel.is_bounded_cache is True
+    assert rel.bounded_cache_capacity == capacity
+    assert rel.cache_eviction_risk is True
+    assert rel.solved_complexity.big_o == "O(2^n)"
+    assert analyzer.analyze(tree).time_complexity == "O(2^n)"
+    assert any("evict" in step.lower() for step in rel.derivation_steps)
+
+
+def test_nonconstant_lru_maxsize_is_not_proven_memoization(parser):
+    """A non-constant maxsize proves neither unbounded caching nor a
+    sufficient capacity, so a branching recurrence stays conservative."""
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=CACHE_SIZE)")
+
+    assert rel.has_memoization is False
+    assert rel.bounded_cache_capacity is None
+    assert rel.cache_eviction_risk is True
+    assert rel.solved_complexity.big_o == "O(2^n)"
+
+
+@pytest.mark.parametrize("decorator", ["@lru_cache(maxsize=None)", "@cache"])
+def test_unbounded_cache_remains_memoization(parser, decorator):
+    rel, _ = _bounded_lru_relation(parser, decorator)
+
+    assert rel.has_memoization is True
+    assert rel.is_bounded_cache is False
+    assert rel.bounded_cache_capacity is None
+    assert rel.cache_eviction_risk is False
+    assert rel.solved_complexity.big_o == "O(n)"
+
+
+def test_bounded_lru_cache_with_proven_working_set_remains_memoization(parser):
+    """Recursive states are confined to ``n % 4`` values for a proven-integer
+    ``n``, so a capacity of four provably retains the whole recursive
+    working set."""
+    body = (
+        "def f(n: int):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=4)", body)
+
+    assert rel.has_memoization is True
+    assert rel.is_bounded_cache is True
+    assert rel.bounded_cache_capacity == 4
+    assert rel.cache_eviction_risk is False
+    assert rel.state_space == "Θ(1)"
+    assert rel.solved_complexity.big_o == "O(1)"
+
+
+def test_bounded_lru_cache_below_proven_working_set_is_not_memoization(parser):
+    """The same modulo recurrence needs four states; capacity three cannot
+    be proven to retain them all."""
+    body = (
+        "def f(n: int):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=3)", body)
+
+    assert rel.has_memoization is False
+    assert rel.cache_eviction_risk is True
+
+
+def test_bounded_lru_cache_single_branch_recurrence_remains_memoization(
+    analyzer, parser
+):
+    """With one recursive call per path there is no branching subproblem for
+    eviction to force recomputation of, and bounded-cache retained-space
+    accounting still applies."""
+    body = (
+        "def get_row(n):\n"
+        "    if n <= 0:\n"
+        "        return [0] * n\n"
+        "    return get_row(n - 1)\n"
+    )
+    rel, tree = _bounded_lru_relation(parser, "@lru_cache(maxsize=128)", body)
+
+    assert rel.has_memoization is True
+    assert rel.is_bounded_cache is True
+    assert rel.cache_eviction_risk is False
+    assert rel.solved_complexity.big_o == "O(n)"
+    assert analyzer.analyze(tree).space_breakdown.cache_retained == "O(n)"
+
+
+def test_lru_cache_maxsize_zero_disables_caching(parser):
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=0)")
+
+    assert rel.has_memoization is False
+    assert rel.bounded_cache_capacity == 0
+    assert rel.cache_eviction_risk is True
+    assert rel.solved_complexity.big_o == "O(2^n)"
+
+
+def test_bounded_lru_cache_recursion_in_loop_is_not_memoization(parser):
+    """A recursive call repeated by a loop can revisit evicted states even
+    when only one call site appears on a path."""
+    body = (
+        "def f(n):\n"
+        "    if n <= 0:\n"
+        "        return 0\n"
+        "    total = 0\n"
+        "    for i in range(n):\n"
+        "        total += f(n - 1)\n"
+        "    return total\n"
+    )
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=128)", body)
+
+    assert rel.has_memoization is False
+    assert rel.cache_eviction_risk is True
+
+
+def test_explicit_memo_dict_still_memoizes_despite_bounded_lru_cache(parser):
+    """An unbounded in-body memo dict is separate proof of memoization; a
+    bounded decorator on the same function must not mask it."""
+    body = (
+        "def fib(n, memo={}):\n"
+        "    if n in memo:\n"
+        "        return memo[n]\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    memo[n] = fib(n - 1, memo) + fib(n - 2, memo)\n"
+        "    return memo[n]\n"
+    )
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=2)", body)
+
+    assert rel.has_memoization is True
+    assert rel.cache_eviction_risk is False
+    assert rel.solved_complexity.big_o == "O(n)"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # An annotated float operand has many distinct residues mod 4,
+        # so the finite-state bound does not apply.
+        (
+            "def f(n: float):\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+        ),
+        # An unannotated operand may be a float or a custom class at
+        # runtime; nothing proves built-in integer modulo semantics.
+        (
+            "def f(n):\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+        ),
+        # A parameter rebound to an unproven value loses its annotation
+        # evidence.
+        (
+            "def f(n: int, scale):\n"
+            "    n = n * scale\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return f((n - 1) % 4, scale) + f((n - 2) % 4, scale)\n"
+        ),
+    ],
+)
+def test_bounded_lru_cache_modulo_without_proven_integer_operand(parser, body):
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=4)", body)
+
+    assert rel.has_memoization is False
+    assert rel.cache_eviction_risk is True
+
+
+def test_bounded_lru_cache_custom_modulo_is_not_finite_state(parser):
+    """A custom ``__mod__`` can return arbitrary values, so ``n % 4`` does
+    not confine recursive states to four values."""
+    code = (
+        "from functools import lru_cache\n\n"
+        "class Value:\n"
+        "    def __mod__(self, other):\n"
+        "        return self\n\n"
+        "@lru_cache(maxsize=4)\n"
+        "def f(n: Value):\n"
+        "    if n < 2:\n"
+        "        return 0\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = RecursionAnalyzer().analyze(tree)[0]
+
+    assert rel.has_memoization is False
+    assert rel.cache_eviction_risk is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # int() conversion proves an integer operand even without an
+        # annotation.
+        (
+            "def f(n):\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return f(int(n - 1) % 4) + f(int(n - 2) % 4)\n"
+        ),
+        # A local bound once to a proven-integer expression carries the
+        # evidence.
+        (
+            "def f(n: int):\n"
+            "    m = n - 1\n"
+            "    if n < 2:\n"
+            "        return n\n"
+            "    return f(m % 4) + f((n - 2) % 4)\n"
+        ),
+    ],
+)
+def test_bounded_lru_cache_modulo_with_proven_integer_operand(parser, body):
+    rel, _ = _bounded_lru_relation(parser, "@lru_cache(maxsize=4)", body)
+
+    assert rel.has_memoization is True
+    assert rel.cache_eviction_risk is False
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # A source class named int shadows the built-in: the annotation
+        # names a custom type whose __mod__ need not yield residues.
+        "class int:\n    pass\n\n",
+        # An assignment rebinding int withdraws the annotation proof.
+        "int = float\n\n",
+        # Importing int from elsewhere is not the built-in.
+        "from elsewhere import int\n\n",
+        # A wildcard import may rebind int.
+        "from elsewhere import *\n\n",
+    ],
+)
+def test_bounded_lru_cache_shadowed_int_annotation_is_not_proof(parser, prefix):
+    """An ``int`` annotation is trusted only when the name is proven to
+    resolve to the built-in type, not by spelling alone."""
+    body = (
+        "def f(n: int):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    code = (
+        "from functools import lru_cache\n\n"
+        + prefix
+        + "@lru_cache(maxsize=4)\n"
+        + body
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = RecursionAnalyzer().analyze(tree)[0]
+
+    assert rel.has_memoization is False
+    # The wildcard case also unproves the decorator origin, so no
+    # bounded-cache eviction risk is recorded there.
+    if "*" not in prefix:
+        assert rel.cache_eviction_risk is True
+
+
+@pytest.mark.parametrize(
+    "prefix,annotation",
+    [
+        ("from builtins import int\n\n", "int"),
+        ("from builtins import int as Integer\n\n", "Integer"),
+        ("import builtins\n\n", "builtins.int"),
+    ],
+)
+def test_bounded_lru_cache_builtins_int_annotation_is_proof(
+    parser, prefix, annotation
+):
+    """An annotation proven to resolve to ``builtins.int`` -- directly,
+    aliased, or qualified -- keeps the finite working-set proof."""
+    body = (
+        f"def f(n: {annotation}):\n"
+        "    if n < 2:\n"
+        "        return n\n"
+        "    return f((n - 1) % 4) + f((n - 2) % 4)\n"
+    )
+    code = (
+        "from functools import lru_cache\n\n"
+        + prefix
+        + "@lru_cache(maxsize=4)\n"
+        + body
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = RecursionAnalyzer().analyze(tree)[0]
+
+    assert rel.has_memoization is True
+    assert rel.cache_eviction_risk is False

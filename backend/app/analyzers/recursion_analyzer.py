@@ -127,18 +127,27 @@ class RecursionAnalyzer:
         if function_index is None and module_node is not None:
             function_index = FunctionIndex.from_ast(module_node)
 
-        # 3. Check for memoization (e.g. @functools.cache, @functools.lru_cache, or memo[key] dictionary usage)
-        has_memoization, state_space, is_bounded_cache = self._detect_memoization(
+        # 3. Check if any recursive call executes repeatedly inside a loop (e.g. for i in range(n): f(n-1)).
+        # This is needed before memoization detection: a bounded cache that
+        # is safe for a single chain can still evict states a loop revisits.
+        in_loop, loop_bound = self._check_recursion_in_loop(
+            func_node, func_name, eager_annotations=eager
+        )
+
+        # 4. Check for memoization (e.g. @functools.cache, @functools.lru_cache, or memo[key] dictionary usage)
+        (
+            has_memoization,
+            state_space,
+            is_bounded_cache,
+            bounded_cache_capacity,
+            cache_eviction_risk,
+        ) = self._detect_memoization(
             func_node,
             param_names,
             worst_case_branches,
             eager_annotations=eager,
             function_index=function_index,
-        )
-
-        # 4. Check if any recursive call executes repeatedly inside a loop (e.g. for i in range(n): f(n-1))
-        in_loop, loop_bound = self._check_recursion_in_loop(
-            func_node, func_name, eager_annotations=eager
+            recursion_in_loop=in_loop,
         )
 
         # 5. Analyze argument transformations across recursive calls
@@ -197,6 +206,8 @@ class RecursionAnalyzer:
             retains_all_outputs=retains_all,
             recursion_inside_loop_size=loop_bound,
             is_bounded_cache=is_bounded_cache,
+            bounded_cache_capacity=bounded_cache_capacity,
+            cache_eviction_risk=cache_eviction_risk,
             local_allocation_work=local_alloc,
             allocation_released_before_recursion=alloc_released,
             has_shared_argument=has_shared_arg,
@@ -676,6 +687,415 @@ class RecursionAnalyzer:
             and _constant_int_value(condition.comparators[0]) is not None
         )
 
+    @staticmethod
+    def _lru_cache_capacity(
+        dec: ast.expr,
+    ) -> Tuple[str, Optional[int]]:
+        """Classify a trusted ``functools.lru_cache`` decorator's capacity.
+
+        Returns ``("unbounded", None)`` only for ``maxsize=None``,
+        ``("bounded", capacity)`` for a proven constant capacity (the
+        functools default of 128 applies to a bare decorator and to a call
+        without ``maxsize``; non-positive capacities disable caching and are
+        normalised to 0), and ``("unknown", None)`` when the capacity is not
+        a proven constant.
+        """
+        if not isinstance(dec, ast.Call):
+            return "bounded", 128
+
+        maxsize_node: Optional[ast.expr] = None
+        if dec.args:
+            if len(dec.args) > 2 or isinstance(dec.args[0], ast.Starred):
+                return "unknown", None
+            maxsize_node = dec.args[0]
+        for kw in dec.keywords:
+            if kw.arg == "maxsize":
+                if maxsize_node is not None:
+                    return "unknown", None
+                maxsize_node = kw.value
+            elif kw.arg != "typed":
+                # ``**kwargs`` or an unrecognised keyword: capacity unproven.
+                return "unknown", None
+
+        if maxsize_node is None:
+            return "bounded", 128
+        if isinstance(maxsize_node, ast.Constant) and maxsize_node.value is None:
+            return "unbounded", None
+        if isinstance(maxsize_node, ast.Constant) and isinstance(
+            maxsize_node.value, bool
+        ):
+            return "bounded", int(maxsize_node.value)
+        capacity = _constant_int_value(maxsize_node)
+        if capacity is not None:
+            return "bounded", max(capacity, 0)
+        return "unknown", None
+
+    def _bounded_cache_working_set_fits(
+        self,
+        func_node: ast.FunctionDef,
+        capacity: int,
+        eager_annotations: bool = True,
+        function_index: Optional[FunctionIndex] = None,
+    ) -> bool:
+        """Prove every recursive state's cache key fits in ``capacity``.
+
+        Sound, deliberately narrow proof: for each parameter, every
+        recursive-call argument must be the parameter passed unchanged
+        (one inherited value), a constant, or ``expr % K`` for a positive
+        constant ``K`` where ``expr`` is proven integer-valued with
+        built-in modulo semantics (values in ``range(K)``). The integer
+        proof is essential: ``value % K`` bounds the result count only
+        for built-in integers -- a float operand yields many distinct
+        residues and a custom ``__mod__`` can return anything -- so an
+        annotated ``float`` parameter, an unannotated parameter, or any
+        other unproven operand stays conservative. Integer evidence is
+        an ``int``/``bool`` parameter annotation whose name is proven
+        to resolve to the built-in type -- a source class, assignment
+        or import rebinding ``int`` (or an alias imported from anywhere
+        but ``builtins``) withdraws it, as does rebinding the parameter
+        to an unproven value -- an integer constant,
+        arithmetic composed from proven integers, a local bound once to
+        a proven-integer expression, or an unshadowed ``int()``/``len()``
+        call (``abs``/``min``/``max`` of proven integers likewise). The
+        product of the per-parameter distinct-value bounds then bounds
+        the distinct recursive states; if it does not exceed the
+        capacity, no completed recursive state can be evicted by another
+        recursive state. Anything else is unproven.
+        """
+        if capacity <= 0:
+            return False
+        if func_node.args.vararg is not None or func_node.args.kwarg is not None:
+            return False
+
+        positional = list(getattr(func_node.args, "posonlyargs", [])) + list(
+            func_node.args.args
+        )
+        params = [arg.arg for arg in positional] + [
+            arg.arg for arg in func_node.args.kwonlyargs
+        ]
+        if not params:
+            return False
+
+        defaults: Dict[str, ast.expr] = {}
+        positional_defaults = func_node.args.defaults
+        for arg, default in zip(
+            positional[len(positional) - len(positional_defaults):],
+            positional_defaults,
+        ):
+            defaults[arg.arg] = default
+        for arg, default in zip(
+            func_node.args.kwonlyargs, func_node.args.kw_defaults
+        ):
+            if default is not None:
+                defaults[arg.arg] = default
+
+        # --- Proven-integer evidence for modulo operands (see docstring).
+        all_args = positional + list(func_node.args.kwonlyargs)
+        if func_node.args.vararg is not None:
+            all_args.append(func_node.args.vararg)
+        if func_node.args.kwarg is not None:
+            all_args.append(func_node.args.kwarg)
+
+        # Names bound anywhere in the function: a parameter rebound to an
+        # unproven value loses its annotation evidence, and a built-in
+        # name bound locally is not the built-in.
+        bound_names: Set[str] = set()
+        store_counts: Dict[str, int] = {}
+        shadow_names: Set[str] = set()
+        aug_assignments: List[ast.AugAssign] = []
+        plain_assignments: Dict[str, List[ast.expr]] = {}
+        for node in ast.walk(func_node):
+            if isinstance(node, ast.AugAssign) and isinstance(
+                node.target, ast.Name
+            ):
+                aug_assignments.append(node)
+            elif isinstance(node, ast.Name) and isinstance(
+                node.ctx, (ast.Store, ast.Del)
+            ):
+                bound_names.add(node.id)
+                store_counts[node.id] = store_counts.get(node.id, 0) + 1
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node is not func_node:
+                    bound_names.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound_names.add(node.name)
+            elif isinstance(node, ast.alias):
+                bound_names.add((node.asname or node.name).split(".")[0])
+        for node in ast.walk(func_node):
+            if isinstance(node, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)) and node is not func_node:
+                nested_args = (
+                    list(getattr(node.args, "posonlyargs", []))
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                )
+                if node.args.vararg is not None:
+                    nested_args.append(node.args.vararg)
+                if node.args.kwarg is not None:
+                    nested_args.append(node.args.kwarg)
+                shadow_names.update(arg.arg for arg in nested_args)
+        for stmt in ast.walk(func_node):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(
+                stmt.targets[0], ast.Name
+            ):
+                plain_assignments.setdefault(stmt.targets[0].id, []).append(stmt.value)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(
+                stmt.target, ast.Name
+            ) and stmt.value is not None:
+                plain_assignments.setdefault(stmt.target.id, []).append(stmt.value)
+        def _builtin_is_proven(name: str) -> bool:
+            if name in bound_names or name in params:
+                return False
+            if function_index is not None:
+                # resolve_origin only tracks decorator built-ins, so check
+                # the binding map directly: no source binding (or an
+                # explicit builtins import) and no wildcard import.
+                origins = function_index.name_origins.get(name, set())
+                return not getattr(
+                    function_index, "_has_module_wildcard_import", False
+                ) and origins in (set(), {f"builtins.{name}"})
+            return True
+
+        def _annotation_is_int(annotation: Optional[ast.expr]) -> bool:
+            """Whether an annotation names the built-in ``int``/``bool``.
+
+            Spelling alone is not proof: a source ``class int``, an
+            assignment, or ``from elsewhere import int`` makes the
+            annotation name a custom type whose ``__mod__`` need not
+            produce a finite residue set. The name must be proven to
+            resolve to the built-in -- unbound in this source (or an
+            explicit ``builtins`` import, possibly aliased) with no
+            wildcard import that could rebind it. Without a function
+            index the resolution cannot be verified, so the annotation
+            is not trusted.
+            """
+            if function_index is None:
+                return False
+            name: Optional[str] = None
+            if isinstance(annotation, ast.Name):
+                name = annotation.id
+            elif isinstance(annotation, ast.Constant) and isinstance(
+                annotation.value, str
+            ):
+                declared = annotation.value.strip()
+                name = declared if declared.isidentifier() else None
+            elif (
+                isinstance(annotation, ast.Attribute)
+                and isinstance(annotation.value, ast.Name)
+                and annotation.value.id == "builtins"
+                and annotation.attr in ("int", "bool")
+            ):
+                origins = function_index.name_origins.get("builtins", set())
+                return (
+                    not getattr(
+                        function_index, "_has_module_wildcard_import", False
+                    )
+                    and origins == {"builtins"}
+                    and "builtins" not in bound_names
+                    and "builtins" not in params
+                )
+            if name is None or name in bound_names or name in params:
+                return False
+            if name in ("int", "bool"):
+                return _builtin_is_proven(name)
+            # An alias is proof only when it is imported from builtins
+            # itself: ``from builtins import int as Integer``.
+            origins = function_index.name_origins.get(name, set())
+            return not getattr(
+                function_index, "_has_module_wildcard_import", False
+            ) and origins in ({"builtins.int"}, {"builtins.bool"})
+
+        int_names: Set[str] = {
+            arg.arg for arg in all_args if _annotation_is_int(arg.annotation)
+        }
+        # A parameter rebound to an unproven value (or shadowed by a
+        # nested parameter) loses its annotation evidence.
+        int_names -= shadow_names
+        int_names -= bound_names
+
+        def _is_proven_int(expr: ast.expr) -> bool:
+            if isinstance(expr, ast.Constant):
+                return isinstance(expr.value, (int, bool))
+            if isinstance(expr, ast.Name):
+                return expr.id in int_names
+            if isinstance(expr, ast.UnaryOp):
+                if isinstance(expr.op, ast.Not):
+                    return True
+                return isinstance(
+                    expr.op, (ast.UAdd, ast.USub, ast.Invert)
+                ) and _is_proven_int(expr.operand)
+            if isinstance(expr, ast.BinOp):
+                if isinstance(expr.op, ast.Pow):
+                    exponent = _constant_int_value(expr.right)
+                    return (
+                        exponent is not None
+                        and exponent >= 0
+                        and _is_proven_int(expr.left)
+                    )
+                return isinstance(
+                    expr.op,
+                    (
+                        ast.Add,
+                        ast.Sub,
+                        ast.Mult,
+                        ast.FloorDiv,
+                        ast.Mod,
+                        ast.BitAnd,
+                        ast.BitOr,
+                        ast.BitXor,
+                        ast.LShift,
+                        ast.RShift,
+                    ),
+                ) and _is_proven_int(expr.left) and _is_proven_int(expr.right)
+            if isinstance(expr, ast.BoolOp):
+                return all(_is_proven_int(value) for value in expr.values)
+            if isinstance(expr, ast.IfExp):
+                return _is_proven_int(expr.body) and _is_proven_int(expr.orelse)
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+                fname = expr.func.id
+                if fname in ("int", "len") and _builtin_is_proven(fname):
+                    return True
+                if fname == "abs" and _builtin_is_proven(fname):
+                    return len(expr.args) == 1 and _is_proven_int(expr.args[0])
+                if fname in ("min", "max") and _builtin_is_proven(fname):
+                    return bool(expr.args) and all(
+                        _is_proven_int(arg) for arg in expr.args
+                    ) and not expr.keywords
+            return False
+
+        # Augmented assignment preserves integer evidence only when the
+        # operation and right-hand side are proven integer; anything else
+        # withdraws it. Locals bound exactly once to a proven-integer
+        # expression (and never otherwise rebound) gain evidence. Iterate
+        # to a fixpoint so chains of such locals resolve.
+        changed = True
+        while changed:
+            changed = False
+            for node in aug_assignments:
+                target = node.target.id  # type: ignore[attr-defined]
+                if target in int_names and not (
+                    isinstance(
+                        node.op,
+                        (
+                            ast.Add,
+                            ast.Sub,
+                            ast.Mult,
+                            ast.FloorDiv,
+                            ast.Mod,
+                            ast.BitAnd,
+                            ast.BitOr,
+                            ast.BitXor,
+                            ast.LShift,
+                            ast.RShift,
+                        ),
+                    )
+                    and _is_proven_int(node.value)
+                ):
+                    int_names.discard(target)
+                    changed = True
+            for name, values in plain_assignments.items():
+                if (
+                    name not in int_names
+                    and name not in params
+                    and len(values) == 1
+                    and store_counts.get(name, 0) == 1
+                    and name not in shadow_names
+                    and _is_proven_int(values[0])
+                    and not any(
+                        isinstance(node, ast.AugAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id == name
+                        for node in aug_assignments
+                    )
+                ):
+                    int_names.add(name)
+                    changed = True
+
+        rec_calls = [
+            node
+            for node in iter_execution_nodes(
+                func_node.body, scope="function", eager_annotations=eager_annotations
+            )
+            if self._is_recursive_call(node, func_node.name)
+        ]
+        if not rec_calls:
+            return False
+
+        constants: Dict[str, Set[Tuple[str, str]]] = {param: set() for param in params}
+        modulo_bounds: Dict[str, int] = {param: 0 for param in params}
+        unchanged: Set[str] = set()
+
+        for call in rec_calls:
+            mapped: Dict[str, List[ast.expr]] = {}
+            for parameter_name, argument in self._iter_mapped_call_arguments(
+                func_node, call
+            ):
+                if parameter_name not in constants:
+                    return False
+                mapped.setdefault(parameter_name, []).append(argument)
+
+            for param in params:
+                arguments = mapped.get(param)
+                if not arguments:
+                    if param not in defaults:
+                        return False
+                    arguments = [defaults[param]]
+                for argument in arguments:
+                    if isinstance(argument, ast.Name) and argument.id == param:
+                        unchanged.add(param)
+                    elif isinstance(argument, ast.Constant) and isinstance(
+                        argument.value, (int, float, str, bytes, bool, type(None))
+                    ):
+                        constants[param].add(
+                            (type(argument.value).__name__, repr(argument.value))
+                        )
+                    elif _constant_int_value(argument) is not None:
+                        constants[param].add(
+                            ("int", repr(_constant_int_value(argument)))
+                        )
+                    elif (
+                        isinstance(argument, ast.BinOp)
+                        and isinstance(argument.op, ast.Mod)
+                        and (_constant_int_value(argument.right) or 0) > 0
+                        and _is_proven_int(argument.left)
+                    ):
+                        modulo_bounds[param] = max(
+                            modulo_bounds[param],
+                            _constant_int_value(argument.right) or 0,
+                        )
+                    else:
+                        return False
+
+        working_set_bound = 1
+        for param in params:
+            distinct_bound = (
+                len(constants[param])
+                + modulo_bounds[param]
+                + (1 if param in unchanged else 0)
+            )
+            if distinct_bound <= 0:
+                return False
+            working_set_bound *= distinct_bound
+            if working_set_bound > capacity:
+                return False
+        return True
+
+    def _recursion_repeated_in_comprehension(
+        self, func_node: ast.FunctionDef, eager_annotations: bool = True
+    ) -> bool:
+        """True when a recursive call sits inside a comprehension, where it
+        may execute once per element rather than once per path."""
+        for node in iter_execution_nodes(
+            func_node.body, scope="function", eager_annotations=eager_annotations
+        ):
+            if isinstance(
+                node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+            ) and any(
+                self._is_recursive_call(child, func_node.name)
+                for child in ast.walk(node)
+            ):
+                return True
+        return False
+
     def _detect_memoization(
         self,
         func_node: ast.FunctionDef,
@@ -683,7 +1103,29 @@ class RecursionAnalyzer:
         worst_case_branches: int = 1,
         eager_annotations: bool = True,
         function_index: Optional[FunctionIndex] = None,
-    ) -> Tuple[bool, Optional[str], bool]:
+        recursion_in_loop: bool = False,
+    ) -> Tuple[bool, Optional[str], bool, Optional[int], bool]:
+        """Detect proven memoization.
+
+        Returns ``(has_memoization, state_space, is_bounded_cache,
+        bounded_cache_capacity, cache_eviction_risk)``. A bounded
+        ``functools.lru_cache`` (including the default ``maxsize=128``) is
+        credited only when eviction cannot force recomputation: a single
+        recursive call per path with no loop/comprehension repetition, or a
+        recursive working set proven to fit the capacity. Otherwise the
+        cache is reported through ``cache_eviction_risk`` and the caller
+        keeps the conservative unmemoized recurrence (issue #184).
+        """
+        repeated_recursion = recursion_in_loop or (
+            self._recursion_repeated_in_comprehension(
+                func_node, eager_annotations=eager_annotations
+            )
+        )
+        # (is_bounded_cache, capacity) of a trusted cache that was present
+        # but not credited; another decorator or an in-body memo dict may
+        # still prove memoization.
+        uncredited_cache: Optional[Tuple[bool, Optional[int]]] = None
+
         # Check decorators: only trust @functools.cache / @functools.lru_cache with proven origin
         for dec in func_node.decorator_list:
             target = dec.func if isinstance(dec, ast.Call) else dec
@@ -691,95 +1133,121 @@ class RecursionAnalyzer:
             if origin not in _TRUSTED_MEMOIZATION_DECORATORS:
                 continue
 
-            maxsize_val: Optional[int] = None
-            if isinstance(dec, ast.Call):
-                for kw in dec.keywords:
-                    if kw.arg == "maxsize" and isinstance(kw.value, ast.Constant):
-                        maxsize_val = kw.value.value
-                if dec.args and isinstance(dec.args[0], ast.Constant):
-                    maxsize_val = dec.args[0].value
+            if origin == "functools.cache":
+                capacity_kind, capacity = "unbounded", None
+            else:
+                capacity_kind, capacity = self._lru_cache_capacity(dec)
 
-            if origin in _TRUSTED_MEMOIZATION_DECORATORS:
-                # If bounded cache with maxsize <= 1 and branching factor > 1 (e.g. fibonacci):
-                # cache thrashing prevents memoization from reducing exponential branching
-                if origin == "functools.lru_cache" and maxsize_val is not None and maxsize_val <= 1:
-                    if worst_case_branches > 1:
-                        return False, None, True
-                    return True, "Θ(n)", True
+            if capacity_kind == "bounded" and (capacity or 0) <= 0:
+                # maxsize=0 (or negative) disables caching entirely.
+                uncredited_cache = (True, 0)
+                continue
 
-                cache_params = {"memo", "cache", "dp", "visited", "seen", "table", "store"}
-                input_params = [p for p in param_names if p.lower() not in cache_params]
-                is_bounded = bool(origin == "functools.lru_cache" and maxsize_val is not None)
+            if capacity_kind != "unbounded":
+                if worst_case_branches > 1 or repeated_recursion:
+                    if capacity_kind == "bounded" and capacity is not None and (
+                        self._bounded_cache_working_set_fits(
+                            func_node,
+                            capacity,
+                            eager_annotations=eager_annotations,
+                            function_index=function_index,
+                        )
+                    ):
+                        return True, "Θ(1)", True, capacity, False
+                    uncredited_cache = (
+                        capacity_kind == "bounded",
+                        capacity if capacity_kind == "bounded" else None,
+                    )
+                    continue
+                if capacity_kind == "unknown":
+                    # Neither unbounded caching nor a sufficient capacity
+                    # is proven; do not claim memoization.
+                    uncredited_cache = (False, None)
+                    continue
+                # Bounded cache, single non-repeated recursive call per
+                # path: eviction cannot force recomputation of branching
+                # subproblems, so the state-space bound and bounded
+                # retained-space accounting below still apply.
 
-                container_payload_names = {
-                    "path", "acc", "accumulator", "prefix", "suffix", "curr", "current",
-                    "trail", "history", "shared", "arr", "lst", "items", "data", "nums",
-                    "seq", "values", "tuple", "list", "matrix", "grid", "board", "table",
-                    "graph", "payload"
-                }
+            cache_params = {"memo", "cache", "dp", "visited", "seen", "table", "store"}
+            input_params = [p for p in param_names if p.lower() not in cache_params]
+            is_bounded = capacity_kind == "bounded"
 
-                if len(input_params) >= 2:
-                    p1, p2 = input_params[:2]
-                    if p2.lower() in container_payload_names:
-                        state = f"Θ({p1})"
-                    elif p1.lower() in container_payload_names:
-                        state = f"Θ({p2})"
-                    else:
-                        rec_calls = [
-                            n for n in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations)
-                            if self._is_recursive_call(n, func_node.name)
-                        ]
-                        p1_modified = False
-                        p2_modified = False
-                        all_calls_modify_both = bool(rec_calls)
-                        any_call_modifies_only_one = False
+            container_payload_names = {
+                "path", "acc", "accumulator", "prefix", "suffix", "curr", "current",
+                "trail", "history", "shared", "arr", "lst", "items", "data", "nums",
+                "seq", "values", "tuple", "list", "matrix", "grid", "board", "table",
+                "graph", "payload"
+            }
 
-                        for rc in rec_calls:
-                            c_p1_mod = False
-                            c_p2_mod = False
-                            mapped_arguments: Dict[str, List[ast.expr]] = {}
-
-                            for parameter_name, argument in self._iter_mapped_call_arguments(
-                                func_node, rc
-                            ):
-                                mapped_arguments.setdefault(parameter_name, []).append(argument)
-
-                            if p1 in mapped_arguments:
-                                if any(
-                                    not (isinstance(argument, ast.Name) and argument.id == p1)
-                                    for argument in mapped_arguments[p1]
-                                ):
-                                    c_p1_mod = True
-
-                            if p2 in mapped_arguments:
-                                if any(
-                                    not (isinstance(argument, ast.Name) and argument.id == p2)
-                                    for argument in mapped_arguments[p2]
-                                ):
-                                    c_p2_mod = True
-
-                            if c_p1_mod:
-                                p1_modified = True
-                            if c_p2_mod:
-                                p2_modified = True
-
-                            if c_p1_mod and c_p2_mod:
-                                pass
-                            elif c_p1_mod or c_p2_mod:
-                                all_calls_modify_both = False
-                                any_call_modifies_only_one = True
-                            else:
-                                all_calls_modify_both = False
-
-                        if not p2_modified:
-                            state = f"Θ({p1})"
-                        elif all_calls_modify_both and not any_call_modifies_only_one:
-                            state = f"Θ(min({p1},{p2}))"
-                        else:
-                            state = f"Θ({p1}*{p2})"
+            if len(input_params) >= 2:
+                p1, p2 = input_params[:2]
+                if p2.lower() in container_payload_names:
+                    state = f"Θ({p1})"
+                elif p1.lower() in container_payload_names:
+                    state = f"Θ({p2})"
                 else:
-                    state = "Θ(n)"
-                return True, state, is_bounded
+                    rec_calls = [
+                        n for n in iter_execution_nodes(func_node.body, scope="function", eager_annotations=eager_annotations)
+                        if self._is_recursive_call(n, func_node.name)
+                    ]
+                    p1_modified = False
+                    p2_modified = False
+                    all_calls_modify_both = bool(rec_calls)
+                    any_call_modifies_only_one = False
+
+                    for rc in rec_calls:
+                        c_p1_mod = False
+                        c_p2_mod = False
+                        mapped_arguments: Dict[str, List[ast.expr]] = {}
+
+                        for parameter_name, argument in self._iter_mapped_call_arguments(
+                            func_node, rc
+                        ):
+                            mapped_arguments.setdefault(parameter_name, []).append(argument)
+
+                        if p1 in mapped_arguments:
+                            if any(
+                                not (isinstance(argument, ast.Name) and argument.id == p1)
+                                for argument in mapped_arguments[p1]
+                            ):
+                                c_p1_mod = True
+
+                        if p2 in mapped_arguments:
+                            if any(
+                                not (isinstance(argument, ast.Name) and argument.id == p2)
+                                for argument in mapped_arguments[p2]
+                            ):
+                                c_p2_mod = True
+
+                        if c_p1_mod:
+                            p1_modified = True
+                        if c_p2_mod:
+                            p2_modified = True
+
+                        if c_p1_mod and c_p2_mod:
+                            pass
+                        elif c_p1_mod or c_p2_mod:
+                            all_calls_modify_both = False
+                            any_call_modifies_only_one = True
+                        else:
+                            all_calls_modify_both = False
+
+                    if not p2_modified:
+                        state = f"Θ({p1})"
+                    elif all_calls_modify_both and not any_call_modifies_only_one:
+                        state = f"Θ(min({p1},{p2}))"
+                    else:
+                        state = f"Θ({p1}*{p2})"
+            else:
+                state = "Θ(n)"
+            return (
+                True,
+                state,
+                is_bounded,
+                capacity if capacity_kind == "bounded" else None,
+                False,
+            )
 
         # Check in-body cache access: memo[key], cache[key]
         has_dict_lookup = False
@@ -800,10 +1268,12 @@ class RecursionAnalyzer:
 
         if has_dict_lookup and has_dict_store:
             if has_key_tuple and any("cap" in p.lower() or "weight" in p.lower() for p in param_names):
-                return True, "Θ(n*W)", False
-            return True, "Θ(n)", False
+                return True, "Θ(n*W)", False, None, False
+            return True, "Θ(n)", False, None, False
 
-        return False, None, False
+        if uncredited_cache is not None:
+            return False, None, uncredited_cache[0], uncredited_cache[1], True
+        return False, None, False, None, False
 
     def _analyze_argument_transformations(
         self,
@@ -1263,7 +1733,11 @@ class RecursionAnalyzer:
         is_redirected: bool = False
         is_uncertain: bool = False
 
-        builtins_tracked = ("len", "id", "type", "print", "range")
+        builtins_tracked = (
+            "len", "id", "type", "print", "range",
+            "list", "dict", "set", "sorted",
+            "tuple", "frozenset", "str", "bytes", "bytearray",
+        )
 
         # 1. Inspect module-level imports and assignments if module AST is available
         if module_node and isinstance(module_node, ast.Module):
