@@ -1,4 +1,4 @@
-"""Regression tests: operation scans respect deferred function bodies (issue #37).
+﻿"""Regression tests: operation scans respect deferred function bodies (issue #37).
 
 OperationAnalyzer used whole-subtree ``ast.walk()`` traversals, so sorting,
 allocation, copy and loop diagnostics inside a nested function body were
@@ -995,3 +995,100 @@ def test_module_range_rebinding_preserves_post_loop_list_membership():
 
     result, fa = _analyses(ast.unparse(tree))
     assert fa["contains"]["time_complexity"] in ("O(n)", "O(n*m)", "Unknown (contains unresolved operations)")
+
+
+# Issue #206: built-in list.sort() key callback cost and receiver proof.
+
+def test_list_sort_without_key_is_linearithmic():
+    _, outer = _outer("""
+        def outer(rows: list):
+            rows.sort()
+            return rows
+    """)
+    assert outer["time_complexity"] == "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+
+
+def test_list_sort_with_none_key_is_linearithmic():
+    _, outer = _outer("""
+        def outer(rows: list):
+            rows.sort(key=None)
+            return rows
+    """)
+    assert outer["time_complexity"] == "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+
+
+def test_list_sort_with_constant_helper_key_is_linearithmic():
+    _, fa = _analyses("""
+        def first(row):
+            return row[0]
+
+        def outer(rows: list):
+            rows.sort(key=first)
+            return rows
+    """)
+    assert fa["outer"]["time_complexity"] == "O(n log n)"
+    assert fa["outer"]["analysis_status"] == "COMPLETE"
+
+
+def test_list_sort_with_linear_helper_key_is_quadratic():
+    _, fa = _analyses("""
+        def total(row):
+            result = 0
+            for value in row:
+                result += value
+            return result
+
+        def outer(rows: list):
+            rows.sort(key=total)
+            return rows
+    """)
+    assert fa["total"]["time_complexity"] == "O(n)"
+    assert fa["outer"]["time_complexity"] == ("O(n" + chr(178) + ")")
+    assert fa["outer"]["analysis_status"] == "COMPLETE"
+
+
+def test_custom_sort_receiver_is_not_assumed_to_be_builtin_list():
+    _, outer = _outer("""
+        class Custom:
+            def sort(self):
+                pass
+
+        def outer(rows: Custom):
+            rows.sort()
+            return rows
+    """)
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["time_complexity"] != "O(n log n)"
+
+
+def test_shadowed_list_constructor_does_not_prove_builtin_list():
+    _, outer = _outer("""
+        class Custom:
+            def sort(self):
+                pass
+
+        def outer():
+            list = Custom
+            rows = list()
+            rows.sort()
+            return rows
+    """)
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["time_complexity"] != "O(n log n)"
+
+
+def test_list_sort_with_reassigned_dynamic_key_is_unresolved():
+    _, fa = _analyses("""
+        def first(row):
+            return row[0]
+
+        def outer(rows: list, callback):
+            key_fn = first
+            key_fn = callback
+            rows.sort(key=key_fn)
+            return rows
+    """)
+    assert fa["outer"]["analysis_status"] == "PARTIAL"
+    assert fa["outer"]["time_complexity"] != "O(n log n)"

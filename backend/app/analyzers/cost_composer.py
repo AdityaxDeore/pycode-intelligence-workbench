@@ -258,6 +258,58 @@ def _is_builtin_container_expr(
     return False
 
 
+def _is_builtin_list_expr(node: Optional[ast.AST], scope: Optional[ast.AST], index=None) -> bool:
+    """Return True only when an expression is proven to create a built-in list."""
+    if isinstance(node, (ast.List, ast.ListComp)):
+        return True
+    if isinstance(node, ast.BinOp):
+        if isinstance(node.op, ast.Mult):
+            return isinstance(node.left, (ast.List, ast.ListComp)) or isinstance(
+                node.right, (ast.List, ast.ListComp)
+            )
+        if isinstance(node.op, ast.Add):
+            return isinstance(node.left, (ast.List, ast.ListComp))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        return (
+            node.func.id in ("list", "sorted")
+            and not _name_is_rebound_in_enclosing_functions(scope, node.func.id, index)
+        )
+    return False
+
+
+def _is_builtin_list_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
+    """Prove that a local name is a built-in list, not merely a container."""
+    if scope is None or not name:
+        return False
+
+    annotation = _receiver_annotation(scope, name)
+    if annotation is not None:
+        return LocalTypeInference.infer_annotation_type(annotation) == "list"
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        params = scope.args
+        if any(
+            arg is not None and arg.arg == name
+            for arg in params.posonlyargs + params.args + params.kwonlyargs
+            + [params.vararg, params.kwarg]
+        ):
+            return False
+
+    if not _is_builtin_container_local(scope, name, index):
+        return False
+
+    assignments = [
+        node for node in ast.walk(scope)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == name
+    ]
+    return bool(assignments) and all(
+        _is_builtin_list_expr(node.value, scope, index) for node in assignments
+    )
+
+
 def _is_builtin_container_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
     """Return True when ``name`` is provably a built-in list, dict or set in ``scope``.
 
@@ -1679,6 +1731,90 @@ class CostComposer:
         receiver_name = ""
         if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
             receiver_name = call_node.func.value.id
+
+        if method_name == "sort":
+            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+            proven_list = (
+                isinstance(receiver, (ast.List, ast.ListComp))
+                or (
+                    isinstance(receiver, ast.Name)
+                    and _is_builtin_list_local(scope_node, receiver.id, self.index)
+                )
+            )
+            if not proven_list:
+                target = (
+                    ast.unparse(receiver)
+                    if receiver is not None and hasattr(ast, "unparse")
+                    else "receiver"
+                )
+                return (
+                    ComplexityClass.unknown(f"sort() receiver '{target}' is not proven to be a built-in list"),
+                    False,
+                    f"sort() on '{target}' has no evidence establishing built-in list semantics",
+                )
+
+            key_kw = next((kw.value for kw in call_node.keywords if kw.arg == "key"), None)
+            if key_kw is None or (
+                isinstance(key_kw, ast.Constant) and key_kw.value is None
+            ):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() Timsort worst-case O(n log n); comparison cost assumes O(1) primitive comparisons",
+                )
+
+            # Lambda callback work is separately tracked by OperationAnalyzer.
+            # Its repeated expensive operations make the enclosing analysis partial.
+            if isinstance(key_kw, ast.Lambda):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() with lambda key; callback repetition is analysed separately; Timsort O(n log n)",
+                )
+
+            if isinstance(key_kw, ast.Name):
+                key_name = key_kw.id
+                rebound = _name_is_rebound_in_enclosing_functions(
+                    scope_node, key_name, self.index
+                )
+                candidates = self.index.name_to_funcs.get(key_name, [])
+                if not rebound and len(candidates) == 1:
+                    callback_cost = self.computed_costs.get(candidates[0].func_id)
+                    if callback_cost is not None:
+                        total = ComplexityClass.dominant_of(
+                            ComplexityClass.linearithmic(),
+                            ComplexityClass.multiply(
+                                ComplexityClass.linear(),
+                                callback_cost.time_complexity,
+                            ),
+                        )
+                        return (
+                            total,
+                            callback_cost.cost_model_complete,
+                            f"Built-in list.sort() with key function '{key_name}': key runs once per element; total {total.big_o}",
+                        )
+
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and not self.index.name_to_funcs.get(key_name)
+                ):
+                    return (
+                        ComplexityClass.linearithmic(),
+                        True,
+                        f"Built-in list.sort() with built-in key '{key_name}': O(n log n)",
+                    )
+                return (
+                    ComplexityClass.unknown(f"unresolved key function '{key_name}'"),
+                    False,
+                    f"Built-in list.sort() has unresolved or ambiguous key callback '{key_name}'",
+                )
+
+            return (
+                ComplexityClass.unknown("unresolved dynamic sort key callback"),
+                False,
+                "Built-in list.sort() has a dynamic key callback whose cost cannot be established",
+            )
 
         if method_name == "clear":
             receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
