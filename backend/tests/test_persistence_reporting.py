@@ -201,7 +201,8 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
         "code": SAMPLE_CODE,
     }
 
-    generated_at = datetime.fromisoformat(snapshot["generated_at"])
+    assert data["generated_at"] == snapshot["generated_at"]
+    generated_at = datetime.fromisoformat(data["generated_at"])
     assert generated_at.tzinfo is not None
 
     restored = snapshot["analysis"]
@@ -216,7 +217,12 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
     assert "persistence_warning" not in restored
 
     assert isinstance(snapshot["field_presence"], list)
+    assert data["field_presence"] == snapshot["field_presence"]
     assert "time_complexity" in snapshot["field_presence"]
+    assert "unsupported_patterns" in data["field_presence"]
+    assert data["unsupported_patterns"] == []
+    assert "error" not in data["field_presence"]
+    assert data["error"] is None
 
 
 def test_service_persistence_excludes_source_by_default(db_session: Session):

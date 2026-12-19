@@ -86,6 +86,8 @@ const mockedHealth = vi.mocked(checkBackendHealth);
 function resultFor(timeComplexity: string): AnalyzeResponse {
   return {
     success: true,
+    generated_at: "2026-12-19T00:00:00.000Z",
+    field_presence: ["success", "time_complexity", "space_complexity", "confidence", "complexity_reasoning", "statistics", "structure", "graph", "detected_patterns", "optimization_suggestions", "scope_metrics"],
     time_complexity: timeComplexity,
     space_complexity: "O(1)",
     confidence: "HIGH",

@@ -9,6 +9,8 @@ const SOURCE =
 
 function completeAnalysis(): AnalyzeResponse {
   return {
+    generated_at: GENERATED_AT,
+    field_presence: ["unresolved_costs", "project_metrics"],
     success: true,
     time_complexity: "O(2^n)",
     tight_bound: "Theta(2^n)",
@@ -167,8 +169,18 @@ function completeAnalysis(): AnalyzeResponse {
   };
 }
 
-function parseSnapshot(analysis: AnalyzeResponse, source = SOURCE) {
-  const text = serializeAnalysisSnapshot({ source, includeSource: true, analysis, generatedAt: GENERATED_AT });
+function parseSnapshot(
+  analysis: AnalyzeResponse,
+  source = SOURCE,
+  fieldPresence = analysis.field_presence,
+) {
+  const text = serializeAnalysisSnapshot({
+    source,
+    includeSource: true,
+    analysis,
+    generatedAt: GENERATED_AT,
+    fieldPresence,
+  });
   return { text, parsed: JSON.parse(text) as Record<string, unknown> };
 }
 
@@ -600,8 +612,9 @@ test("field_presence distinguishes absent fields from explicitly empty values", 
   const analysis = completeAnalysis();
   analysis.unresolved_costs = [];
   delete (analysis as unknown as Record<string, unknown>).project_metrics;
+  const fieldPresence = ["unresolved_costs"];
 
-  const { parsed } = parseSnapshot(analysis);
+  const { parsed } = parseSnapshot(analysis, SOURCE, fieldPresence);
   const presence = parsed.field_presence as string[];
   const out = parsed.analysis as Record<string, unknown>;
 

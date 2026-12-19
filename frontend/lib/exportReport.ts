@@ -427,9 +427,9 @@ export function serializeAnalysisSnapshot(input: SerializeSnapshotInput): string
       ...(input.includeSource ? { code: input.source } : {}),
     },
     field_presence: [...new Set(
-      (input.fieldPresence ?? Object.keys(analysis).filter(
-        (key) => analysis[key as keyof AnalyzeResponse] !== undefined
-      )).filter((key) => key !== "persistence_warning")
+      (input.fieldPresence ?? analysis.field_presence ?? []).filter(
+        (key) => key !== "persistence_warning",
+      )
     )].sort(),
     analysis: {
       success: analysis.success ?? null,

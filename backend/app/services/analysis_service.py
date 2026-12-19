@@ -25,6 +25,14 @@ class AnalysisService:
         self.parser = SafeASTParser()
         self.analyzer = ComplexityAnalyzer()
 
+    def _attach_export_metadata(self, response: AnalyzeResponse) -> AnalyzeResponse:
+        response.field_presence = sorted(
+            response.model_fields_set
+            - {"persistence_warning", "generated_at", "field_presence"}
+        )
+        response.generated_at = datetime.now(timezone.utc).isoformat()
+        return response
+
     def analyze_code(
         self,
         request: AnalyzeRequest,
@@ -45,7 +53,7 @@ class AnalysisService:
                     else None
                 )
             except ValueError as e:
-                return AnalyzeResponse(
+                return self._attach_export_metadata(AnalyzeResponse(
                     success=False,
                     time_complexity="N/A",
                     space_complexity="N/A",
@@ -56,7 +64,7 @@ class AnalysisService:
                     optimization_suggestions=[],
                     structure=CodeStructureData(),
                     graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
-                )
+                ))
 
         # 1. Parse AST
         tree, syntax_error = self.parser.parse_code(
@@ -65,7 +73,7 @@ class AnalysisService:
         )
 
         if syntax_error is not None:
-            return AnalyzeResponse(
+            return self._attach_export_metadata(AnalyzeResponse(
                 success=False,
                 time_complexity="N/A",
                 space_complexity="N/A",
@@ -77,7 +85,7 @@ class AnalysisService:
                 structure=CodeStructureData(),
                 graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
                 error=syntax_error,
-            )
+            ))
 
         # 2. Perform static analysis
         response = self.analyzer.analyze(tree)
@@ -85,6 +93,10 @@ class AnalysisService:
             response.provenance = collect_analysis_provenance(
                 target_python_syntax_version=effective_target_version
             )
+
+        # Capture analyzer-provided fields before service metadata is added.
+        self._attach_export_metadata(response)
+        generated_at = response.generated_at
 
         # 3. Optional persistence to Database
         if db is None:
@@ -126,7 +138,6 @@ class AnalysisService:
             # Persist the exact analysis/source pair used by this report.
             # AnalyzeResponse is the explicit allowlist; server configuration
             # and persistence warning text are not part of the exported snapshot.
-            generated_at = datetime.now(timezone.utc).isoformat()
             response.submission_id = submission.id
             response.persistence_status = "saved"
 
@@ -155,12 +166,10 @@ class AnalysisService:
                 },
                 "analysis": response.model_dump(
                     mode="json",
-                    exclude=analysis_fields_in_columns | {"persistence_warning"},
+                    exclude=analysis_fields_in_columns | {"persistence_warning", "generated_at", "field_presence"},
                 ),
                 "analysis_fields_in_columns": sorted(analysis_fields_in_columns),
-                "field_presence": sorted(
-                    response.model_fields_set - {"persistence_warning"}
-                ),
+                "field_presence": response.field_presence,
             }
 
             result_record = AnalysisResult(

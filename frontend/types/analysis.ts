@@ -282,6 +282,8 @@ export interface AnalyzeResponse {
   scope_metrics?: UnifiedScopeMetrics[];
   project_metrics?: ProjectMetricsSummary | null;
   provenance?: AnalysisProvenance | null;
+  generated_at?: string;
+  field_presence?: string[];
 }
 
 // ============================================================================

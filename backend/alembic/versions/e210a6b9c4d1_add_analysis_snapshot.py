@@ -1,7 +1,7 @@
 """add complete analysis snapshot to analysis_results
 
 Revision ID: e210a6b9c4d1
-Revises: 5f3c9a1d7e42
+Revises: 9a4e7c2b1d08
 Create Date: 2026-12-16
 """
 

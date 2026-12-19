@@ -36,8 +36,8 @@ export default function Home() {
   const [isLoading, setIsLoading] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
   // The exact pair from one analysis: the response, the source it was
-  // produced from, and the timestamp captured once at completion. The
-  // report modal exports this snapshot, never the live editor text.
+  // produced from, and the canonical backend timestamp. The report modal
+  // exports this snapshot, never the live editor text.
   const [analysisSnapshot, setAnalysisSnapshot] = useState<{
     result: AnalyzeResponse;
     code: string;
@@ -92,17 +92,16 @@ export default function Home() {
 
     try {
       const res = await analyzeCode(code, undefined, includeSource);
+      if (!res.generated_at || !Array.isArray(res.field_presence)) {
+        throw new Error("Analysis response is missing export metadata.");
+      }
       setAnalysisResult(res);
       setAnalysisSnapshot({
         result: res,
         code,
         includeSource,
-        generatedAt: new Date().toISOString(),
-        fieldPresence: Object.keys(res).filter(
-          (key) =>
-            (res as unknown as Record<string, unknown>)[key] !== undefined &&
-            key !== "persistence_warning"
-        ),
+        generatedAt: res.generated_at,
+        fieldPresence: res.field_presence,
       });
       if (!res.success && res.error) {
         setErrorMessage(

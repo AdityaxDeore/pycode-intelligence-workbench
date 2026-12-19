@@ -180,6 +180,8 @@ class AnalyzeResponse(BaseModel):
     scope_metrics: List[UnifiedScopeMetrics] = Field(default_factory=list)
     project_metrics: Optional[ProjectMetricsSummary] = None
     provenance: Optional[AnalysisProvenance] = None
+    generated_at: Optional[str] = None
+    field_presence: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_legacy_and_status_invariants(self) -> "AnalyzeResponse":
