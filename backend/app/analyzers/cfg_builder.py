@@ -1424,9 +1424,18 @@ class CFGBuilder:
         curr.add_statement(stmt)
         curr.terminator_type = "raise"
         ancestors = self._raised_type(stmt)
-        uncertain = ancestors is None
-        if uncertain:
+        if ancestors is None:
             self._add_limitation("Explicit exception type or handler order could not be resolved statically")
+        label = "raise (unhandled)" if self.try_stack else "raise"
+        return self._route_exception_from_block(curr, ancestors, unhandled_label=label)
+
+    def _route_exception_from_block(
+        self,
+        curr: BasicBlock,
+        ancestors: Optional[Tuple[Any, ...]],
+        unhandled_label: str = "raise",
+    ) -> BasicBlock:
+        uncertain = ancestors is None
 
         cleanup_idx = len(self.cleanup_stack) - 1
         may_suppress_ids: List[int] = []
@@ -1502,12 +1511,11 @@ class CFGBuilder:
             )
             return curr
 
-        label = "raise (unhandled)" if self.try_stack else "raise"
         self._route_abrupt_transfer(
             curr,
             "raise",
             self.exit_id,
-            label,
+            unhandled_label,
             may_suppress_ids=tuple(may_suppress_ids),
         )
         return curr
@@ -1929,7 +1937,6 @@ class CFGBuilder:
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
-        self._add_edge(raise_block.block_id, self.exit_id, edge_type="raise", label="raise AssertionError")
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1965,6 +1972,14 @@ class CFGBuilder:
             self._add_edge(test_block.block_id, next_block.block_id, edge_type="branch_true", label="Pass")
             self._add_edge(test_block.block_id, raise_block.block_id, edge_type="branch_false", label="Fail")
 
+        assertion_ancestors = tuple(
+            base for base in AssertionError.__mro__ if issubclass(base, BaseException)
+        )
+        self._route_exception_from_block(
+            raise_block,
+            assertion_ancestors,
+            unhandled_label="raise AssertionError",
+        )
         return next_block
 
     def _finalize_with_cleanup(

@@ -828,6 +828,9 @@ class FunctionIndex:
         """
         reassigned: Set[str] = set()
         _GLOBALS_DICT = "<globals>"
+        _MODULE_DICT_PREFIX = "<module_dict>:"
+        _LOCALS_DICT_PREFIX = "<locals_dict>:"
+        locals_scopes: Dict[str, ast.AST] = {}
 
         def taint_global_name(name: str) -> None:
             if self._module_node is not None:
@@ -835,6 +838,31 @@ class FunctionIndex:
                 if module_origins is not None:
                     module_origins.setdefault(name, []).append((_SOURCE_BINDING, 0, 0, False))
             self.name_origins.setdefault(name, set()).add(_SOURCE_BINDING)
+
+        def apply_dict_mutation(bases: Set[str], const_key: Optional[str]) -> None:
+            if _GLOBALS_DICT in bases:
+                if const_key is not None:
+                    taint_global_name(const_key)
+                else:
+                    self._has_dynamic_globals_mutation = True
+            if "sys.modules" in bases:
+                if const_key is not None:
+                    reassigned.add(const_key)
+                else:
+                    self._has_dynamic_sys_modules_mutation = True
+            for base in bases:
+                if base.startswith(_MODULE_DICT_PREFIX):
+                    mod = base[len(_MODULE_DICT_PREFIX):]
+                    reassigned.add(f"{mod}.{const_key}" if const_key is not None else mod)
+                elif base.startswith(_LOCALS_DICT_PREFIX):
+                    target_scope = locals_scopes.get(base)
+                    scope_origins = self._scope_origins.get(target_scope) if target_scope is not None else None
+                    if scope_origins is not None:
+                        if const_key is not None:
+                            scope_origins.setdefault(const_key, []).append((_SOURCE_BINDING, 0, 0, False))
+                        else:
+                            for entries in scope_origins.values():
+                                entries.append((_SOURCE_BINDING, 0, 0, False))
 
         def resolve_candidates(expr: ast.AST, current_scope: ast.AST) -> Set[str]:
             if current_scope not in self._scope_origins:
@@ -872,37 +900,78 @@ class FunctionIndex:
                         cur = self._scope_parents.get(cur)
                     if name in _BUILTIN_ORIGINS:
                         return {f"builtins.{name}"}
-                    if name == "globals":
-                        return {"builtins.globals"}
+                    if name in ("globals", "vars"):
+                        return {f"builtins.{name}"}
                     return set()
                 if isinstance(node, ast.Attribute):
                     bases = walk_expr(node.value, scope)
+                    prefix = _MODULE_DICT_PREFIX if node.attr == "__dict__" else ""
+                    suffix = "" if node.attr == "__dict__" else f".{node.attr}"
                     return {
-                        f"{base}.{node.attr}"
+                        f"{prefix}{base}{suffix}"
                         for base in bases
-                        if base and not base.startswith("builtins.") and base != _GLOBALS_DICT
+                        if base
+                        and not base.startswith("builtins.")
+                        and base != _GLOBALS_DICT
+                        and not base.startswith((_MODULE_DICT_PREFIX, _LOCALS_DICT_PREFIX))
                     }
                 if isinstance(node, ast.Call):
-                    if not node.args and not node.keywords and "builtins.globals" in walk_expr(node.func, scope):
-                        return {_GLOBALS_DICT}
+                    func_origins = walk_expr(node.func, scope)
+                    if not node.args and not node.keywords:
+                        if "builtins.globals" in func_origins:
+                            return {_GLOBALS_DICT}
+                        if "builtins.vars" in func_origins:
+                            if scope is self._module_node:
+                                return {_GLOBALS_DICT}
+                            key = f"{_LOCALS_DICT_PREFIX}{id(scope)}"
+                            locals_scopes[key] = scope
+                            return {key}
+                    if len(node.args) == 1 and not node.keywords and "builtins.vars" in func_origins:
+                        bases = walk_expr(node.args[0], scope)
+                        return {
+                            f"{_MODULE_DICT_PREFIX}{base}"
+                            for base in bases
+                            if base
+                            and not base.startswith("builtins.")
+                            and base != _GLOBALS_DICT
+                            and not base.startswith((_MODULE_DICT_PREFIX, _LOCALS_DICT_PREFIX))
+                        }
                     return set()
                 if isinstance(node, ast.Subscript):
                     bases = walk_expr(node.value, scope)
                     found: Set[str] = set()
+                    const_key = (
+                        node.slice.value
+                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+                        else None
+                    )
                     if "sys.modules" in bases:
-                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                            found.add(node.slice.value)
+                        if const_key is not None:
+                            found.add(const_key)
                         else:
                             self._has_dynamic_sys_modules_mutation = True
                     if _GLOBALS_DICT in bases:
-                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                        if const_key is not None:
                             if self._module_node is not None:
-                                found.update(walk_expr(ast.Name(id=node.slice.value), self._module_node))
+                                found.update(walk_expr(ast.Name(id=const_key), self._module_node))
                         else:
                             # Attribute/object mutations through an unknown globals() key can
                             # mutate a shared module object in-place, affecting local imports
                             # as well as module-level bindings.
                             self._has_dynamic_sys_modules_mutation = True
+                    for base in bases:
+                        if base.startswith(_MODULE_DICT_PREFIX):
+                            mod = base[len(_MODULE_DICT_PREFIX):]
+                            if const_key is not None:
+                                found.add(f"{mod}.{const_key}")
+                            else:
+                                reassigned.add(mod)
+                        elif base.startswith(_LOCALS_DICT_PREFIX):
+                            target_scope = locals_scopes.get(base)
+                            if const_key is not None and target_scope is not None:
+                                found.update(walk_expr(ast.Name(id=const_key), target_scope))
+                            else:
+                                self._has_dynamic_sys_modules_mutation = True
                     return found
                 return set()
 
@@ -914,16 +983,12 @@ class FunctionIndex:
                 reassigned.update(resolve_candidates(node, current_scope))
             elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 bases = resolve_candidates(node.value, current_scope)
-                if _GLOBALS_DICT in bases:
-                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                        taint_global_name(node.slice.value)
-                    else:
-                        self._has_dynamic_globals_mutation = True
-                if "sys.modules" in bases:
-                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                        reassigned.add(node.slice.value)
-                    else:
-                        self._has_dynamic_sys_modules_mutation = True
+                const_key = (
+                    node.slice.value
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+                    else None
+                )
+                apply_dict_mutation(bases, const_key)
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id in ("setattr", "delattr") and node.args):
                 owners = resolve_candidates(node.args[0], current_scope)
@@ -947,16 +1012,7 @@ class FunctionIndex:
                     and isinstance(first_arg.value, str)
                     else None
                 )
-                if _GLOBALS_DICT in bases:
-                    if const_key is not None:
-                        taint_global_name(const_key)
-                    else:
-                        self._has_dynamic_globals_mutation = True
-                if "sys.modules" in bases:
-                    if const_key is not None:
-                        reassigned.add(const_key)
-                    else:
-                        self._has_dynamic_sys_modules_mutation = True
+                apply_dict_mutation(bases, const_key)
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node in self._scope_origins:
                 for field, value in ast.iter_fields(node):

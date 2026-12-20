@@ -1657,6 +1657,100 @@ class TestDynamicNamespaceMutations:
                     raise ValueError()
                 return 1
             """,
+            # contextlib.__dict__["suppress"] = custom_suppress
+            """
+            import contextlib
+            contextlib.__dict__["suppress"] = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias of contextlib.__dict__ mutated
+            """
+            import contextlib
+            d = contextlib.__dict__
+            d["suppress"] = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # contextlib.__dict__.update(...)
+            """
+            from contextlib import suppress
+            import contextlib
+            contextlib.__dict__.update({"suppress": custom_suppress})
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # contextlib.__dict__[key] = custom_suppress
+            """
+            import contextlib
+
+            def mutate(key):
+                contextlib.__dict__[key] = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # vars(contextlib)["suppress"] = custom_suppress
+            """
+            import contextlib
+            vars(contextlib)["suppress"] = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # vars(sys.modules["contextlib"])["suppress"] = custom_suppress
+            """
+            import sys
+            from contextlib import suppress
+            vars(sys.modules["contextlib"])["suppress"] = custom_suppress
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Module-level vars()["contextlib"] = custom_contextlib
+            """
+            import contextlib
+            vars()["contextlib"] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Module-level vars().update(...)
+            """
+            import contextlib
+            vars().update({"contextlib": custom_contextlib})
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Function-local vars()["suppress"] = custom_suppress
+            """
+            def subject():
+                from contextlib import suppress
+                vars()["suppress"] = custom_suppress
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
         ],
     )
     def test_dynamic_namespace_mutations_untrust_suppress(self, source):
@@ -1775,6 +1869,36 @@ class TestDynamicNamespaceMutations:
                     raise ValueError()
                 return 1
             """,
+            # Read-only __dict__ and vars() lookups must not invalidate origins
+            """
+            import contextlib
+
+            def inspect_dict():
+                return contextlib.__dict__["suppress"]
+
+            def inspect_vars(name):
+                return vars(contextlib)[name]
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Shadowed user-defined vars() must not be treated as built-in vars()
+            """
+            from contextlib import suppress
+
+            def vars(*args):
+                return {}
+
+            def mutate():
+                vars()["suppress"] = custom_suppress
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
         ],
     )
     def test_read_only_shadowed_globals_and_unrelated_mutations_preserve_suppress(self, source):
@@ -1794,4 +1918,125 @@ class TestDynamicNamespaceMutations:
         _assert_partial_invariants(cfg)
         assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
         assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+
+class TestAssertSuppressionRouting:
+    @pytest.mark.parametrize(
+        "source, expected_cc",
+        [
+            (
+                """
+                from contextlib import suppress
+
+                def subject():
+                    with suppress(AssertionError):
+                        assert False
+                    return 1
+                """,
+                2,
+            ),
+            (
+                """
+                from contextlib import suppress
+
+                def subject(cond):
+                    with suppress(Exception):
+                        assert cond
+                    return 1
+                """,
+                2,
+            ),
+            (
+                """
+                from contextlib import suppress
+
+                def subject(a, b):
+                    with suppress(AssertionError):
+                        assert a and b
+                    return 1
+                """,
+                3,
+            ),
+            (
+                """
+                from contextlib import suppress
+
+                def subject(cond, x, y):
+                    with suppress(AssertionError):
+                        assert x if cond else y
+                    return 1
+                """,
+                3,
+            ),
+        ],
+    )
+    def test_suppress_assertion_error_catches_assert_failure(self, source, expected_cc):
+        cfg = _build(source)
+        _assert_complete_invariants(cfg, expected_cc)
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    def test_unsuppressed_assert_still_propagates_assertion_error(self):
+        cfg = _build("""
+            from contextlib import suppress
+
+            def subject():
+                with suppress(ValueError):
+                    assert False
+                return 1
+        """)
+        _assert_complete_invariants(cfg, 2)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    def test_arbitrary_cm_with_assert_remains_partial(self):
+        cfg = _build("""
+            def subject(cm):
+                with cm():
+                    assert False
+                return 1
+        """)
+        _assert_partial_invariants(cfg)
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+
+    def test_outer_try_except_handler_unreachable_when_suppress_catches_assert(self):
+        cfg = _build("""
+            from contextlib import suppress
+
+            def subject():
+                try:
+                    with suppress(AssertionError):
+                        assert False
+                except AssertionError:
+                    handle()
+                return 1
+        """)
+        raise_blocks = [b for b in cfg.nodes.values() if b.terminator_type == "raise"]
+        assert len(raise_blocks) == 1
+        handler = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0]
+        assert handler.block_id not in _reachable_from(cfg, raise_blocks[0].block_id)
+        ret_blocks = _blocks_with_snippet(cfg, "return 1")
+        assert len(ret_blocks) == 1
+        assert ret_blocks[0].block_id in _reachable_from(cfg, raise_blocks[0].block_id)
+        assert not ret_blocks[0].is_unreachable
+
+    def test_assert_failure_runs_inner_finally_before_outer_suppress(self):
+        cfg = _build("""
+            from contextlib import suppress
+
+            def subject():
+                with suppress(AssertionError):
+                    try:
+                        assert False
+                    finally:
+                        inner_cleanup()
+                return 1
+        """)
+        _assert_partial_invariants(cfg)
+        assert not any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+        fin_blocks = [b for b in _blocks_with_snippet(cfg, "inner_cleanup()") if not b.is_unreachable]
+        assert len(fin_blocks) >= 1
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
