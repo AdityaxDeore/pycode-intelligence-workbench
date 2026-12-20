@@ -75,7 +75,7 @@ TRUSTED_CONTEXT_MANAGERS = frozenset({
     "contextlib.suppress",
 })
 # Built-in names that may be used without an import.
-_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type"})
+_BUILTIN_ORIGINS = frozenset({"staticmethod", "classmethod", "property", "type", "list", "len", "sum", "min", "max", "sorted"})
 _SOURCE_BINDING = "<source>"
 
 
