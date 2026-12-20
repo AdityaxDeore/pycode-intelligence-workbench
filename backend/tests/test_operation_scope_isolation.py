@@ -1053,6 +1053,35 @@ def test_shadowed_list_annotation_does_not_prove_builtin_list_receiver():
     assert outer["time_complexity"] != "O(n log n)"
 
 
+def test_typing_list_annotation_proves_builtin_list_receiver():
+    _, outer = _outer("""
+        from typing import List
+
+        def outer(rows: List[int]):
+            rows.sort()
+            return rows
+    """)
+    assert outer["time_complexity"] == "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+
+
+def test_shadowed_typing_list_annotation_does_not_prove_builtin_list_receiver():
+    _, outer = _outer("""
+        class List:
+            def __class_getitem__(cls, item):
+                return cls
+
+            def sort(self):
+                pass
+
+        def outer(rows: List[int]):
+            rows.sort()
+            return rows
+    """)
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["time_complexity"] != "O(n log n)"
+
+
 def test_list_sort_with_constant_helper_key_is_linearithmic():
     _, fa = _analyses("""
         def first(row):

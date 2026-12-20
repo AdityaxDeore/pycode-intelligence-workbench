@@ -243,6 +243,32 @@ def _name_is_rebound_in_enclosing_functions(scope, name, index) -> bool:
     return False
 
 
+def _name_is_rebound_in_enclosing_function_scopes(scope, name, index) -> bool:
+    """Check function scopes without treating verified module imports as rebindings."""
+    if _name_is_rebound(scope, name):
+        return True
+    if scope is None or index is None:
+        return False
+
+    current = next(
+        (info for info in index.functions.values() if info.node is scope),
+        None,
+    )
+    parent_id = current.parent_scope_id if current else None
+    visited = set()
+
+    while parent_id and parent_id not in visited:
+        visited.add(parent_id)
+        parent = index.functions.get(parent_id)
+        if parent is None or parent.scope_type == "module":
+            break
+        if name in parent.local_variables or name in parent.shadowed_names:
+            return True
+        parent_id = parent.parent_scope_id
+
+    return False
+
+
 def _is_builtin_container_expr(
     node: Optional[ast.AST],
     scope: Optional[ast.AST],
@@ -293,16 +319,32 @@ def _is_builtin_list_local(scope: Optional[ast.AST], name: str, index=None) -> b
         inferred_type = LocalTypeInference.infer_annotation_type(annotation)
         if inferred_type != "list":
             return False
-        # A spelling of ``list`` is evidence for the built-in type only
-        # when the binding resolver proves that exact origin.
+        # Accept only annotation names whose binding origin proves a
+        # built-in list or the standard-library typing.List alias.
         annotation_target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
-        if isinstance(annotation_target, ast.Name) and annotation_target.id == "list":
-            return (
-                index is not None
-                and not _name_is_rebound_in_enclosing_functions(scope, "list", index)
-                and index.resolve_origin(annotation_target) == "builtins.list"
-            )
-        return True
+
+        if isinstance(annotation_target, ast.Name):
+            binding_name = annotation_target.id
+        elif (
+            isinstance(annotation_target, ast.Attribute)
+            and isinstance(annotation_target.value, ast.Name)
+        ):
+            binding_name = annotation_target.value.id
+        else:
+            return False
+
+        if index is None:
+            return False
+
+        if _name_is_rebound_in_enclosing_function_scopes(
+            scope, binding_name, index
+        ):
+            return False
+
+        return index.resolve_origin(annotation_target) in {
+            "builtins.list",
+            "typing.List",
+        }
 
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         params = scope.args
