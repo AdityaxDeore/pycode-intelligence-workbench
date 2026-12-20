@@ -2564,6 +2564,80 @@ def setattr_mutated(flag):
             )
             assert any(e.source == rb_cs.block_id and e.target == c_cs.exit_id and e.edge_type == "raise" for e in c_cs.edges)
 
+    @staticmethod
+    def _builtins_dict_assert_cfg(mutation, handler="builtins.AssertionError", imports="import builtins"):
+        code = f"""
+{imports}
+{mutation}
+
+def validate(flag):
+    try:
+        assert flag
+    except {handler}:
+        return False
+    return True
+"""
+        cfgs = CFGBuilder.build_all(ast.parse(code))
+        cfg = next(c for name, c in cfgs.items() if name.startswith("validate@"))
+        rb = next(b for b in cfg.nodes.values() if b.block_type == "raise_block")
+        h = next(b for b in cfg.nodes.values() if b.label == f"except {handler}")
+        return cfg, rb, h
+
+    @pytest.mark.parametrize(
+        "imports, mutation, handler",
+        [
+            ("import builtins", 'builtins.__dict__["AssertionError"] = ValueError', "builtins.AssertionError"),
+            ("import builtins", 'builtins.__dict__["AssertionError"] = ValueError', "AssertionError"),
+            ("import builtins", 'del builtins.__dict__["AssertionError"]', "builtins.AssertionError"),
+            ("import builtins", "builtins.__dict__.update(AssertionError=ValueError)", "builtins.AssertionError"),
+            ("import builtins", 'builtins.__dict__.setdefault("AssertionError", ValueError)', "builtins.AssertionError"),
+            ("import builtins", "builtins.__dict__ |= {'AssertionError': ValueError}", "builtins.AssertionError"),
+            ("import builtins", 'builtins.__dict__[name()] = ValueError', "builtins.AssertionError"),
+            ("import builtins", 'vars(builtins)["AssertionError"] = ValueError', "builtins.AssertionError"),
+            ("import builtins as b", 'ns = b.__dict__\nns["AssertionError"] = ValueError', "b.AssertionError"),
+            ("import builtins\nfrom builtins import __dict__ as ns", 'ns["AssertionError"] = ValueError',
+             "builtins.AssertionError"),
+        ],
+    )
+    def test_assert_builtins_dict_mutation_keeps_escaping_path(self, imports, mutation, handler):
+        """Mutating the builtins namespace dict invalidates the handler's built-in identity."""
+        cfg, rb, h = self._builtins_dict_assert_cfg(mutation, handler, imports)
+        assert any(
+            e.source == rb.block_id
+            and e.target == h.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (candidate)"
+            for e in cfg.edges
+        )
+        assert not any(
+            e.source == rb.block_id and e.label == "except_dispatch (matched)" for e in cfg.edges
+        )
+        assert any(
+            e.source == rb.block_id and e.target == cfg.exit_id and e.edge_type == "raise"
+            for e in cfg.edges
+        )
+
+    @pytest.mark.parametrize(
+        "mutation",
+        [
+            'saved = builtins.__dict__["AssertionError"]',
+            'saved = builtins.__dict__.get("AssertionError")',
+            'present = "AssertionError" in builtins.__dict__',
+            'builtins.__dict__["ValueError"] = KeyError',
+        ],
+    )
+    def test_assert_builtins_dict_reads_and_unrelated_writes_stay_matched(self, mutation):
+        """Reads, and writes to other names, leave `builtins.AssertionError` resolved."""
+        cfg, rb, h = self._builtins_dict_assert_cfg(mutation)
+        assert any(
+            e.source == rb.block_id
+            and e.target == h.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (matched)"
+            for e in cfg.edges
+        )
+        assert not any(e.source == rb.block_id and e.target == cfg.exit_id for e in cfg.edges)
+
     def test_assert_wildcard_import_and_class_legb_scoping(self):
         wildcard_code = """
 from custom_errors import *

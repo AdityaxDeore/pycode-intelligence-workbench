@@ -129,18 +129,79 @@ class ExceptionTypes:
         self.mutated_builtins = self._collect_mutated_builtins(tree)
         _Scope(tree, None, self)
 
+    # Uses of the builtins namespace dict that only read from it.
+    _BUILTINS_DICT_READ_METHODS = frozenset({
+        "get", "keys", "values", "items", "copy",
+        "__getitem__", "__contains__", "__len__", "__iter__",
+    })
+
     @staticmethod
     def _collect_mutated_builtins(tree):
         builtins_aliases = {"builtins"}
+        mutated = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "builtins":
                         builtins_aliases.add(alias.asname or "builtins")
+            elif (
+                isinstance(node, ast.ImportFrom)
+                and node.level == 0
+                and node.module == "builtins"
+                and any(alias.name == "__dict__" for alias in node.names)
+            ):
+                # The namespace dict is now reachable under another name.
+                mutated.add("*")
 
-        mutated = set()
+        def is_builtins_dict(expr):
+            # `<builtins>.__dict__` or `vars(<builtins>)`
+            if isinstance(expr, ast.Attribute):
+                return (
+                    expr.attr == "__dict__"
+                    and isinstance(expr.value, ast.Name)
+                    and expr.value.id in builtins_aliases
+                )
+            return (
+                isinstance(expr, ast.Call)
+                and isinstance(expr.func, ast.Name)
+                and expr.func.id == "vars"
+                and len(expr.args) == 1
+                and not expr.keywords
+                and isinstance(expr.args[0], ast.Name)
+                and expr.args[0].id in builtins_aliases
+            )
+
+        parents = {}
         for node in ast.walk(tree):
-            if (
+            for child in ast.iter_child_nodes(node):
+                parents[child] = node
+
+        for node in ast.walk(tree):
+            if is_builtins_dict(node):
+                parent = parents.get(node)
+                if isinstance(parent, ast.Subscript) and parent.value is node:
+                    if isinstance(parent.ctx, ast.Load):
+                        continue
+                    key = parent.slice
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                        mutated.add(key.value)
+                    else:
+                        mutated.add("*")
+                elif (
+                    isinstance(parent, ast.Attribute)
+                    and parent.value is node
+                    and parent.attr in ExceptionTypes._BUILTINS_DICT_READ_METHODS
+                ):
+                    continue
+                elif isinstance(parent, ast.Compare) and node in parent.comparators and all(
+                    isinstance(op, (ast.In, ast.NotIn)) for op in parent.ops
+                ):
+                    continue
+                else:
+                    # Mutating methods (update, setdefault, pop, clear, ...),
+                    # augmented assignment, or the dict escaping into a name or call.
+                    mutated.add("*")
+            elif (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.ctx, (ast.Store, ast.Del))
                 and isinstance(node.value, ast.Name)
