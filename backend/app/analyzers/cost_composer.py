@@ -13,6 +13,7 @@ from app.analyzers.function_index import (
 )
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
+from app.analyzers.property_resolution import UNRESOLVED_PREFIX, describe_unresolved_reason
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
 from app.analyzers.operation_analyzer import (
@@ -4206,6 +4207,15 @@ class CostComposer:
                 return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
 
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
+
+        if (site.unresolved_reason or "").startswith(f"{UNRESOLVED_PREFIX}:"):
+            # A property getter may run here but which one is not established
+            # (issue #118): report that instead of an external-call message.
+            reason = (
+                f"unresolved property access '{site.callee_name}' on line {site.lineno}: "
+                f"{describe_unresolved_reason(site.unresolved_reason)}"
+            )
+            return ComplexityClass.unknown(reason), False, reason
 
         is_super_call = bool(
             site.call_node
