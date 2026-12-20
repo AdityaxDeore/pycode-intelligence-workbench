@@ -3576,6 +3576,10 @@ class CostComposer:
         """Resolves built-in function calls under explicit, documented assumptions."""
         fname = site.callee_name
         call = site.call_node
+        scope_info = self.index.functions.get(site.caller_id)
+        scope = scope_info.node if scope_info else (
+            self.index.module_func.node if self.index.module_func else None
+        )
 
         if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
             return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
