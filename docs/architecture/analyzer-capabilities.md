@@ -40,8 +40,9 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
                                        v
 +-------------------------------------------------------------------------------+
 | Tier 2: Parser Invocation                                                     |
-| - ast.parse(code)                                                             |
-| - Recovers from SyntaxError, MemoryError, TypeError                           |
+| - ast.parse(code, feature_version=...)                                      |
+| - Validates optional target_python_version (min 3.4 on <=3.12, 3.7 on 3.13+)  |
+| - Recovers from SyntaxError, ValueError, MemoryError, TypeError               |
 +-------------------------------------------------------------------------------+
                                        |
                                        v
@@ -71,6 +72,12 @@ The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzer
 1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES`, `MAX_CODE_LINES`, and `MAX_BRACKET_NESTING`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, post-parse AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
 2. **Iterative Stack Traversal**: Post-parse validation iterates child nodes using an explicit Python list stack (`stack = [(tree, 1)]`). This design strictly avoids recursive function calls in Python, preventing Python call-stack exhaustion when inspecting deep syntax trees.
 3. **Parser Protection Boundary**: Before `ast.parse()` runs, `SafeASTParser._check_nesting_depth()` performs a tokenizer-aware bracket depth scan (`tokenize.generate_tokens`) so delimiters inside comments and string literals are ignored while pathological bracket nesting is rejected before CPython's C-extension parser constructs an AST. Post-parse validation (`MAX_AST_NODES`, `MAX_AST_DEPTH`) then bounds all downstream analyzers.
+
+### 2.3 Target Python Syntax Version Selection vs. Semantic Modeling
+
+- **Explicit Syntax Target (`target_python_version`)**: Callers may supply `target_python_version` (in `'major.minor'` format, e.g. `'3.10'`, `'3.11'`) on `AnalyzeRequest` or pass it to `SafeASTParser.parse_code()`, or deployments may configure `settings.DEFAULT_TARGET_PYTHON_VERSION`. When omitted, the parser defaults to the active backend interpreter's grammar (`feature_version=None`), preserving backward compatibility.
+- **Validation & Bounds**: Target versions are validated by `validate_target_python_version()` in `backend/app/core/python_version.py` (minimum `3.4` on Python <= 3.12, `3.7` on Python 3.13+, up to the active runtime version). Malformed strings, below-minimum targets, or versions newer than the running backend interpreter return a structured validation error (HTTP `422` on `POST /api/analyze`, or `SyntaxErrorInfo` on direct `SafeASTParser.parse_code()` calls).
+- **Syntax Compatibility vs. Semantic Modeling**: `target_python_version` controls **AST grammar acceptance only** via CPython's `ast.parse(..., feature_version=...)` mechanism. It does **not** imply that all runtime or standard-library semantics for that Python release are modeled differently; cost-model, CFG, and call-graph semantics remain governed by the workbench's unified static analyzer model.
 
 ---
 
@@ -348,6 +355,39 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 3. **Linear Search in Loop**: `x in lst` inside a loop where `lst` is inferred as a list produces $O(n^2)$ time; suggests conversion to a `set` or `dict`.
 4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
 5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
+
+**Receiver-aware string calls.** For a direct call on a statically established built-in
+`str`, the composer models this subset (CPython-style upper bounds, not tight bounds):
+
+| Operations | Time upper bound | Auxiliary/output storage upper bounds |
+| --- | --- | --- |
+| `find`, `rfind` | `O(s*p)` | `O(p)` temporary widening; scalar output |
+| `split`, `rsplit`, `partition`, `rpartition` | `O(s*p)`; whitespace splitting `O(s)` | `O(p)` temporary widening for a supplied separator; `O(s)` output |
+| `replace` | `O(s*p + s*r)` | `O(p + s*r)` temporary Unicode normalization; `O(s*r)` output |
+| `join` | `O(k + t + k*s)` | `O(t + k*s)` output; `O(k)` temporary storage for iteration over a string, otherwise constant for a built-in list/tuple |
+
+Here `s` is the receiver length, `p` the needle/separator length, `r` the replacement
+length, `k` the number of joined items, and `t` their total text length. Dimensions
+denote one plus length/count, so empty input is covered; a string literal or
+fixed literal cardinality is constant. Replacement may copy up to `s` matches
+even for an empty old substring. For example, a two-level loop with both loops
+bounded by `n` multiplies *both* terms of `replace` by `n²`. If an explicit loop symbol
+would be confused with a string size, the total stays partial.
+See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
+for width conversions and allocation details.
+
+Literals and agreeing local bindings supply receiver evidence. An unshadowed
+built-in annotation is a conditional contract, not a runtime guarantee; a
+source class with an unproven or non-`object` base prevents using such an
+assumption. Unknown, shadowed, inconsistently rebound, or custom receivers
+are not classified by spelling. More complex index/count expressions,
+user-defined string conversions, unproven iterables, and arbitrary unpacking remain unresolved. Literal
+list/tuple inputs to `join` must have established string items; for proven
+built-in list/tuple inputs the bound is conditional on a successful string
+join. The model does not infer the size accumulated by arbitrarily retaining
+results across calls or loops, and does not add new slicing or recurrence rules.
+Directly returned results are recorded as output, while other call results
+contribute to the existing peak live-heap estimate.
 
 ---
 

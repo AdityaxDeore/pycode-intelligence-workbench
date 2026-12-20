@@ -203,6 +203,43 @@ export interface ProvenanceCompatibility {
   unavailable_groups: MetricGroupName[];
 }
 
+export type CostEvidenceOperationKind =
+  | "call"
+  | "builtin_operation"
+  | "loop"
+  | "callback"
+  | "recurrence"
+  | "allocation"
+  | "class_definition";
+
+export type CostEvidenceSourceKind =
+  | "proven_builtin"
+  | "resolved_user_function"
+  | "inferred"
+  | "unresolved";
+
+export interface CostEvidence {
+  evidence_id: string;
+  scope_id: string;
+  scope_name: string;
+  operation: string;
+  operation_kind: CostEvidenceOperationKind;
+  source_kind: CostEvidenceSourceKind;
+  line?: number | null;
+  column?: number | null;
+  target?: string | null;
+  receiver_evidence?: string[];
+  arguments?: string[];
+  operation_bound: string;
+  loop_depth: number;
+  loop_multiplier?: string | null;
+  enclosing_loop_id?: string | null;
+  composition: string;
+  assumptions?: string[];
+  limitations?: string[];
+  confidence: "HIGH" | "MEDIUM" | "LOW" | "UNSUPPORTED";
+}
+
 export interface AnalyzeResponse {
   success: boolean;
   time_complexity: string;
@@ -233,6 +270,9 @@ export interface AnalyzeResponse {
   known_space_complexity?: string | null;
   unresolved_costs?: UnresolvedCostInfo[];
   unresolved_calls?: UnresolvedCallInfo[];
+  cost_evidence?: CostEvidence[];
+  cost_evidence_schema_version?: string | null;
+  cost_evidence_truncated?: boolean | null;
   unsupported_patterns?: string[];
   limitations?: string[];
   call_graph?: CallGraphData | Record<string, unknown> | null;
@@ -495,5 +535,47 @@ export interface HistoryComparisonResponse {
   unresolved_calls_diff?: UnresolvedInventoryDiff;
   scope_metrics: ScopeMetricDiff[];
   project_metrics?: Record<string, MetricDiff<number>> | null;
+  disclaimer: string;
+}
+
+
+export interface HistoryTrendsRequest {
+  submission_ids: string[];
+}
+
+export interface HistoryTrendRun {
+  submission_id: string;
+  title: string;
+  created_at: string;
+  schema_version?: string | null;
+  is_legacy: boolean;
+  analysis_status?: string | null;
+  time_complexity?: string | null;
+  space_complexity?: string | null;
+  confidence?: string | null;
+  compatibility_status: string;
+  compatibility_reasons: string[];
+}
+
+export interface HistoryTrendPoint {
+  submission_id: string;
+  created_at: string;
+  value: number | null;
+  category_value?: string | null;
+  status: "AVAILABLE" | "UNAVAILABLE";
+  reason?: string | null;
+}
+
+export interface HistoryTrendSeries {
+  metric: string;
+  label: string;
+  metric_group: MetricGroupName;
+  unit?: string | null;
+  points: HistoryTrendPoint[];
+}
+
+export interface HistoryTrendsResponse {
+  runs: HistoryTrendRun[];
+  series: HistoryTrendSeries[];
   disclaimer: string;
 }
