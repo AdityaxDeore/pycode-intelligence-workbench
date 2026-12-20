@@ -1639,6 +1639,21 @@ class RecursionAnalyzer:
             elif isinstance(node, ast.Delete):
                 for target in node.targets:
                     clear_target(current, target)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    current.pop(bound, None)
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        # A wildcard import can rebind any local name.
+                        current.clear()
+                        break
+                    current.pop(alias.asname or alias.name, None)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                # Defining a nested function or class rebinds its name in this scope;
+                # its body belongs to another scope and does not run here.
+                current.pop(node.name, None)
             elif isinstance(node, ast.Return):
                 if node.value is not None:
                     snapshot_tree([node.value], current)

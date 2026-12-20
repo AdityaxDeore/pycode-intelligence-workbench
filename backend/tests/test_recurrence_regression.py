@@ -828,6 +828,68 @@ def fib(n, memo):
     assert res.analysis_status == "COMPLETE"
 
 
+@pytest.mark.parametrize(
+    "middle_lines",
+    [
+        "    import os as cached\n",
+        "    from os import path as cached\n",
+        "    from os import *\n",
+        "    def cached():\n        return None\n",
+        "    async def cached():\n        return None\n",
+        "    class cached:\n        pass\n",
+    ],
+)
+def test_memoization_alias_rebound_by_import_or_nested_definition_is_partial(
+    analyzer, parser, middle_lines
+):
+    """Issue #185: imports and nested definitions invalidate a cache-read alias."""
+    code = (
+        "def fib(n, memo):\n"
+        "    cached = memo.get(n)\n"
+        + middle_lines
+        + "    if cached is not None:\n"
+        "        return cached\n"
+        "    if n <= 1:\n"
+        "        return n\n"
+        "    result = fib(n - 1, memo) + fib(n - 2, memo)\n"
+        "    memo[n] = result\n"
+        "    return result\n"
+    )
+    tree, err = parser.parse_code(code)
+    assert err is None
+    rel = analyzer.recursion_analyzer.analyze(tree)[0]
+    assert rel.has_memoization is False
+    assert rel.memoization_status == "ambiguous"
+
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is False
+    assert res.recurrence.memoization_status == "ambiguous"
+    assert res.time_complexity == "O(2^n)"
+    assert res.analysis_status == "PARTIAL"
+
+
+def test_memoization_unrelated_import_keeps_cache_alias(analyzer, parser):
+    """Issue #185: importing an unrelated name does not invalidate a cache alias."""
+    code = """
+def fib(n, memo):
+    cached = memo.get(n)
+    import os
+    if cached is not None:
+        return cached
+    if n <= 1:
+        return n
+    result = fib(n - 1, memo) + fib(n - 2, memo)
+    memo[n] = result
+    return result
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.has_memoization is True
+    assert res.recurrence.memoization_status == "proven"
+    assert res.time_complexity == "O(n)"
+
+
 # ========================================================
 # PROPERTY & METAMORPHIC TESTS
 # ========================================================
