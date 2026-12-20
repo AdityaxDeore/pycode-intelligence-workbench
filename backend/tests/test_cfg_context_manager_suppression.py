@@ -1309,3 +1309,489 @@ class TestContextlibSuppressPrePRReviewRegressions:
         assert ast.dump(tree, include_attributes=True) == before
         assert "<module>" in cfgs
         assert "subject@5" in cfgs
+
+
+class TestDynamicNamespaceMutations:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            # Module-level globals()["contextlib"] replacement
+            """
+            import contextlib
+            globals()["contextlib"] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Function-level globals()["contextlib"] replacement
+            """
+            import contextlib
+
+            def mutate():
+                globals()["contextlib"] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Deletion via globals()
+            """
+            import contextlib
+            del globals()["contextlib"]
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals() write targeting imported module alias
+            """
+            import contextlib as cl
+            globals()["cl"] = custom_contextlib
+
+            def subject():
+                with cl.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals() write targeting from-imported alias
+            """
+            from contextlib import suppress as sup
+            globals()["sup"] = custom_suppress
+
+            def subject():
+                with sup(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias of globals() mutating module binding
+            """
+            import contextlib
+            g = globals()
+            g["contextlib"] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # sys.modules["contextlib"] replacement affecting subsequent import
+            """
+            import sys
+            sys.modules["contextlib"] = custom_mod
+
+            def subject():
+                from contextlib import suppress
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # del sys.modules["contextlib"]
+            """
+            import sys
+            import contextlib
+            del sys.modules["contextlib"]
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias of sys.modules (variable and import alias)
+            """
+            import sys as s
+            mods = s.modules
+            mods["contextlib"] = custom_mod
+
+            def subject():
+                import contextlib
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Attribute mutation on sys.modules["contextlib"]
+            """
+            import sys
+            import contextlib
+            sys.modules["contextlib"].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # setattr on sys.modules["contextlib"]
+            """
+            import sys
+            from contextlib import suppress
+            setattr(sys.modules["contextlib"], "suppress", custom_suppress)
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias to sys.modules["contextlib"] mutated via attribute
+            """
+            import sys
+            import contextlib
+            cl = sys.modules["contextlib"]
+            cl.suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unknown/dynamic key write via globals()
+            """
+            import contextlib
+
+            def mutate(key):
+                globals()[key] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unknown/dynamic key write via sys.modules
+            """
+            import sys
+            import contextlib
+
+            def mutate(key):
+                sys.modules[key] = custom_mod
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unknown/dynamic key attribute mutation via sys.modules
+            """
+            import sys
+            import contextlib
+
+            def mutate(key):
+                sys.modules[key].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias to unknown sys.modules key mutated via attribute
+            """
+            import sys
+            import contextlib
+
+            def mutate(key):
+                mod = sys.modules[key]
+                mod.suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # builtins.globals() write
+            """
+            import builtins
+            import contextlib
+            builtins.globals()["contextlib"] = custom_contextlib
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals().update / pop / setdefault / clear
+            """
+            import contextlib
+            globals().update({"contextlib": custom_contextlib})
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import contextlib
+            globals().pop("contextlib", None)
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import contextlib
+            globals().setdefault("contextlib", custom_contextlib)
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import contextlib
+            globals().clear()
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # sys.modules.update / pop / setdefault / clear
+            """
+            import sys
+            import contextlib
+            sys.modules.update({"contextlib": custom_mod})
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import sys
+            import contextlib
+            sys.modules.pop("contextlib", None)
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import sys
+            import contextlib
+            sys.modules.setdefault("contextlib", custom_mod)
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            """
+            import sys
+            import contextlib
+            sys.modules.clear()
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals()["contextlib"].suppress = custom_suppress
+            """
+            import contextlib
+            globals()["contextlib"].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # setattr(globals()["contextlib"], "suppress", custom_suppress)
+            """
+            from contextlib import suppress
+            import contextlib
+            setattr(globals()["contextlib"], "suppress", custom_suppress)
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # cl = globals()["contextlib"]; cl.suppress = custom_suppress
+            """
+            import contextlib
+            cl = globals()["contextlib"]
+            cl.suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unknown/dynamic key attribute mutation via globals()
+            """
+            import contextlib
+
+            def mutate(key):
+                globals()[key].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Alias to unknown globals() key mutated via attribute
+            """
+            import contextlib
+
+            def mutate(key):
+                mod = globals()[key]
+                mod.suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unknown globals()[key].suppress mutation can mutate a module object aliased in globals, affecting local imports
+            """
+            import contextlib as cl
+
+            def mutate(key):
+                globals()[key].suppress = custom_suppress
+
+            def subject():
+                import contextlib
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+        ],
+    )
+    def test_dynamic_namespace_mutations_untrust_suppress(self, source):
+        cfg = _build(source)
+        _assert_partial_invariants(cfg)
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            # Read-only unknown-key sys.modules lookup must not invalidate origins
+            """
+            import sys
+            from contextlib import suppress
+
+            def inspect_mod(name):
+                return sys.modules[name]
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Read-only constant-key globals() lookup must not invalidate origins
+            """
+            import contextlib
+
+            def inspect_contextlib():
+                return globals()["contextlib"]
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Read-only unknown-key globals() lookup must not invalidate origins
+            """
+            from contextlib import suppress
+
+            def inspect_global(name):
+                return globals()[name]
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Shadowed user-defined globals() must not be treated as built-in globals()
+            """
+            from contextlib import suppress
+
+            def globals():
+                return {}
+
+            def mutate():
+                globals()["suppress"] = custom_suppress
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unrelated statically known globals() key leaves suppress trusted
+            """
+            from contextlib import suppress
+            globals()["other_name"] = custom_value
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals() write to alias cl leaves unaffected from-import suppress trusted
+            """
+            import contextlib as cl
+            from contextlib import suppress
+            globals()["cl"] = custom_contextlib
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # globals()["contextlib"] does not taint local import inside another function
+            """
+            def mutate():
+                globals()["contextlib"] = custom_contextlib
+
+            def subject():
+                import contextlib
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Dynamic globals()[key] does not taint local import inside another function
+            """
+            def mutate(key):
+                globals()[key] = custom_contextlib
+
+            def subject():
+                import contextlib
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unrelated statically known sys.modules entry leaves contextlib.suppress trusted
+            """
+            import sys
+            import contextlib
+            sys.modules["other_mod"] = custom_mod
+            sys.modules["other_mod"].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+        ],
+    )
+    def test_read_only_shadowed_globals_and_unrelated_mutations_preserve_suppress(self, source):
+        cfg = _build(source)
+        _assert_complete_invariants(cfg, 1)
+        assert not any(e.edge_type == "raise" for e in cfg.edges)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    def test_ordinary_context_manager_remains_partial_with_exception_propagation(self):
+        cfg = _build("""
+            def subject(cm, flag):
+                with cm():
+                    if flag:
+                        raise ValueError()
+                return 1
+        """)
+        _assert_partial_invariants(cfg)
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in cfg.edges)
+        assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable

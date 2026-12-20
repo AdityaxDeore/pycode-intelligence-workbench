@@ -570,6 +570,8 @@ class FunctionIndex:
         # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
         # The origin and everything under it is no longer trusted.
         self.reassigned_origins: Set[str] = set()
+        self._has_dynamic_globals_mutation: bool = False
+        self._has_dynamic_sys_modules_mutation: bool = False
         # Lexical scope-level origin tables for scope-aware resolve_origin().
         self._module_node: Optional[ast.Module] = None
         self._scope_origins: Dict[ast.AST, Dict[str, List[Tuple[str, int, int, bool]]]] = {}
@@ -591,6 +593,8 @@ class FunctionIndex:
         self.eager_annotations = annotations_evaluated_eagerly(tree)
         self.name_origins = self._collect_name_origins(tree)
         self._collect_scope_origins(tree)
+        self._has_dynamic_globals_mutation = False
+        self._has_dynamic_sys_modules_mutation = False
         self.reassigned_origins = self._collect_reassigned_origins(tree)
         self._has_module_wildcard_import = self._has_wildcard_import_in_scope(tree.body)
 
@@ -811,15 +815,26 @@ class FunctionIndex:
                 self.wildcard_uncertain_globals[name] = exposed[0]
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
-        """Origins rebound by the source through a module attribute.
+        """Origins rebound by the source through a module attribute or namespace dict.
 
         Covers ``mod.attr = ...`` (also augmented, annotated, tuple and
-        ``for`` targets), ``del mod.attr`` and ``setattr(mod, "attr", ...)``,
-        including simple module-alias variables (e.g. ``cl = contextlib``).
+        ``for`` targets), ``del mod.attr``, ``setattr(mod, "attr", ...)``,
+        ``globals()[key] = ...``, ``sys.modules[key] = ...``, and mutating
+        dict methods on ``globals()`` / ``sys.modules``, including simple
+        module and namespace-dict aliases (e.g. ``cl = contextlib``,
+        ``g = globals()``, ``mods = sys.modules``).
         A ``setattr``/``delattr`` with a non-constant name marks the whole
         object as rebound.
         """
         reassigned: Set[str] = set()
+        _GLOBALS_DICT = "<globals>"
+
+        def taint_global_name(name: str) -> None:
+            if self._module_node is not None:
+                module_origins = self._scope_origins.get(self._module_node)
+                if module_origins is not None:
+                    module_origins.setdefault(name, []).append((_SOURCE_BINDING, 0, 0, False))
+            self.name_origins.setdefault(name, set()).add(_SOURCE_BINDING)
 
         def resolve_candidates(expr: ast.AST, current_scope: ast.AST) -> Set[str]:
             if current_scope not in self._scope_origins:
@@ -855,14 +870,40 @@ class FunctionIndex:
                                     found.update(walk_expr(rhs, rhs_scope))
                             return found
                         cur = self._scope_parents.get(cur)
-                    return {f"builtins.{name}"} if name in _BUILTIN_ORIGINS else set()
-                if isinstance(node, ast.Attribute) and isinstance(node.value, (ast.Name, ast.Attribute)):
+                    if name in _BUILTIN_ORIGINS:
+                        return {f"builtins.{name}"}
+                    if name == "globals":
+                        return {"builtins.globals"}
+                    return set()
+                if isinstance(node, ast.Attribute):
                     bases = walk_expr(node.value, scope)
                     return {
                         f"{base}.{node.attr}"
                         for base in bases
-                        if base and not base.startswith("builtins.")
+                        if base and not base.startswith("builtins.") and base != _GLOBALS_DICT
                     }
+                if isinstance(node, ast.Call):
+                    if not node.args and not node.keywords and "builtins.globals" in walk_expr(node.func, scope):
+                        return {_GLOBALS_DICT}
+                    return set()
+                if isinstance(node, ast.Subscript):
+                    bases = walk_expr(node.value, scope)
+                    found: Set[str] = set()
+                    if "sys.modules" in bases:
+                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                            found.add(node.slice.value)
+                        else:
+                            self._has_dynamic_sys_modules_mutation = True
+                    if _GLOBALS_DICT in bases:
+                        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                            if self._module_node is not None:
+                                found.update(walk_expr(ast.Name(id=node.slice.value), self._module_node))
+                        else:
+                            # Attribute/object mutations through an unknown globals() key can
+                            # mutate a shared module object in-place, affecting local imports
+                            # as well as module-level bindings.
+                            self._has_dynamic_sys_modules_mutation = True
+                    return found
                 return set()
 
             results.update(walk_expr(expr, current_scope))
@@ -871,6 +912,18 @@ class FunctionIndex:
         def walk_scope(node: ast.AST, current_scope: ast.AST) -> None:
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
                 reassigned.update(resolve_candidates(node, current_scope))
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                bases = resolve_candidates(node.value, current_scope)
+                if _GLOBALS_DICT in bases:
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                        taint_global_name(node.slice.value)
+                    else:
+                        self._has_dynamic_globals_mutation = True
+                if "sys.modules" in bases:
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                        reassigned.add(node.slice.value)
+                    else:
+                        self._has_dynamic_sys_modules_mutation = True
             elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id in ("setattr", "delattr") and node.args):
                 owners = resolve_candidates(node.args[0], current_scope)
@@ -880,6 +933,30 @@ class FunctionIndex:
                         reassigned.add(f"{owner}.{name.value}")
                     else:
                         reassigned.add(owner)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("update", "setdefault", "pop", "popitem", "clear")
+            ):
+                bases = resolve_candidates(node.func.value, current_scope)
+                first_arg = node.args[0] if node.args else None
+                const_key = (
+                    first_arg.value
+                    if node.func.attr in ("setdefault", "pop")
+                    and isinstance(first_arg, ast.Constant)
+                    and isinstance(first_arg.value, str)
+                    else None
+                )
+                if _GLOBALS_DICT in bases:
+                    if const_key is not None:
+                        taint_global_name(const_key)
+                    else:
+                        self._has_dynamic_globals_mutation = True
+                if "sys.modules" in bases:
+                    if const_key is not None:
+                        reassigned.add(const_key)
+                    else:
+                        self._has_dynamic_sys_modules_mutation = True
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node in self._scope_origins:
                 for field, value in ast.iter_fields(node):
@@ -924,7 +1001,7 @@ class FunctionIndex:
 
             def record_alias_bindings(target: ast.AST, value: ast.AST) -> None:
                 if isinstance(target, ast.Name):
-                    if isinstance(value, (ast.Name, ast.Attribute)):
+                    if isinstance(value, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)):
                         aliases.setdefault(target.id, []).append((value, scope_node))
                     return
                 if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
@@ -936,7 +1013,10 @@ class FunctionIndex:
                         for t_elt, v_elt in zip(target.elts, value.elts):
                             record_alias_bindings(t_elt, v_elt)
                         return
-                rhs_refs = [n for n in ast.walk(value) if isinstance(n, (ast.Name, ast.Attribute))]
+                rhs_refs = [
+                    n for n in ast.walk(value)
+                    if isinstance(n, (ast.Name, ast.Attribute, ast.Subscript, ast.Call))
+                ]
                 if rhs_refs:
                     for name in _iter_target_names(target):
                         aliases.setdefault(name, []).extend((ref, scope_node) for ref in rhs_refs)
@@ -1060,6 +1140,8 @@ class FunctionIndex:
                     continue
                 entries = self._scope_origins.get(cur, {}).get(name)
                 if entries:
+                    if cur is self._module_node and self._has_dynamic_globals_mutation:
+                        return None
                     distinct = {origin for origin, _, _, _ in entries}
                     if len(distinct) != 1 or _SOURCE_BINDING in distinct:
                         return None
@@ -1071,6 +1153,8 @@ class FunctionIndex:
                         return origin
                     return None
                 cur = self._scope_parents.get(cur)
+            if self._has_dynamic_globals_mutation:
+                return None
             return f"builtins.{name}" if name in _BUILTIN_ORIGINS else None
         if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
             base = self._resolve_raw_in_scope(expr.value, scope_node, ref_pos=ref_pos)
@@ -1079,6 +1163,8 @@ class FunctionIndex:
 
     def _resolve_raw(self, expr: ast.AST) -> Optional[str]:
         if isinstance(expr, ast.Name):
+            if self._has_dynamic_globals_mutation:
+                return None
             origins = self.name_origins.get(expr.id, set())
             if not origins:
                 return f"builtins.{expr.id}" if expr.id in _BUILTIN_ORIGINS else None
@@ -1111,7 +1197,7 @@ class FunctionIndex:
         unrelated scopes while module-level and ``global``/attribute
         rebindings still apply.
         """
-        if self._has_module_wildcard_import:
+        if self._has_module_wildcard_import or self._has_dynamic_sys_modules_mutation:
             return None
         if scope_node is not None and scope_node in self._scope_origins:
             origin = self._resolve_raw_in_scope(expr, scope_node)
