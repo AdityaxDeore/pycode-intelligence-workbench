@@ -123,8 +123,6 @@ class RecurrenceSolver:
 
     @staticmethod
     def _format_local_work(local_work: ComplexityClass) -> str:
-        if local_work.category == "constant":
-            return "Θ(1)"
         if local_work.tight_bound != "Unknown":
             return local_work.tight_bound
         if local_work.category in ("unknown", "unsupported"):
@@ -355,118 +353,42 @@ class RecurrenceSolver:
     @classmethod
     def _solve_divide_and_conquer(cls, rel: RecurrenceRelation, var: str):
         a = rel.branching_factor
-        c = rel.step_size or 2.0  # subproblem size divisor
-        c_int = int(c) if c.is_integer() else c
+        c = rel.step_size
+        divisor = int(c) if isinstance(c, float) and c.is_integer() else c
 
         local_work_str = cls._format_local_work(rel.local_work)
-        rel.recurrence_str = f"T({var}) = {a if a > 1 else ''}T({var} / {c_int}) + {local_work_str}"
+        rel.recurrence_str = f"T({var}) = {'' if a == 1 else a}T({var} / {divisor}) + {local_work_str}"
+        extracted = f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}."
 
-        # Stack depth for divide and conquer is log_c(n) -> O(log n)
-        rel.stack_depth_class = ComplexityClass.logarithmic()
-        rel.auxiliary_space_class = ComplexityClass.logarithmic()
-
-        # Master Theorem: compare p = log_c(a) with local work f(n) = n^d
-        p = math.log(a, c) if (a > 0 and c > 1) else 0.0
-
-        if a == 1 and rel.local_work.category == "constant":
-            # T(n) = T(n/2) + 1 -> O(log n) (Binary search)
-            rel.solved_complexity = ComplexityClass.logarithmic()
-            rel.traversal_complexity = rel.solved_complexity
-            rel.is_solved = True
-            rel.confidence = "HIGH"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Single subproblem with size halved each step ({var} / {c_int}).",
-                "Master Theorem Case 2 (p = 0, f(n) = Θ(1)): yields Θ(log n) time and Θ(log n) stack space.",
-            ]
-            rel.confidence_reasons = ["Subproblem size is halved at each recursion step with O(1) merge work."]
-            return
-
-        if a == 2 and rel.local_work.category == "constant":
-            # T(n) = 2T(n/2) + 1 -> O(n)
-            rel.solved_complexity = ComplexityClass.linear(var)
-            rel.traversal_complexity = rel.solved_complexity
-            rel.is_solved = True
-            rel.confidence = "HIGH"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Two subproblems of size {var}/2 with constant O(1) local work.",
-                "Master Theorem Case 1: p = log_2(2) = 1 > 0 => total time is dominated by leaves: Θ(n).",
-            ]
-            rel.confidence_reasons = ["Master Theorem Case 1: p = 1 dominates constant merge work."]
-            return
-
-        if a == 2 and rel.local_work.category == "linear":
-            # T(n) = 2T(n/2) + n -> O(n log n) (Merge Sort)
-            rel.solved_complexity = ComplexityClass.linearithmic(var)
-            rel.traversal_complexity = rel.solved_complexity
-            rel.auxiliary_space_class = ComplexityClass.linear(var)  # Merge buffer
-            rel.total_retained_space_class = rel.auxiliary_space_class
-            rel.is_solved = True
-            rel.confidence = "HIGH"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Two subproblems of size {var}/2 combined with linear Θ({var}) merge work.",
-                "Master Theorem Case 2: p = log_2(2) = 1 matches f(n) = Θ(n) => Θ(n log n) time.",
-            ]
-            rel.confidence_reasons = ["Master Theorem Case 2: p = 1 equals linear work per tree level."]
-            return
-
-        if a == 4 and rel.local_work.category == "constant":
-            # T(n) = 4T(n/2) + 1 -> O(n^2)
-            rel.solved_complexity = ComplexityClass.polynomial(2.0, var)
-            rel.traversal_complexity = rel.solved_complexity
-            rel.is_solved = True
-            rel.confidence = "HIGH"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Four subproblems of size {var}/2 with constant local work.",
-                "Master Theorem Case 1: p = log_2(4) = 2 => leaves dominate: Θ(n²).",
-            ]
-            rel.confidence_reasons = ["Master Theorem Case 1: p = 2 dominates constant work."]
-            return
-
-        if a == 4 and rel.local_work.category == "linear":
-            # T(n) = 4T(n/2) + n -> O(n^2)
-            rel.solved_complexity = ComplexityClass.polynomial(2.0, var)
-            rel.traversal_complexity = rel.solved_complexity
-            rel.is_solved = True
-            rel.confidence = "HIGH"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Four subproblems of size {var}/2 with linear local work.",
-                "Master Theorem Case 1: p = log_2(4) = 2 > d = 1 => leaves dominate: Θ(n²).",
-            ]
-            rel.confidence_reasons = ["Master Theorem Case 1: p = 2 dominates linear work."]
-            return
-
-        # The theorem describes T(n) = a T(n/c) + f(n) for at least one
-        # subproblem that is strictly smaller than its parent. A branching
-        # factor below one, a reduction factor that does not shrink the input,
-        # or a non-finite parameter is not such a recurrence, and the
-        # comparison below would otherwise fall through to case 3 and state a
-        # tight bound for it with HIGH confidence.
-        if not (a >= 1 and c > 1 and math.isfinite(a) and math.isfinite(c)):
+        if type(a) is not int or a < 1 or not (isinstance(c, (int, float)) and 1 < c < math.inf):
             reason = (
-                f"Recurrence parameters a={a}, c={c_int} do not describe a divide-and-conquer "
-                "recurrence with a strictly smaller subproblem, so the Master Theorem does not "
-                "apply."
+                f"The Master Theorem does not apply to a={a}, c={divisor}. "
+                "It requires a positive integer branching factor and a finite divisor greater than one."
             )
             unresolved = ComplexityClass.unknown(
-                f"unsupported divide-and-conquer parameters a={a}, c={c_int}"
+                f"unsupported divide-and-conquer parameters a={a}, c={divisor}"
             )
             rel.solved_complexity = rel.traversal_complexity = unresolved
+            rel.stack_depth_class = rel.active_frames_class = unresolved
+            rel.auxiliary_space_class = rel.total_retained_space_class = unresolved
             rel.is_solved = False
             rel.confidence = "LOW"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                reason,
-            ]
+            rel.derivation_steps = [extracted, reason]
             rel.confidence_reasons = [reason]
             return
 
-        # General Master Theorem evaluation.
-        #
+        stack = ComplexityClass.logarithmic()
+        rel.stack_depth_class = rel.active_frames_class = stack
+        rel.auxiliary_space_class = rel.total_retained_space_class = stack
+        if c == 2 and a == 2 and rel.local_work.category == "linear":
+            # The merge-sort model also includes a linear merge buffer.
+            rel.auxiliary_space_class = rel.total_retained_space_class = ComplexityClass.linear(var)
+
+        levels = f"log_{divisor}({var})"
+        stack_step = f"Each subproblem divides the input size by {divisor}, giving {levels} stack levels."
+        p = math.log(a, c)
+        exponent_step = f"Master Theorem exponent p = log_{divisor}({a}) ≈ {p}."
+
         # Every case of the theorem is stated for local work of the form
         # f(n) = n^d log^k n, and compares d with p = log_c(a). Local work the
         # analyzer models as exponential, factorial, a multi-variable sum or an
@@ -483,17 +405,12 @@ class RecurrenceSolver:
             rel.solved_complexity = rel.traversal_complexity = unknown
             rel.is_solved = False
             rel.confidence = "LOW"
-            rel.derivation_steps = [
-                f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-                f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}.",
-                reason,
-            ]
+            rel.derivation_steps = [extracted, stack_step, exponent_step, reason]
             rel.confidence_reasons = [reason]
             return
 
         d = rel.local_work.poly_degree
         k = rel.local_work.log_degree
-        work_str = f"{var}^{d:g}" + (f" log^{k:g} {var}" if k else "")
         case = cls._compare_master_exponent(a, c, d)
 
         if case == "greater":
@@ -501,20 +418,14 @@ class RecurrenceSolver:
             # and a log^k factor does not close a polynomial gap.
             solved = ComplexityClass.polynomial(p, var)
             case_step = (
-                f"Master Theorem Case 1: p = {p:.2f} > d = {d:g}, so the recursion tree's "
-                f"leaves dominate and T({var}) = {solved.tight_bound}."
+                f"Master Theorem Case 1: p > d = {d:g}, so the recursion tree's leaves dominate."
             )
         elif case == "equal":
-            # Case 2: every level of the tree costs the same and there are
-            # log_c(n) levels, so f(n) = Θ(n^p log^k n) yields
-            # Θ(n^p log^(k+1) n). k = 0 recovers the familiar Θ(n^p log n),
-            # and p = d = 1 recovers Θ(n log n) exactly as before.
+            # Summing n^p log^k n over the levels adds one logarithmic factor.
             solved = ComplexityClass.polynomial(d, var, log_degree=k + 1.0)
             case_step = (
-                f"Master Theorem Case 2: p = {p:.2f} equals d = {d:g} with f({var}) = "
-                f"Θ({work_str}), so each of the log_{c_int}({var}) levels contributes "
-                f"equally and the solution gains one logarithmic factor: "
-                f"T({var}) = {solved.tight_bound}."
+                f"Master Theorem Case 2: p equals d = {d:g}. Summing the work across "
+                f"{levels} levels adds one logarithmic factor."
             )
         else:
             # Case 3: the root work dominates, so T(n) = Θ(f(n)) and f's own
@@ -524,9 +435,8 @@ class RecurrenceSolver:
             # exactly p < d.
             solved = ComplexityClass.polynomial(d, var, log_degree=k)
             case_step = (
-                f"Master Theorem Case 3: p = {p:.2f} < d = {d:g}, so the root work dominates "
-                f"and T({var}) = Θ({work_str}). Regularity holds because f is polynomially "
-                f"bounded and a / {c_int}^d < 1 follows from p < d."
+                f"Master Theorem Case 3: p < d = {d:g}, so local work determines the time bound. "
+                f"Regularity holds for this growth rate because a / {divisor}^d < 1."
             )
 
         # Tightness depends on the case, not only on f.
@@ -550,23 +460,24 @@ class RecurrenceSolver:
                 is_tight=False,
             )
             case_step += (
-                f" The local work is known only as an upper bound, so this is reported as "
-                f"{solved.big_o} without claiming tightness."
+                " The local work is known only as an upper bound."
             )
+        bound = solved.tight_bound if solved.is_tight else solved.big_o
+        result_step = f"T({var}) = {bound}." if solved.is_tight else f"T({var}) is {bound}."
 
         rel.solved_complexity = solved
         rel.traversal_complexity = rel.solved_complexity
         rel.is_solved = True
         rel.confidence = "HIGH"
         rel.derivation_steps = [
-            f"Extracted divide-and-conquer recurrence: {rel.recurrence_str}.",
-            f"Master Theorem exponent log_{c_int}({a}) = {p:.2f}; local work f({var}) = "
-            f"Θ({work_str}).",
+            extracted,
+            stack_step,
+            exponent_step,
             case_step,
+            result_step,
         ]
         rel.confidence_reasons = [
-            f"Master Theorem applied with p = {p:.2f} and polynomially bounded local work "
-            f"Θ({work_str})."
+            f"Master Theorem applied with divisor {divisor} and local work {local_work_str}."
         ]
 
     @staticmethod
@@ -587,10 +498,15 @@ class RecurrenceSolver:
         if c <= 1 or a <= 0:
             return "less"
         if float(d).is_integer() and 0 <= d <= _MAX_EXACT_DEGREE:
-            threshold = c ** int(d)
-            if threshold == a:
+            # Compare exact integer powers of the divisor's ratio to avoid
+            # floating-point overflow or rounding at the case boundary.
+            numerator, denominator = c.as_integer_ratio()
+            degree = int(d)
+            scaled_branching = a * denominator**degree
+            threshold = numerator**degree
+            if threshold == scaled_branching:
                 return "equal"
-            return "greater" if a > threshold else "less"
+            return "greater" if scaled_branching > threshold else "less"
         p = math.log(a, c)
         if abs(p - d) < 1e-9:
             return "equal"

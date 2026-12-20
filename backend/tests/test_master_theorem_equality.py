@@ -18,6 +18,7 @@ No test here executes, imports or instantiates the analysed source.
 """
 
 import ast
+import math
 import textwrap
 
 import pytest
@@ -339,8 +340,104 @@ def test_valid_recurrence_parameters_are_still_solved(a, c):
     assert _solve(a, c, _poly_log(2.0)).is_solved is True
 
 
+@pytest.mark.parametrize(
+    "a, c, work, exponent, log_degree, case, expected",
+    [
+        (2, 3, ComplexityClass.constant(), 0.6309297535714574, 0, 1, f"n^{math.log(2, 3)}"),
+        (4, 3, ComplexityClass.constant(), 1.2618595071429148, 0, 1, f"n^{math.log(4, 3)}"),
+        (2, 3, ComplexityClass.linear(), 1, 0, 3, "n"),
+        (4, 3, ComplexityClass.linear(), 1.2618595071429148, 0, 1, f"n^{math.log(4, 3)}"),
+        (1, 3, ComplexityClass.constant(), 0, 1, 2, "log n"),
+        (1, 2.5, ComplexityClass.logarithmic(), 0, 2, 2, "log^2 n"),
+    ],
+)
+def test_non_two_divisors_use_the_general_master_theorem(
+    a, c, work, exponent, log_degree, case, expected
+):
+    rel = _solve(a, c, work)
+    result = rel.to_dict()
+    derivation = " ".join(result["derivation_steps"])
+    branches = "" if a == 1 else str(a)
+    assert result["recurrence_expression"] == f"T(n) = {branches}T(n / {c}) + {work.tight_bound}"
+    assert result["solved_time"] == f"O({expected})"
+    assert result["tight_bound"] == f"Θ({expected})"
+    assert rel.solved_complexity.poly_degree == pytest.approx(exponent)
+    assert rel.solved_complexity.log_degree == log_degree
+    assert result["is_solved"] is True
+    assert result["confidence"] == "HIGH"
+    assert result["stack_depth"] == result["auxiliary_space"] == "O(log n)"
+    assert result["active_frames"] == result["total_retained_space"] == "O(log n)"
+    assert f"Case {case}" in derivation
+    assert f"log_{c}({a})" in derivation
+    assert f"log_{c}(n)" in derivation
+    assert "halved" not in derivation
+
+
+@pytest.mark.parametrize(
+    "a, c, work",
+    [
+        (2, 1.0, ComplexityClass.constant()),
+        (2, 0.0, ComplexityClass.constant()),
+        (2, -3.0, ComplexityClass.constant()),
+        (2, 0.5, ComplexityClass.linear()),
+        (4, float("nan"), ComplexityClass.constant()),
+        (4, float("inf"), ComplexityClass.linear()),
+        (1, 1.0, ComplexityClass.constant()),
+        (1, -0.0, ComplexityClass.constant()),
+        (1, float("-inf"), ComplexityClass.constant()),
+        (-2, 2.0, ComplexityClass.constant()),
+        (float("nan"), 2.0, ComplexityClass.constant()),
+        (float("inf"), 2.0, ComplexityClass.constant()),
+    ],
+)
+def test_invalid_parameters_cannot_claim_a_solved_bound_or_logarithmic_stack(a, c, work):
+    rel = RecurrenceSolver.solve(
+        RecurrenceRelation("recurse", a, 1, "divide_and_conquer", c, work)
+    )
+    result = rel.to_dict()
+    divisor = int(c) if c.is_integer() else c
+    assert result["is_solved"] is False
+    assert result["confidence"] == "LOW"
+    assert result["tight_bound"] == "Unknown"
+    assert rel.solved_complexity.category == rel.traversal_complexity.category == "unknown"
+    for field in ("stack_depth", "auxiliary_space", "active_frames", "total_retained_space"):
+        assert result[field].startswith("Unknown")
+    assert f"/ {divisor})" in result["recurrence_expression"]
+    assert f"a={a}, c={divisor}" in " ".join(result["confidence_reasons"])
+    assert "Case " not in " ".join(result["derivation_steps"])
+
+
+def test_large_finite_divisor_does_not_overflow_the_master_comparison():
+    rel = _solve(2, 1e200, _poly_log(2.0))
+    assert rel.is_solved is True
+    assert rel.solved_complexity.tight_bound == "Θ(n²)"
+    assert "Case 3" in " ".join(rel.derivation_steps)
+
+
+@pytest.mark.parametrize(
+    "a, c, degree, expected",
+    [
+        (1, 2, 0.0, "O(log n)"),
+        (2, 2, 1.0, "O(n log n)"),
+        (2, 3, 1.0, "O(n)"),
+    ],
+)
+def test_specialized_shapes_preserve_upper_bound_local_work(a, c, degree, expected):
+    work = ComplexityClass(
+        "constant" if degree == 0 else "linear", poly_degree=degree, is_tight=False
+    )
+    rel = _solve(a, c, work)
+    assert rel.is_solved is True
+    assert rel.confidence == "HIGH"
+    assert rel.solved_complexity.big_o == expected
+    assert rel.solved_complexity.tight_bound == "Unknown"
+    assert f"T(n) is {expected}" in " ".join(rel.derivation_steps)
+    assert rel.recurrence_str.endswith(f"+ {work.big_o}")
+    assert rel.auxiliary_space_class.big_o == ("O(n)" if (a, c) == (2, 2) else "O(log n)")
+
+
 # ------------------------------------------------------------------------------
-# Specialised branches above the general one keep their published bounds
+# Common divisor-two recurrences retain their published bounds
 # ------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("a, c, work, expected", [
@@ -351,7 +448,12 @@ def test_valid_recurrence_parameters_are_still_solved(a, c):
     (4, 2, ComplexityClass.linear(), "Θ(n²)"),
 ])
 def test_specialised_recurrence_forms_are_unchanged(a, c, work, expected):
-    assert _solve(a, c, work).solved_complexity.tight_bound == expected
+    rel = _solve(a, c, work)
+    assert rel.solved_complexity.tight_bound == expected
+    assert rel.confidence == "HIGH"
+    assert rel.stack_depth_class.big_o == rel.active_frames_class.big_o == "O(log n)"
+    auxiliary = "O(n)" if a == 2 and work.category == "linear" else "O(log n)"
+    assert rel.auxiliary_space_class.big_o == rel.total_retained_space_class.big_o == auxiliary
 
 
 # ------------------------------------------------------------------------------
