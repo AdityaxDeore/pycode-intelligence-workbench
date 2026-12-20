@@ -1,10 +1,13 @@
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.provenance import collect_analysis_provenance
+from app.core.config import settings
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import (
     AnalyzeRequest,
     AnalyzeResponse,
@@ -22,17 +25,55 @@ class AnalysisService:
         self.parser = SafeASTParser()
         self.analyzer = ComplexityAnalyzer()
 
+    def _attach_export_metadata(self, response: AnalyzeResponse) -> AnalyzeResponse:
+        response.field_presence = sorted(
+            response.model_fields_set
+            - {"persistence_warning", "generated_at", "field_presence"}
+        )
+        response.generated_at = datetime.now(timezone.utc).isoformat()
+        return response
+
     def analyze_code(
         self,
         request: AnalyzeRequest,
         db: Optional[Session] = None,
         user_id: Optional[str] = None,
     ) -> AnalyzeResponse:
+        effective_target_version = (
+            request.target_python_version
+            if request.target_python_version is not None
+            else settings.DEFAULT_TARGET_PYTHON_VERSION
+        )
+        if effective_target_version is not None:
+            try:
+                parsed_target = validate_target_python_version(effective_target_version)
+                effective_target_version = (
+                    format_target_python_version(parsed_target)
+                    if parsed_target is not None
+                    else None
+                )
+            except ValueError as e:
+                return self._attach_export_metadata(AnalyzeResponse(
+                    success=False,
+                    time_complexity="N/A",
+                    space_complexity="N/A",
+                    confidence="LOW",
+                    complexity_reasoning=f"Unsupported target Python syntax version: {e}",
+                    statistics=CodeStatistics(),
+                    detected_patterns=["Unsupported Target Python Version"],
+                    optimization_suggestions=[],
+                    structure=CodeStructureData(),
+                    graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
+                ))
+
         # 1. Parse AST
-        tree, syntax_error = self.parser.parse_code(request.code)
+        tree, syntax_error = self.parser.parse_code(
+            request.code,
+            target_python_version=effective_target_version,
+        )
 
         if syntax_error is not None:
-            return AnalyzeResponse(
+            return self._attach_export_metadata(AnalyzeResponse(
                 success=False,
                 time_complexity="N/A",
                 space_complexity="N/A",
@@ -44,12 +85,18 @@ class AnalysisService:
                 structure=CodeStructureData(),
                 graph=TheoreticalGraphData(active_complexity="O(1)", growth_points=[]),
                 error=syntax_error,
-            )
+            ))
 
         # 2. Perform static analysis
         response = self.analyzer.analyze(tree)
-        if response.provenance is None:
-            response.provenance = collect_analysis_provenance()
+        if response.provenance is None or effective_target_version is not None:
+            response.provenance = collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            )
+
+        # Capture analyzer-provided fields before service metadata is added.
+        self._attach_export_metadata(response)
+        generated_at = response.generated_at
 
         # 3. Optional persistence to Database
         if db is None:
@@ -88,6 +135,43 @@ class AnalysisService:
                 "project_metrics": response.project_metrics.model_dump() if response.project_metrics else None,
             }
 
+            # Persist the exact analysis/source pair used by this report.
+            # AnalyzeResponse is the explicit allowlist; server configuration
+            # and persistence warning text are not part of the exported snapshot.
+            response.submission_id = submission.id
+            response.persistence_status = "saved"
+
+            # Large/core fields already have dedicated database columns.
+            # Keep them out of the JSON envelope to avoid storing the same
+            # potentially large graph and evidence payload twice.
+            analysis_fields_in_columns = {
+                "time_complexity",
+                "space_complexity",
+                "confidence",
+                "complexity_reasoning",
+                "statistics",
+                "structure",
+                "graph",
+                "detected_patterns",
+                "optimization_suggestions",
+                "provenance",
+            }
+
+            analysis_snapshot = {
+                "schema_version": "1.0.0",
+                "generated_at": generated_at,
+                "source": {
+                    "included": request.include_source,
+                    **({"code": request.code} if request.include_source else {}),
+                },
+                "analysis": response.model_dump(
+                    mode="json",
+                    exclude=analysis_fields_in_columns | {"persistence_warning", "generated_at", "field_presence"},
+                ),
+                "analysis_fields_in_columns": sorted(analysis_fields_in_columns),
+                "field_presence": response.field_presence,
+            }
+
             result_record = AnalysisResult(
                 submission_id=submission.id,
                 time_complexity=response.time_complexity,
@@ -100,6 +184,7 @@ class AnalysisService:
                 detected_patterns=response.detected_patterns,
                 optimization_suggestions=response.optimization_suggestions,
                 comparison_snapshot=comparison_snapshot,
+                analysis_snapshot=analysis_snapshot,
                 provenance=response.provenance.model_dump(),
             )
             db.add(result_record)
