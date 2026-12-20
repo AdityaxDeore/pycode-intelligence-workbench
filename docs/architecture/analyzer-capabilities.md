@@ -393,6 +393,19 @@ contribute to the existing peak live-heap estimate.
 
 ---
 
+### 7.3 Built-in list sorting costs
+
+For a receiver proven to be a built-in list, `list.sort()` is modelled with
+Timsort's O(n log n) worst-case comparison bound, assuming O(1) primitive
+comparisons. A `key` callback is evaluated once per element, so its established
+cost is multiplied by O(n) and combined with the sorting cost. Unknown,
+ambiguous, or dynamically rebound callbacks remain unresolved rather than
+being assigned a guessed cost. The analyzer does not execute callbacks.
+
+Unlike `sorted()`, `list.sort()` sorts the existing list in place and returns
+`None`; it does not create a replacement sorted list. The time-cost model
+therefore does not imply that the operation allocates a second result list.
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
