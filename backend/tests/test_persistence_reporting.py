@@ -208,6 +208,12 @@ def test_api_analyze_success_persists_and_returns_in_history(client: TestClient)
     restored = snapshot["analysis"]
     assert isinstance(restored, dict)
 
+    # Structured cost evidence must survive API-to-snapshot persistence.
+    assert isinstance(data["cost_evidence"], list)
+    assert data["cost_evidence"] == restored["cost_evidence"]
+    assert data["cost_evidence_schema_version"] == restored["cost_evidence_schema_version"]
+    assert data["cost_evidence_truncated"] == restored["cost_evidence_truncated"]
+
     assert restored["time_complexity"] == detail["time_complexity"]
     assert restored["space_complexity"] == detail["space_complexity"]
     assert restored["confidence"] == detail["confidence"]
