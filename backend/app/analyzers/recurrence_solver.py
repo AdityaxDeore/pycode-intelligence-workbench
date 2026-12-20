@@ -35,6 +35,8 @@ class RecurrenceRelation:
         return_payload_class: Optional[ComplexityClass] = None,
         has_cross_role_alias: bool = False,
         loop_branching: LoopBranching = None,
+        memoization_status: str = "none",
+        memoization_evidence: Optional[List[str]] = None,
     ):
         self.func_name = func_name
         self.branching_factor = branching_factor
@@ -64,6 +66,8 @@ class RecurrenceRelation:
         self.argument_payload_class = argument_payload_class
         self.return_payload_class = return_payload_class
         self.has_cross_role_alias = has_cross_role_alias
+        self.memoization_status = memoization_status
+        self.memoization_evidence = list(memoization_evidence or [])
 
         # Output derivation artifacts
         self.is_solved: bool = False
@@ -90,6 +94,9 @@ class RecurrenceRelation:
             "reduction_type": self.reduction_type,
             "step_size": self.step_size,
             "recurrence_expression": self.recurrence_str,
+            "has_memoization": self.has_memoization,
+            "memoization_status": self.memoization_status,
+            "memoization_evidence": self.memoization_evidence,
             "is_solved": self.is_solved,
             "solved_time": self.solved_complexity.big_o,
             "tight_bound": self.solved_complexity.tight_bound,
