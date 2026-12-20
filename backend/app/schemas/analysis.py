@@ -13,6 +13,10 @@ class AnalyzeRequest(BaseModel):
     code: str = Field(..., min_length=1, description="Python source code to analyze")
     title: Optional[str] = Field(default="Untitled Snippet", max_length=255)
     project_id: Optional[str] = None
+    include_source: bool = Field(
+        default=False,
+        description="Whether to include source code in the persisted analysis snapshot",
+    )
     target_python_version: Optional[str] = Field(
         default=None,
         description=(
@@ -223,6 +227,8 @@ class AnalyzeResponse(BaseModel):
     scope_metrics: List[UnifiedScopeMetrics] = Field(default_factory=list)
     project_metrics: Optional[ProjectMetricsSummary] = None
     provenance: Optional[AnalysisProvenance] = None
+    generated_at: Optional[str] = None
+    field_presence: List[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_legacy_and_status_invariants(self) -> "AnalyzeResponse":
