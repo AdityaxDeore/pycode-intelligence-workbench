@@ -1019,6 +1019,40 @@ def test_list_sort_with_none_key_is_linearithmic():
     assert outer["analysis_status"] == "COMPLETE"
 
 
+def test_list_sort_with_builtin_len_key_is_linearithmic():
+    _, outer = _outer("""
+        def outer(rows: list):
+            rows.sort(key=len)
+            return rows
+    """)
+    assert outer["time_complexity"] == "O(n log n)"
+    assert outer["analysis_status"] == "COMPLETE"
+
+
+def test_list_sort_with_builtin_sum_key_is_partial_when_row_size_is_unknown():
+    _, outer = _outer("""
+        def outer(rows: list):
+            rows.sort(key=sum)
+            return rows
+    """)
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["time_complexity"] != "O(n log n)"
+
+
+def test_shadowed_list_annotation_does_not_prove_builtin_list_receiver():
+    _, outer = _outer("""
+        class list:
+            def sort(self):
+                pass
+
+        def outer(rows: list):
+            rows.sort()
+            return rows
+    """)
+    assert outer["analysis_status"] == "PARTIAL"
+    assert outer["time_complexity"] != "O(n log n)"
+
+
 def test_list_sort_with_constant_helper_key_is_linearithmic():
     _, fa = _analyses("""
         def first(row):

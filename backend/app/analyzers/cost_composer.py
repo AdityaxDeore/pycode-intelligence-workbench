@@ -284,7 +284,19 @@ def _is_builtin_list_local(scope: Optional[ast.AST], name: str, index=None) -> b
 
     annotation = _receiver_annotation(scope, name)
     if annotation is not None:
-        return LocalTypeInference.infer_annotation_type(annotation) == "list"
+        inferred_type = LocalTypeInference.infer_annotation_type(annotation)
+        if inferred_type != "list":
+            return False
+        # A spelling of ``list`` is evidence for the built-in type only
+        # when the binding resolver proves that exact origin.
+        annotation_target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+        if isinstance(annotation_target, ast.Name) and annotation_target.id == "list":
+            return (
+                index is not None
+                and not _name_is_rebound_in_enclosing_functions(scope, "list", index)
+                and index.resolve_origin(annotation_target) == "builtins.list"
+            )
+        return True
 
     if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
         params = scope.args
@@ -1797,12 +1809,27 @@ class CostComposer:
                 if (
                     not rebound
                     and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] == ComplexityClass.constant()
                     and not self.index.name_to_funcs.get(key_name)
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
                 ):
                     return (
                         ComplexityClass.linearithmic(),
                         True,
-                        f"Built-in list.sort() with built-in key '{key_name}': O(n log n)",
+                        f"Built-in list.sort() with constant-cost built-in key '{key_name}': O(n log n)",
+                    )
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] > ComplexityClass.constant()
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
+                ):
+                    return (
+                        ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown per-row input size"
+                        ),
+                        False,
+                        f"Built-in list.sort() key '{key_name}' is not constant-cost; callback input size is unknown",
                     )
                 return (
                     ComplexityClass.unknown(f"unresolved key function '{key_name}'"),
@@ -4000,8 +4027,22 @@ class CostComposer:
                     if found_cost:
                         total = ComplexityClass.dominant_of(ComplexityClass.linearithmic(), ComplexityClass.multiply(ComplexityClass.linear(), found_cost))
                         return total, True, f"sorted() with key function '{key_name}' ({total.big_o})"
-                    elif key_kw.id in BUILTIN_COST_MODEL:
-                        return ComplexityClass.linearithmic(), True, f"sorted() with built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] == ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.linearithmic(), True, f"sorted() with constant-cost built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] > ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown input size"
+                        ), False, f"sorted() key '{key_name}' is not constant-cost; callback input size is unknown"
                     else:
                         return ComplexityClass.unknown(f"unresolved key function '{key_name}'"), False, f"sorted() with unresolved key function '{key_name}'"
             return (
