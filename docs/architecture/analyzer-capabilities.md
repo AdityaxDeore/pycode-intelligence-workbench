@@ -420,11 +420,16 @@ therefore does not imply that the operation allocates a second result list.
 
    | Callee `func_type` | Body charged when the call site is | Otherwise |
    |---|---|---|
-   | `"generator"` | consumed: the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
+   | `"generator"` | consumed: a proven direct `yield from` delegate, the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
    | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
    | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
 
    A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
+
+
+5. **Generator delegation (`yield from`)**: Direct, unambiguous local generator calls compose the delegate's full iteration cost, not merely the cost of creating its iterator. Nested delegation composes transitively; callers that only create a generator still pay eager argument evaluation and object creation. Fixed built-in iterable literals and empty built-in constructors have constant advancement cost; a proven built-in `range` with one unchanged integer-size parameter and fixed endpoints/stride has a linear upper bound under that integer-input assumption. Operand evaluation is counted separately. Dynamic iterators, generator factories, shadowed or rebound targets, recursive delegation without an exhaustion bound, and unsupported argument forms remain unresolved; full consumers inherit unresolved delegation costs.
+
+   The CFG evaluates the operand once, summarizes repeated advancement through a suspend/resume back edge, distinguishes exhaustion (`StopIteration`) from candidate exceptions, and routes candidate exceptions through enclosing handlers and cleanup. Proven empty iterables exhaust without suspension. This is a static CFG summary, not a complete simulation of the iterator protocol: injected `send`, `throw`, `close`, exact delegate termination and returned values are not modeled. Nonempty/dynamic delegation therefore retains PARTIAL CFG status independently of its cost status. Source-level decision counts are not incremented for the synthetic delegation loop. No analyzed code is executed. Regression tests: `test_yield_from_delegation.py`.
 
 ---
 
