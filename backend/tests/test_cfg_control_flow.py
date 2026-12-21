@@ -2638,6 +2638,78 @@ def validate(flag):
         )
         assert not any(e.source == rb.block_id and e.target == cfg.exit_id for e in cfg.edges)
 
+    _NAMESPACE_PRELUDE = (
+        "import builtins\n\n"
+        "class FakeBuiltins:\n"
+        "    AssertionError = ValueError\n\n"
+        "class AppError(Exception):\n"
+        "    pass"
+    )
+
+    @pytest.mark.parametrize(
+        "mutation, handler",
+        [
+            # Replacing the `builtins` module binding.
+            ('globals()["builtins"] = FakeBuiltins', "builtins.AssertionError"),
+            ("globals().update(builtins=FakeBuiltins)", "builtins.AssertionError"),
+            ('del globals()["builtins"]', "builtins.AssertionError"),
+            ("import sys\nsys.modules[__name__].builtins = FakeBuiltins", "builtins.AssertionError"),
+            # Rebinding a bare exception name in the module namespace.
+            ('globals()["AssertionError"] = ValueError', "AssertionError"),
+            ("globals().update(AssertionError=ValueError)", "AssertionError"),
+            ('globals().setdefault("AssertionError", ValueError)', "AssertionError"),
+            ('vars()["AssertionError"] = ValueError', "AssertionError"),
+            ('locals()["AssertionError"] = ValueError', "AssertionError"),
+            ('ns = globals()\nns["AssertionError"] = ValueError', "AssertionError"),
+            ("globals()[name()] = ValueError", "AssertionError"),
+            ('def rebind():\n    globals()["AssertionError"] = ValueError', "AssertionError"),
+            ('exec("AssertionError = ValueError")', "AssertionError"),
+            # A user exception class rebound to a type that does catch the assert.
+            ('globals()["AppError"] = AssertionError', "AppError"),
+            # Other channels to the builtins module.
+            ("__builtins__.AssertionError = ValueError", "AssertionError"),
+            ("alias = builtins\nalias.AssertionError = ValueError", "builtins.AssertionError"),
+        ],
+    )
+    def test_assert_dynamic_namespace_rebinding_keeps_candidate_and_escape(self, mutation, handler):
+        """Dynamic namespace writes invalidate the handler's verified origin."""
+        cfg, rb, h = self._builtins_dict_assert_cfg(mutation, handler, self._NAMESPACE_PRELUDE)
+        assert any(
+            e.source == rb.block_id
+            and e.target == h.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (candidate)"
+            for e in cfg.edges
+        )
+        assert not any(
+            e.source == rb.block_id and e.label == "except_dispatch (matched)" for e in cfg.edges
+        )
+        assert any(
+            e.source == rb.block_id and e.target == cfg.exit_id and e.edge_type == "raise"
+            for e in cfg.edges
+        )
+
+    @pytest.mark.parametrize(
+        "mutation, handler",
+        [
+            ('saved = globals()["AssertionError"]', "AssertionError"),
+            ('present = "builtins" in globals()', "builtins.AssertionError"),
+            ('names = list(globals().keys())', "AssertionError"),
+            ("label = builtins.__name__", "builtins.AssertionError"),
+        ],
+    )
+    def test_assert_namespace_reads_stay_matched(self, mutation, handler):
+        """Read-only namespace access keeps the verified built-in match."""
+        cfg, rb, h = self._builtins_dict_assert_cfg(mutation, handler, self._NAMESPACE_PRELUDE)
+        assert any(
+            e.source == rb.block_id
+            and e.target == h.block_id
+            and e.edge_type == "except_dispatch"
+            and e.label == "except_dispatch (matched)"
+            for e in cfg.edges
+        )
+        assert not any(e.source == rb.block_id and e.target == cfg.exit_id for e in cfg.edges)
+
     def test_assert_wildcard_import_and_class_legb_scoping(self):
         wildcard_code = """
 from custom_errors import *
