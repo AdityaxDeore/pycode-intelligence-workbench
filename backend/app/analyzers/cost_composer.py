@@ -11,7 +11,8 @@ from app.analyzers.function_index import (
     iter_execution_nodes,
     iter_scope_nodes,
 )
-from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
+from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent, BUILTIN_CONTAINER_METHODS
+from app.analyzers.container_receivers import CONTAINER_METHODS
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
@@ -288,86 +289,6 @@ def _is_builtin_container_expr(
         func = node.func.id
         return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound_in_enclosing_functions(scope, func, index)
     return False
-
-
-def _is_builtin_list_expr(node: Optional[ast.AST], scope: Optional[ast.AST], index=None) -> bool:
-    """Return True only when an expression is proven to create a built-in list."""
-    if isinstance(node, (ast.List, ast.ListComp)):
-        return True
-    if isinstance(node, ast.BinOp):
-        if isinstance(node.op, ast.Mult):
-            return isinstance(node.left, (ast.List, ast.ListComp)) or isinstance(
-                node.right, (ast.List, ast.ListComp)
-            )
-        if isinstance(node.op, ast.Add):
-            return isinstance(node.left, (ast.List, ast.ListComp))
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-        return (
-            node.func.id in ("list", "sorted")
-            and not _name_is_rebound_in_enclosing_functions(scope, node.func.id, index)
-        )
-    return False
-
-
-def _is_builtin_list_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
-    """Prove that a local name is a built-in list, not merely a container."""
-    if scope is None or not name:
-        return False
-
-    annotation = _receiver_annotation(scope, name)
-    if annotation is not None:
-        inferred_type = LocalTypeInference.infer_annotation_type(annotation)
-        if inferred_type != "list":
-            return False
-        # Accept only annotation names whose binding origin proves a
-        # built-in list or the standard-library typing.List alias.
-        annotation_target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
-
-        if isinstance(annotation_target, ast.Name):
-            binding_name = annotation_target.id
-        elif (
-            isinstance(annotation_target, ast.Attribute)
-            and isinstance(annotation_target.value, ast.Name)
-        ):
-            binding_name = annotation_target.value.id
-        else:
-            return False
-
-        if index is None:
-            return False
-
-        if _name_is_rebound_in_enclosing_function_scopes(
-            scope, binding_name, index
-        ):
-            return False
-
-        return index.resolve_origin(annotation_target) in {
-            "builtins.list",
-            "typing.List",
-        }
-
-    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        params = scope.args
-        if any(
-            arg is not None and arg.arg == name
-            for arg in params.posonlyargs + params.args + params.kwonlyargs
-            + [params.vararg, params.kwarg]
-        ):
-            return False
-
-    if not _is_builtin_container_local(scope, name, index):
-        return False
-
-    assignments = [
-        node for node in ast.walk(scope)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == name
-    ]
-    return bool(assignments) and all(
-        _is_builtin_list_expr(node.value, scope, index) for node in assignments
-    )
 
 
 def _is_builtin_container_local(scope: Optional[ast.AST], name: str, index=None) -> bool:
@@ -791,6 +712,9 @@ class CostComposer:
             func_info.node,
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
+            container_calls={id(site.call_node): site.container_receiver.kind
+                             for site in self.call_graph.call_sites
+                             if site.caller_id == func_id and site.container_receiver is not None},
         )
         self.operation_reports[func_id] = op_report
 
@@ -1867,33 +1791,16 @@ class CostComposer:
         return None
 
     def _resolve_container_method_cost(
-        self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None
+        self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None, receiver_type: str = ""
     ) -> Tuple[ComplexityClass, bool, str]:
+        if method_name not in CONTAINER_METHODS.get(receiver_type, ()):
+            reason = f"No receiver evidence for {receiver_type or 'unknown'}.{method_name}()"
+            return ComplexityClass.unknown(reason), False, reason
         receiver_name = ""
         if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
             receiver_name = call_node.func.value.id
 
         if method_name == "sort":
-            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
-            proven_list = (
-                isinstance(receiver, (ast.List, ast.ListComp))
-                or (
-                    isinstance(receiver, ast.Name)
-                    and _is_builtin_list_local(scope_node, receiver.id, self.index)
-                )
-            )
-            if not proven_list:
-                target = (
-                    ast.unparse(receiver)
-                    if receiver is not None and hasattr(ast, "unparse")
-                    else "receiver"
-                )
-                return (
-                    ComplexityClass.unknown(f"sort() receiver '{target}' is not proven to be a built-in list"),
-                    False,
-                    f"sort() on '{target}' has no evidence establishing built-in list semantics",
-                )
-
             key_kw = next((kw.value for kw in call_node.keywords if kw.arg == "key"), None)
             if key_kw is None or (
                 isinstance(key_kw, ast.Constant) and key_kw.value is None
@@ -1974,24 +1881,16 @@ class CostComposer:
 
         if method_name == "clear":
             receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
-            annotation = _receiver_annotation(scope_node, receiver_name)
-            if annotation is not None and LocalTypeInference.infer_annotation_type(annotation) not in ("list", "dict", "set"):
-                declared = ast.unparse(annotation) if hasattr(ast, "unparse") else "custom type"
-                return (
-                    ComplexityClass.unknown(f"clear() on non-built-in type '{declared}'"),
-                    False,
-                    f"clear() on '{receiver_name}' declared as '{declared}', which is not an established built-in container",
-                )
             if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
-            if _is_builtin_container_local(scope_node, receiver_name, self.index):
-                return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
-            target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
-            return (
-                ComplexityClass.unknown(f"clear() on '{target}' whose type is not established as a built-in container"),
-                False,
-                f"clear() on '{target}': no annotation or binding establishes it as a built-in list, dict or set",
-            )
+            return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
+
+        if receiver_type in ("dict", "set") and method_name in ("pop", "popitem", "remove", "setdefault"):
+            return ComplexityClass.constant(), True, f"{receiver_type}.{method_name}() takes average O(1) time"
+        if receiver_type == "deque" and method_name in ("pop", "popleft", "append", "appendleft"):
+            return ComplexityClass.constant(), True, f"deque.{method_name}() operates at an end in O(1) time"
+        if receiver_type == "deque" and method_name == "insert":
+            return ComplexityClass.linear(), True, "deque.insert() requires O(n) time in the worst case"
 
         if method_name == "pop":
             if call_node.args:
@@ -2016,7 +1915,7 @@ class CostComposer:
                     return ComplexityClass.linear(), True, f"list.insert({idx}, ...) shifts elements in O(n) time on '{receiver_name}'"
             return ComplexityClass.linear(), True, f"list.insert() shifts subsequent elements requiring O(n) time on '{receiver_name}'"
 
-        if method_name in ("extend", "copy", "remove", "count", "index", "update"):
+        if method_name in ("extend", "extendleft", "copy", "remove", "count", "index", "update", "reverse"):
             return ComplexityClass.linear(), True, f"Container method '{method_name}' traverses elements in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
         if method_name in ("append", "add", "discard", "get", "keys", "values", "items"):
@@ -4464,6 +4363,14 @@ class CostComposer:
             )
         )
 
+        if site.unresolved_reason == "builtin:deque_constructor":
+            call = site.call_node
+            iterable = bool(call.args or any(k.arg != "maxlen" for k in call.keywords))
+            return include_arguments(
+                ComplexityClass.linear() if iterable else ComplexityClass.constant(),
+                "collections.deque() construction with established standard-library origin",
+            )
+
         # Resolve built-in functions without misclassifying super() calls.
         if not is_super_call and (
             site.callee_name in BUILTIN_OPERATIONS
@@ -4479,30 +4386,23 @@ class CostComposer:
             if string_cost is not None:
                 return include_arguments(string_cost.time, string_cost.explanation)
 
-        # Resolve standard container methods.
-        if (
-            not is_super_call
-            and site.call_node
-            and isinstance(site.call_node.func, ast.Attribute)
-        ):
-            method_name = site.call_node.func.attr
+        # Apply a container model only to the type/method pair established
+        # by the call graph. Unknown and incompatible receivers stay partial.
+        if (not is_super_call and site.call_node
+                and isinstance(site.call_node.func, ast.Attribute)
+                and site.callee_name in BUILTIN_CONTAINER_METHODS):
+            receiver = site.container_receiver
+            if receiver is None:
+                reason = f"{site.callee_name}() receiver has no established compatible built-in container or source-method target"
+                return ComplexityClass.unknown(reason), False, reason
             caller_info = self.index.functions.get(site.caller_id)
             cost, valid, description = self._resolve_container_method_cost(
-                site.call_node, method_name, caller_info.node if caller_info else None
+                site.call_node, site.callee_name, caller_info.node if caller_info else None,
+                receiver.kind,
             )
             if valid:
-                return include_arguments(cost, description)
-            if method_name == "clear":
-                return cost, False, description
-
-        if (
-            not is_super_call
-            and site.callee_name in BUILTIN_METHOD_COST_MODEL
-        ):
-            return include_arguments(
-                BUILTIN_METHOD_COST_MODEL[site.callee_name],
-                f"Standard container method '{site.callee_name}'",
-            )
+                return include_arguments(cost, f"{description}; receiver evidence: {receiver.basis}")
+            return cost, False, description
 
         return (
             ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"),

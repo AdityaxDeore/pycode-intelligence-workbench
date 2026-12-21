@@ -191,10 +191,10 @@ def _builtin_call_classification(
     method_name = getattr(call.func, "attr", None) if isinstance(call, ast.Call) else None
 
     if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute):
-        receiver = composer._resolve_length_receiver(site.caller_id, call.func.value)
-        if receiver.kind == "builtin":
-            target = f"{receiver.detail}.{method_name}"
-            receiver_evidence.append(f"Receiver {receiver.detail} from {receiver.basis}.")
+        receiver = site.container_receiver
+        if receiver is not None:
+            target = f"{receiver.kind}.{method_name}"
+            receiver_evidence.append(f"Receiver {receiver.kind} from {receiver.basis}.")
             if not receiver.assumed:
                 return "proven_builtin", target, receiver_evidence, assumptions
             assumptions.append(
