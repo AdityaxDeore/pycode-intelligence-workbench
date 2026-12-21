@@ -4,6 +4,7 @@ from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionTypes
+from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
 
 CFGBlockType = Literal[
     "entry",
@@ -286,6 +287,7 @@ class CFGBuilder:
         self.scope_names: Set[str] = set()
         self.exception_types = None
         self.exception_scope = None
+        self.delegation_resolver: Optional[DelegationResolver] = None
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -612,34 +614,19 @@ class CFGBuilder:
             # Only expressions evaluated by this statement are inspected; nested
             # statement bodies and nested generator scopes are handled separately.
             for yield_node in self._get_statement_yields(stmt):
-                is_delegated = isinstance(yield_node, ast.YieldFrom)
+                if isinstance(yield_node, ast.YieldFrom):
+                    curr = self._handle_delegation(yield_node, curr)
+                    continue
                 suspension = self._create_block(
-                    block_type="yield_suspension",
-                    label="yield from suspension" if is_delegated else "yield suspension",
+                    block_type="yield_suspension", label="yield suspension",
                     lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
                 )
                 continuation = self._create_block(
-                    block_type="basic_block",
-                    label="resume after yield from" if is_delegated else "resume after yield",
+                    block_type="basic_block", label="resume after yield",
                     lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
                 )
-                self._add_edge(
-                    curr.block_id,
-                    suspension.block_id,
-                    edge_type="yield_suspend",
-                    label="delegated suspension" if is_delegated else "generator suspended",
-                )
-                self._add_edge(
-                    suspension.block_id,
-                    continuation.block_id,
-                    edge_type="yield_resume",
-                    label="resume after delegated iteration" if is_delegated else "next generator advancement",
-                )
-                if is_delegated:
-                    self._add_limitation(
-                        "yield from delegation and injected-exception behavior are "
-                        "modeled conservatively; delegated iterator execution is not evaluated"
-                    )
+                self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
+                self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
                 curr = continuation
 
             # Check if this statement has an embedded branching expression requiring lowering
@@ -1263,6 +1250,48 @@ class CFGBuilder:
                     is_loop_transfer=(edge_type in ("break", "continue")),
                     target_try_depth=target_try_depth,
                 )
+
+    def _handle_delegation(self, node: ast.YieldFrom, curr: BasicBlock) -> BasicBlock:
+        """Summarize repeated delegate advancements, not a single yield."""
+        profile = (
+            self.delegation_resolver.resolve(self.scope_id, node.value)
+            if self.delegation_resolver is not None else UNKNOWN
+        )
+        header = self._create_block(
+            block_type="loop_header", label=f"yield from: {profile.description}", lineno=node.lineno,
+        )
+        continuation = self._create_block(
+            block_type="basic_block", label="delegate exhausted", lineno=node.lineno,
+        )
+        self._add_edge(curr.block_id, header.block_id, "fallthrough", "evaluate delegate once")
+        self._add_edge(header.block_id, continuation.block_id, "loop_exit", "delegate exhausted (StopIteration)")
+        if profile.empty:
+            return continuation
+        suspension = self._create_block(
+            block_type="yield_suspension", label="yield from suspension", lineno=node.lineno,
+        )
+        self._add_edge(header.block_id, suspension.block_id, "yield_suspend", "delegate yields item")
+        self._add_edge(suspension.block_id, header.block_id, "yield_resume", "advance same delegate")
+        # Exhaustion is distinct from a non-StopIteration failure. Candidate
+        # propagation uses the existing try/cleanup machinery; no delegate
+        # body or send/throw/close protocol is executed or simulated exactly.
+        self._add_limitation(
+            "yield from delegation summarizes normal iteration and candidate exception propagation; "
+            "injected send/throw/close and exact delegate termination are not modeled"
+        )
+        if profile.kind == "unknown":
+            self._add_limitation(f"yield from delegation unresolved: {profile.description}")
+        for depth in range(len(self.try_stack), 0, -1):
+            context = self.try_stack[depth - 1]
+            for handler, target in context.handlers:
+                self._route_abrupt_transfer(
+                    header, "except_dispatch", target,
+                    "delegate exception (candidate)", target_try_depth=depth,
+                )
+                if handler.type is None and not context.is_star:
+                    return continuation
+        self._route_abrupt_transfer(header, "raise", self.exit_id, "delegate exception (unhandled candidate)")
+        return continuation
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
@@ -2014,6 +2043,7 @@ class CFGBuilder:
         cfgs: Dict[str, ControlFlowGraph] = {}
         index = FunctionIndex.from_ast(tree)
         exception_types = ExceptionTypes(tree)
+        delegation_resolver = DelegationResolver(index)
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -2049,6 +2079,7 @@ class CFGBuilder:
             )
             f_builder.exception_types = exception_types
             f_builder.exception_scope = exception_types.scopes.get(f_node)
+            f_builder.delegation_resolver = delegation_resolver
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
         # 3. Class Bodies (statements directly inside class definition, excluding methods)
