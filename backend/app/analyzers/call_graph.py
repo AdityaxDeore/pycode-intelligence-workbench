@@ -10,6 +10,8 @@ from app.analyzers.function_index import (
     _immediately_invoked_lambdas,
 )
 
+from app.analyzers.generator_delegation import Delegation, DelegationResolver
+
 BUILTIN_CONTAINER_METHODS: Set[str] = {
     "append", "extend", "pop", "insert", "remove", "clear",
     "index", "count", "sort", "reverse", "copy",
@@ -41,6 +43,7 @@ class CallSite:
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
         generator_consumption: str = "deferred",
+        delegation: Optional[Delegation] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -58,6 +61,7 @@ class CallSite:
         self.is_awaited = is_awaited
         self.is_consumed_generator = is_consumed_generator
         self.generator_consumption = generator_consumption
+        self.delegation = delegation
         self.is_builtin = is_builtin
         self.is_in_async_loop = is_in_async_loop
 
@@ -109,6 +113,7 @@ class CallGraph:
 
     def __init__(self, function_index: FunctionIndex):
         self.index = function_index
+        self.delegation_resolver = DelegationResolver(function_index)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -332,10 +337,40 @@ class CallGraph:
                     return
                 self.generic_visit(node)
 
+            def visit_YieldFrom(self, node: ast.YieldFrom):
+                profile = self.outer.delegation_resolver.resolve(caller_id, node.value)
+                # Eager operand evaluation is still visited normally. For a
+                # proven generator, its existing call site carries the cost;
+                # otherwise one separate site represents delegated advancement.
+                first = len(self.outer.call_sites)
+                self.visit(node.value)
+                if profile.kind == "generator":
+                    return
+                operand = next((s for s in self.outer.call_sites[first:] if s.call_node is node.value), None)
+                known = profile.kind != "unknown"
+                site = CallSite(
+                    caller_id=caller_id, callee_id=None, callee_name="yield from",
+                    lineno=node.lineno, col_offset=node.col_offset,
+                    is_in_loop=bool(loop_stack), loop_depth=len(loop_stack),
+                    enclosing_loop_id=(f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None),
+                    arg_classifications=operand.arg_classifications if operand else [],
+                    is_resolved=False, is_builtin=known,
+                    unresolved_reason="builtin:yield_from" if known else "unresolved_yield_from",
+                    is_in_async_loop=any(isinstance(loop, ast.AsyncFor) for loop in loop_stack),
+                    delegation=profile,
+                )
+                self.outer.call_sites.append(site)
+                self.outer.index.functions[caller_id].call_sites.append(site)
+                if not known:
+                    self.outer.unresolved_calls.append(site)
+
             def _generator_consumption(self, node: ast.AST) -> str:
                 """Follow direct iterator arguments without assuming consumption by dynamic calls."""
                 current = node
                 for parent in reversed(parent_stack[:-1]):
+                    if isinstance(parent, ast.YieldFrom) and parent.value is current:
+                        profile = self.outer.delegation_resolver.resolve(caller_id, parent.value)
+                        return "full" if current is node and profile.kind == "generator" else "unknown"
                     if isinstance(parent, (ast.For, ast.AsyncFor)) and parent.iter is current:
                         return "full"
                     if isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -380,6 +415,15 @@ class CallGraph:
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 callee_name = self.outer._extract_callee_name(node.func)
+                delegation = None
+                if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.YieldFrom):
+                    profile = self.outer.delegation_resolver.resolve(caller_id, node)
+                    if profile.kind == "generator":
+                        delegation = profile
+                    elif callee_info is not None and callee_info.is_generator:
+                        # The ordinary name resolver alone is insufficient proof
+                        # that this call invokes a particular generator.
+                        callee_info, unresolved_reason = None, "unproven_yield_from_target"
 
                 # Check if this call is the iterator expression of the innermost loop
                 is_in_iter_header = False
@@ -468,6 +512,7 @@ class CallGraph:
                         is_awaited=is_awaited,
                         is_consumed_generator=consumption in ("one", "full"),
                         generator_consumption=consumption,
+                        delegation=delegation,
                         is_builtin=False,
                         is_in_async_loop=is_in_async_loop,
                     )
