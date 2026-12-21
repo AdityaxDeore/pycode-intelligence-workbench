@@ -1273,6 +1273,8 @@ class CostComposer:
             for site in self.call_graph.call_sites:
                 if site.caller_id == fid and site.callee_id in scc:
                     total_cycle_calls += 1
+                    if site.delegation is not None:
+                        has_unknown_transformation = True
                     if site.arg_classifications:
                         for ac in site.arg_classifications:
                             cat = ac.get("category")
@@ -1465,6 +1467,14 @@ class CostComposer:
                                     cost.limitations.append(reason)
                                     continue
                                 scaled_cost = scale_string_call(bound, c_cost)
+                            elif site.delegation is not None:
+                                if string_loop_bounds is None:
+                                    string_loop_bounds = self._string_loop_bounds(loops)
+                                bound = string_loop_bounds.get((site.enclosing_loop_id, loop_depth), multiplier)
+                                if is_independent and bound.category == "linear" and c_cost.category == "linear":
+                                    scaled_cost = ComplexityClass.multi_variable("n*m")
+                                else:
+                                    scaled_cost = ComplexityClass.multiply(bound, c_cost)
                             elif is_independent and c_cost.category == "linear":
                                 scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
@@ -4367,6 +4377,18 @@ class CostComposer:
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
         """Resolve call cost, including eagerly evaluated argument expressions."""
+        if site.delegation is not None:
+            profile = site.delegation
+            if profile.kind == "unknown":
+                reason = f"Unresolved yield from on line {site.lineno}: {profile.description}"
+                return ComplexityClass.unknown(reason), False, reason
+            if profile.kind in ("constant", "linear"):
+                bound = ComplexityClass.linear() if profile.kind == "linear" else ComplexityClass.constant()
+                return bound, True, f"Delegated iteration over {profile.description}: {bound.big_o}"
+            if site.callee_id == site.caller_id:
+                reason = "Recursive yield from delegation has no verified exhaustion bound"
+                return ComplexityClass.unknown(reason), False, reason
+
         arg_time, _, args_complete, args_reason = (
             self._evaluate_call_argument_profile(site.call_node, site.caller_id)
         )
@@ -4409,6 +4431,10 @@ class CostComposer:
 
             callee_cost = self.computed_costs.get(site.callee_id)
             if callee_cost:
+                if (callee_info and callee_info.is_generator and site.generator_consumption == "full"
+                        and (not callee_cost.cost_model_complete or callee_cost.time_complexity.category in ("unknown", "unsupported"))):
+                    reason = f"Full iteration cost of generator '{site.callee_name}' is unresolved"
+                    return ComplexityClass.unknown(reason), False, reason
                 resolved_cost = callee_cost.time_complexity
                 node = callee_info.node if callee_info else None
 
@@ -4454,7 +4480,9 @@ class CostComposer:
                         ):
                             resolved_cost = ComplexityClass.constant()
 
-                return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
+                description = (f"Full delegated iteration of generator '{site.callee_name}'"
+                               if site.delegation is not None else f"Resolved to user function '{site.callee_name}'")
+                return include_arguments(resolved_cost, description)
 
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
 

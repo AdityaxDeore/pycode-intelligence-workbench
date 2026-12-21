@@ -372,6 +372,7 @@ class _FakeCallSite:
         self.is_resolved = False
         self.is_builtin = False
         self.call_node = None
+        self.delegation = None
         self.is_in_async_loop = False
 
 
