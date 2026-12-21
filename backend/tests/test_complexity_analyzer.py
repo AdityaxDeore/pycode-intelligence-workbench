@@ -827,3 +827,28 @@ def test_preparse_nesting_ignores_fstring_format_spec_brackets(parser):
     assert tree is None
     assert err is not None
     assert "bracket nesting depth" in err.message.lower()
+
+@pytest.mark.parametrize(
+    ("complexity", "expected"),
+    [
+        ("O(1)", "O(1)"),
+        ("O(log n)", "O(log n)"),
+        ("O(n)", "O(n)"),
+        ("O(n log n)", "O(n log n)"),
+        ("O(n^2)", "O(nÂ²)"),
+        ("O(n^3)", "O(nÂ³)"),
+        ("O(2^n)", "O(2^n)"),
+        ("O(3^n)", "O(3^n)"),
+        ("O(n!)", "O(n!)"),
+        ("O(n^4)", "UNAVAILABLE"),
+        ("O(5^n)", "UNAVAILABLE"),
+        ("O(n*m)", "UNAVAILABLE"),
+        ("O(nÂ²*m)", "UNAVAILABLE"),
+        ("Unknown", "UNAVAILABLE"),
+        ("Unsupported / Cannot Determine", "UNAVAILABLE"),
+    ],
+)
+def test_graph_active_complexity_classification(analyzer, complexity, expected):
+    graph = analyzer._generate_graph_data(complexity)
+    assert graph.active_complexity == expected
+    assert len(graph.growth_points) == 7
