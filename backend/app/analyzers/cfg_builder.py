@@ -6,6 +6,10 @@ from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 from app.analyzers.exception_types import ExceptionTypes
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
 
+_ASSERTION_ANCESTORS = tuple(
+    base for base in AssertionError.__mro__ if issubclass(base, BaseException)
+)
+
 CFGBlockType = Literal[
     "entry",
     "basic_block",
@@ -571,6 +575,10 @@ class CFGBuilder:
     def build_from_body(self, body: List[ast.stmt]) -> ControlFlowGraph:
         """Builds the CFG for the provided sequence of statements."""
         self.scope_names = self._collect_scope_names(body)
+        if self.exception_types is None:
+            synthetic_mod = ast.Module(body=body, type_ignores=[])
+            self.exception_types = ExceptionTypes(synthetic_mod)
+            self.exception_scope = self.exception_types.scopes[synthetic_mod]
         if not body:
             # Empty scope: Entry -> Exit
             self._add_edge(self.entry_id, self.exit_id, edge_type="fallthrough")
@@ -1325,17 +1333,14 @@ class CFGBuilder:
             return None
         return any(candidate[0][0] in ancestors for candidate in candidates)
 
-    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
-        self._inspect_statement_expressions(stmt)
-        if self.try_stack and curr.statements:
-            # Keep candidate edges for earlier operations separate from
-            # the explicit raise's outgoing edges.
-            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
-            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
-            curr = raise_block
-        curr.add_statement(stmt)
-        curr.terminator_type = "raise"
-        ancestors = self._raised_type(stmt)
+    def _dispatch_exception(
+        self,
+        curr: BasicBlock,
+        ancestors,
+        *,
+        unhandled_label: str,
+    ) -> BasicBlock:
+        """Routes a raising block through active try/cleanup contexts."""
         uncertain = ancestors is None
         if uncertain:
             self._add_limitation("Explicit exception type or handler order could not be resolved statically")
@@ -1353,16 +1358,31 @@ class CFGBuilder:
                     uncertain = True
                     self._add_limitation("Explicit exception type or handler order could not be resolved statically")
                 self._route_abrupt_transfer(
-                    curr, "except_dispatch", target,
+                    curr,
+                    "except_dispatch",
+                    target,
                     "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
                     target_try_depth=depth,
                 )
                 if match is True:
                     return curr
 
-        label = "raise (unhandled)" if self.try_stack else "raise"
-        self._route_abrupt_transfer(curr, "raise", self.exit_id, label)
+        self._route_abrupt_transfer(curr, "raise", self.exit_id, unhandled_label)
         return curr
+
+    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
+        self._inspect_statement_expressions(stmt)
+        if self.try_stack and curr.statements:
+            # Keep candidate edges for earlier operations separate from
+            # the explicit raise's outgoing edges.
+            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
+            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
+            curr = raise_block
+        curr.add_statement(stmt)
+        curr.terminator_type = "raise"
+        ancestors = self._raised_type(stmt)
+        label = "raise (unhandled)" if self.try_stack else "raise"
+        return self._dispatch_exception(curr, ancestors, unhandled_label=label)
 
     def _may_raise_implicitly(self, statements) -> bool:
         # Explicit raises have their own dispatch. A nested try can still
@@ -1766,12 +1786,22 @@ class CFGBuilder:
         execution mode (-O), where assert statements are removed at compile time by the
         bytecode compiler, is outside the scope of this static analysis model.
         """
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
+            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            ast.copy_location(lowered, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         self._record_decision("assert", 1)
         next_block = self._create_block(block_type="basic_block", label="Assert Pass")
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
-        self._add_edge(raise_block.block_id, self.exit_id, edge_type="raise", label="raise AssertionError")
+        unhandled_label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
+        self._dispatch_exception(raise_block, _ASSERTION_ANCESTORS, unhandled_label=unhandled_label)
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1787,14 +1817,6 @@ class CFGBuilder:
                 false_target_id=next_block.block_id,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
-            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(
@@ -1871,6 +1893,7 @@ class CFGBuilder:
             self.cleanup_stack.append(cleanup_ctx)
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        # Handler/else suites are protected only by enclosing try blocks and this try's finally.
         self.try_stack.pop()
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
