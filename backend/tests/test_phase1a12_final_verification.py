@@ -233,7 +233,7 @@ class DataService:
             result.append(i)
         return result
 
-def query_all(n, service):
+def query_all(n, service: DataService):
     for i in range(n):
         x = service.items
 """
