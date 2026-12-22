@@ -475,7 +475,7 @@ def _operation_evidence(
         )
     else:
         assumptions.append(
-            "Membership cost is inferred from local container type evidence or a name heuristic."
+            "Membership cost is inferred from local container type or binding evidence (literals, constructors, assignments, aliases and parameter annotations)."
         )
     multiplier = _class_to_multiplier(
         _loop_context_for_line(cost, op.get("line"), depth)
