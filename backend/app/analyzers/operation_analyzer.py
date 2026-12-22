@@ -176,9 +176,25 @@ class LocalTypeInference:
         return "unknown"
 
     @staticmethod
-    def infer_annotation_type(ann: Optional[ast.AST]) -> str:
+    def infer_annotation_type(
+        ann: Optional[ast.AST], shadowed_names: Optional[Set[str]] = None
+    ) -> str:
+        """Built-in container/scalar type named by an annotation, else 'unknown'.
+
+        When ``shadowed_names`` is given, an annotation whose root name is
+        rebound in this scope or an enclosing one (for example a parameter or
+        local named ``list``) is not treated as the built-in type.
+        """
         if ann is None:
             return "unknown"
+        if shadowed_names:
+            root: Optional[ast.AST] = ann
+            while isinstance(root, ast.Subscript):
+                root = root.value
+            if isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name) and root.id in shadowed_names:
+                return "unknown"
         if isinstance(ann, ast.Name):
             if ann.id in ("str", "int", "float", "bool", "list", "dict", "set", "tuple"):
                 return ann.id
@@ -1406,9 +1422,19 @@ class OperationAnalyzer:
         module_tree: Optional[ast.Module] = None,
         shadowed_names: Optional[Set[str]] = None,
     ):
-        env: Dict[str, str] = {}
         if shadowed_names is None:
             shadowed_names = self.get_shadowed_names(statements, tree=tree, module_tree=module_tree)
+        env: Dict[str, str] = {}
+        # Seed parameters from their annotations so membership (and other
+        # type-dependent operations) can use declared container types.
+        if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = tree.args
+            for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                if arg.annotation is None:
+                    continue
+                ann_type = LocalTypeInference.infer_annotation_type(arg.annotation, shadowed_names)
+                if ann_type != "unknown":
+                    env[arg.arg] = ann_type
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
@@ -1506,17 +1532,12 @@ class OperationAnalyzer:
                         if isinstance(op, (ast.In, ast.NotIn)):
                             comparator = child.comparators[idx] if idx < len(child.comparators) else None
                             comp_type = LocalTypeInference.infer_expr_type(comparator, env_map)
+                            # Membership cost relies only on type/binding evidence
+                            # (literals, constructors, assignments, aliases and
+                            # parameter annotations). Identifier spelling is not
+                            # evidence of the container type.
                             is_list_or_unknown = comp_type not in ("set", "dict")
                             basis = f"Local type inference classified the container as '{comp_type}'."
-                            if isinstance(comparator, ast.Name):
-                                cname = comparator.id.lower()
-                                if "set" in cname or "dict" in cname or "map" in cname:
-                                    if is_list_or_unknown:
-                                        basis = (
-                                            f"No proven container type; the name '{comparator.id}' "
-                                            "heuristically suggests a set/dict for O(1) membership."
-                                        )
-                                    is_list_or_unknown = False
 
                             report.operations.append({
                                 "name": "membership",
