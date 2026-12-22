@@ -1636,12 +1636,20 @@ class OperationAnalyzer:
             really identifies one class in this source is verified there,
             where the function index is available.
             """
-            ann_type = LocalTypeInference.infer_annotation_type(annotation)
+            ann_type = LocalTypeInference.infer_annotation_type(annotation, shadowed_names)
             if ann_type in BUILTIN_SLICE_RECEIVER_TYPES and ann_type in shadowed_names:
                 return "unknown"
             if ann_type != "unknown":
                 return ann_type
-            return _declared_class_name(annotation) or "unknown"
+            declared = _declared_class_name(annotation)
+            # A rebound built-in name (``container: set`` with ``set``
+            # shadowed) is not custom-class evidence either: recording it
+            # as the class "set" would let membership price it as a set.
+            if declared in shadowed_names and declared in (
+                "str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes",
+            ):
+                return "unknown"
+            return declared or "unknown"
 
         def constructed_class_name(node: Optional[ast.AST]) -> Optional[str]:
             """Class name when ``node`` constructs it directly (``View(...)``).

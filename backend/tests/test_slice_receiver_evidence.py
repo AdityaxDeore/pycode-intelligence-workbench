@@ -662,3 +662,94 @@ def test_constructed_receiver_with_identity_new_still_resolves():
     assert scope["known_time_complexity"] == "O(n)"
     assert scope["analysis_status"] == "PARTIAL"
     assert [u["operation"] for u in scope["unresolved_costs"]] == ["View"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Imported external base: it may carry a __new__ returning
+        # another type, so View() is not proven to be a View and
+        # View.__getitem__ must not be charged.
+        """
+        from external_lib import ExternalBase
+
+        class View(ExternalBase):
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = View()[:]
+        """,
+        # Same through a local binding of the constructed value.
+        """
+        from external_lib import ExternalBase
+
+        class View(ExternalBase):
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            view = View()
+            for _ in range(n):
+                part = view[:]
+        """,
+        # Attribute base (module.Base) is equally unresolvable here.
+        """
+        import external_lib
+
+        class View(external_lib.ExternalBase):
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = View()[:]
+        """,
+        # The unresolved base hides behind a source-defined base.
+        """
+        from external_lib import ExternalBase
+
+        class Middle(ExternalBase):
+            pass
+
+        class View(Middle):
+            def __getitem__(self, key):
+                return 1
+
+        def process(n):
+            for _ in range(n):
+                part = View()[:]
+        """,
+    ],
+)
+def test_constructed_receiver_with_unresolved_external_base_stays_unresolved(source):
+    scope = _scope(_analyze(source))
+    entries = _slice_costs(scope)
+    assert len(entries) == 1, scope["unresolved_costs"]
+    assert "__new__" in entries[0]["reason"]
+    assert scope["time_complexity"].startswith("Unknown")
+    assert scope["known_time_complexity"] == "O(n)"
+    assert scope["analysis_status"] == "PARTIAL"
+
+
+def test_constructed_receiver_with_builtin_base_still_resolves():
+    # A built-in base (list) has an identity-preserving allocator for
+    # subclasses, so construction stays established and the custom
+    # __getitem__ cost is charged.
+    scope = _scope(
+        _analyze(
+            """
+            class View(list):
+                def __getitem__(self, key):
+                    return 1
+
+            def process(n):
+                view = View()
+                for _ in range(n):
+                    part = view[:]
+            """
+        )
+    )
+    assert _slice_costs(scope) == []
+    assert scope["known_time_complexity"] == "O(n)"

@@ -103,6 +103,16 @@ SIZED_BUILTIN_TYPES: Set[str] = {
     "list", "tuple", "dict", "set", "frozenset", "str", "bytes", "bytearray",
 }
 
+# Built-in base classes whose ``__new__`` provably returns an instance of
+# the subclass being constructed, so inheriting from one does not by
+# itself leave the allocator unestablished. Any other base that cannot be
+# resolved to a class in the analysed source (an imported/external base,
+# ``module.Base``, a subscripted generic) may carry a ``__new__`` this
+# analysis cannot see, so construction through it is unknown.
+_IDENTITY_ALLOCATOR_BUILTIN_BASES: Set[str] = SIZED_BUILTIN_TYPES | {
+    "object", "int", "float", "complex",
+}
+
 # How many ``a = b`` aliases and base-class links the receiver resolution
 # follows before reporting the receiver as unproven. Bounds the work spent per
 # ``len()`` call site and guarantees termination on cyclic source.
@@ -3214,7 +3224,9 @@ class CostComposer:
         ``__new__`` can make an arbitrary object. Only the identity-preserving
         shape is accepted: every ``return`` hands back ``super().__new__(cls)``
         or ``object.__new__(cls)``. ``__new__`` inherited from a source base
-        class counts as well. Returns ``None`` when the constructor provably
+        class counts as well, and a base that cannot be resolved to a
+        source class (or an identity-allocating built-in) leaves the
+        allocator unknown rather than established. Returns ``None`` when the constructor provably
         produces an instance of the class.
         """
         if depth >= _MAX_RECEIVER_DEPTH:
@@ -3251,10 +3263,31 @@ class CostComposer:
 
         for base in class_def.bases:
             if not isinstance(base, ast.Name):
-                continue
+                # ``module.Base`` / ``Generic[T]`` / any computed base: its
+                # allocator is not in this source, so an inherited
+                # ``__new__`` could return an object of another type.
+                return (
+                    f"class '{class_def.name}' inherits from a base that does not "
+                    "resolve to a class in this source, so an inherited __new__ "
+                    "may decide what instantiating the class returns and the "
+                    "object's type is not established"
+                )
             base_class, _ = self._unique_source_class(base.id, class_def)
             if base_class is None:
-                continue
+                if (
+                    base.id in _IDENTITY_ALLOCATOR_BUILTIN_BASES
+                    and base.id not in self.index.name_origins
+                ):
+                    continue
+                # Unresolved non-builtin base (e.g. imported): it may define
+                # or inherit a ``__new__`` that returns another type, so
+                # skipping it would silently establish construction.
+                return (
+                    f"class '{class_def.name}' inherits from '{base.id}', which "
+                    "does not resolve to a class in this source, so an inherited "
+                    "__new__ may decide what instantiating the class returns "
+                    "and the object's type is not established"
+                )
             inherited = self._unestablished_allocator(base_class, depth + 1, visited)
             if inherited is not None:
                 return inherited
@@ -3789,6 +3822,19 @@ class CostComposer:
                 f"'{receiver_class}', but a subclass in this source binds its "
                 "own __getitem__, so the dispatch target is ambiguous"
             )
+        if entry.get("receiver_exact"):
+            # A direct constructor call is exact evidence only when
+            # instantiating the class provably produces an instance of
+            # it: a custom __new__ (own or inherited, including on a
+            # list/str subclass) can return an object of another type,
+            # whose __getitem__ is not the resolved method.
+            allocator = self._unestablished_allocator(class_def)
+            if allocator is not None:
+                return None, (
+                    f"slice on line {lineno} has a constructed receiver, but "
+                    f"{allocator}, so its __getitem__ cost is unresolved "
+                    "instead of the built-in O(k) slice model"
+                )
         method, method_basis, _ = self._resolve_getitem_method(class_def)
         if method is None:
             return None, (
