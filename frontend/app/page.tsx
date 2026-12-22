@@ -17,7 +17,7 @@ import { ReportModal } from "@/components/ReportModal";
 import { StaleResultNotice, isAnalysisStale } from "@/components/StaleResultNotice";
 import { Navbar } from "@/components/Navbar";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
-import { analyzeCode, checkBackendHealth, getHistoryDetail } from "@/lib/api";
+import { analyzeCode, checkBackendHealth, getHistoryDetail, getProjects, createProject, Project } from "@/lib/api";
 import { AnalyzeResponse } from "@/types/analysis";
 import {
   AlertTriangle,
@@ -31,6 +31,10 @@ import {
 export default function Home() {
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
   const [includeSource, setIncludeSource] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [newProjectName, setNewProjectName] = useState("");
+  const [isCreatingProject, setIsCreatingProject] = useState(false);
   const [activeTab, setActiveTab] = useState<"chart" | "structure" | "call_graph">("chart");
   const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -85,13 +89,42 @@ export default function Home() {
     return () => clearInterval(interval);
   }, []);
 
+  useEffect(() => {
+    const loadProjects = async () => {
+      try {
+        setProjects(await getProjects());
+      } catch {
+        // Preserve standalone analysis if project loading fails.
+      }
+    };
+    void loadProjects();
+  }, []);
+
+  const handleCreateProject = async () => {
+    const name = newProjectName.trim();
+    if (!name || isCreatingProject) return;
+
+    setIsCreatingProject(true);
+    setErrorMessage(null);
+    try {
+      const project = await createProject(name);
+      setProjects((current) => [...current, project]);
+      setSelectedProjectId(project.id);
+      setNewProjectName("");
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not create project.");
+    } finally {
+      setIsCreatingProject(false);
+    }
+  };
+
   const handleAnalyze = async () => {
     if (!code.trim() || isLoading) return;
     setIsLoading(true);
     setErrorMessage(null);
 
     try {
-      const res = await analyzeCode(code, undefined, includeSource);
+      const res = await analyzeCode(code, undefined, includeSource, selectedProjectId || null);
       if (!res.generated_at || !Array.isArray(res.field_presence)) {
         throw new Error("Analysis response is missing export metadata.");
       }
@@ -215,6 +248,40 @@ export default function Home() {
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Monaco Code Editor */}
         <section className="lg:col-span-5 flex flex-col lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[550px] sm:h-[650px]">
+          <div className="mb-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-3">
+            <select
+              value={selectedProjectId}
+              onChange={(event) => setSelectedProjectId(event.target.value)}
+              aria-label="Select project"
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
+            >
+              <option value="">Standalone analysis (no project)</option>
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>{project.name}</option>
+              ))}
+            </select>
+            <div className="flex gap-2">
+              <input
+                value={newProjectName}
+                onChange={(event) => setNewProjectName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void handleCreateProject();
+                }}
+                placeholder="New project name"
+                aria-label="New project name"
+                className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateProject()}
+                disabled={!newProjectName.trim() || isCreatingProject}
+                className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {isCreatingProject ? "Creating..." : "Create project"}
+              </button>
+            </div>
+          </div>
+
           <CodeEditor
             code={code}
             onChange={setCode}
