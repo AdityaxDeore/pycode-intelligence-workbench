@@ -44,8 +44,8 @@ class CallSite:
         is_builtin: bool = False,
         is_in_async_loop: bool = False,
         generator_consumption: str = "deferred",
-                 container_receiver: Optional[Receiver] = None,
-                 delegation: Optional[Delegation] = None,
+        container_receiver: Optional[Receiver] = None,
+        delegation: Optional[Delegation] = None,
     ):
         self.caller_id = caller_id
         self.callee_id = callee_id
@@ -116,7 +116,7 @@ class CallGraph:
 
     def __init__(self, function_index: FunctionIndex):
         self.index = function_index
-         self.container_receivers = ContainerReceivers(function_index)
+        self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
