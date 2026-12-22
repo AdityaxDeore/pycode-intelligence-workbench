@@ -192,6 +192,17 @@ If a local variable shares its name with an indexed function, the name is record
 3. **Complex Call Expressions**:
    - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.
 
+### 4.1.1 Property Getter Reads (receiver-aware)
+
+A non-call attribute read (`obj.value`) runs a getter only when `obj` is an instance of a class whose lookup order reaches a built-in `@property` of that name. `PropertyResolver` (`backend/app/analyzers/property_resolution.py`) resolves the receiver first and then looks the member up through that receiver's class hierarchy; the attribute name alone never selects a getter, and nothing is executed or imported.
+
+- **Receiver evidence** (flow-insensitive per scope: *every* binding of the name must agree on one class): the first parameter of an instance method (`self`), a parameter or local annotated with a class name (plain or quoted), a constructor call `Cls(...)` of a class with no `__new__`, metaclass or unknown class decorator, and aliases of those. Any other binding of the name (destructuring, `for`/`with`/`except` targets, imports, augmented assignment, walrus, `del`, `match` captures, nested `def`/`class`, differing classes) removes the evidence. Names bound by an enclosing comprehension, immediately invoked lambda or class body, free variables of nested functions, and module names redeclared `global` elsewhere carry no evidence.
+- **Hierarchy**: the member is found along the receiver class's C3 order when every base is a unique, unconditional source class (or `object`). A base that is imported, computed, shadowed or redefined makes the hierarchy incomplete: a member found on a class *before* the unknown part still resolves, otherwise the read is unresolved. A subclass binding of the member makes a *declared* receiver (annotation or `self`) ambiguous, including through a sibling base listed ahead in multiple inheritance; constructor receivers are exact and ignore subclasses. `typing.Protocol` annotations never prove a getter.
+- **Member**: a getter resolves only when the class body binds the name with exactly one built-in `@property` (proven with `resolve_origin`, so a user-defined or aliased `property` does not count), optionally followed by `@name.setter`/`@name.deleter`, which are not getters. Plain methods and literal class attributes mean no getter runs. `@name.getter`, repeated or conditional definitions, other decorators, non-literal assignments in the body, and an overridden `__getattribute__` leave the read unresolved.
+- **Access kinds**: only reads run a getter. Writes, `del`, and the write half of `obj.value += 1` do not (the read half does). `Class.value`, `cls.value` in a `classmethod`, and `super().value` inside one return the property object and run nothing. Zero-argument `super().value` resolves to the next class in a single-inheritance chain.
+- **Unresolved reads**: if the source defines a property with that name but the receiver or member cannot be established, one unresolved site is recorded (`unresolved_reason = "unresolved_property:{name}:{code}"`, codes such as `unproven_receiver`, `ambiguous_receiver`, `possible_override`, `incomplete_hierarchy`, `custom_descriptor`, `class_patched`). It is an unresolved cost: the scope becomes `PARTIAL` with `LOW` confidence and keeps its known partial work; it is never expanded into one edge per same-named getter. A class member replaced after definition (`Cls.value = ...`, `setattr`/`delattr`/`del` on a class) unresolves every read of that name.
+- **Limitations**: custom descriptors without a same-named built-in property elsewhere, `__getattr__` fallbacks, `getattr(obj, "name")`, `type(obj).value`, a class patched through an untracked alias, an inherited `__getattribute__` from an unknown base, setter/deleter cost, and `obj.prop(...)` where the property returns a callable (still analysed as a call) are not modelled.
+
 ### 4.2 Built-in and Container Operation Sets
 
 - `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `anext`, `aiter`, `hash`, `ord`, `chr`, `id`, `repr`.
@@ -282,6 +293,28 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 | **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
 | **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
 
+### 6.3 Master Theorem Cases for Divide-and-Conquer Recurrences
+
+`RecurrenceSolver._solve_divide_and_conquer()` uses the Master Theorem for the named families above and other supported divisors. For $T(n) = a\,T(n/c) + f(n)$ with $p = \log_c a$ and local work $f(n) = \Theta(n^d \log^k n)$:
+
+| Case | Condition | Result |
+|---|---|---|
+| 1 | $p > d$ | $\Theta(n^p)$ — the leaves dominate |
+| 2 | $p = d$ | $\Theta(n^d \log^{k+1} n)$ — summing across $\log_c n$ levels adds one logarithmic factor |
+| 3 | $p < d$ | $\Theta(n^d \log^k n)$ — the root work dominates |
+
+Case 2 adds one logarithmic factor at **every** degree, so $T(n) = 2T(n/2) + \Theta(n)$ is $\Theta(n \log n)$ and $T(n) = 4T(n/2) + \Theta(n^2)$ is $\Theta(n^2 \log n)$ (issue #183). A logarithmic factor already present in $f$ is incremented rather than discarded: $T(n) = 4T(n/2) + \Theta(n^2 \log n)$ is $\Theta(n^2 \log^2 n)$.
+
+The result is carried in `ComplexityClass` as a polynomial degree together with a logarithmic degree, so the factor participates in comparison, dominance, sequential composition and multiplication rather than being a display label. $n^2 \log n$ ranks above $n^2$ and below $n^3$, and a product adds both exponents.
+
+**Applicability.** The solver requires a positive integer branching factor and a finite divisor $c > 1$ before deriving a bound on time or stack depth. A valid divisor gives $O(\log n)$ stack depth, with logarithm base $c$ in the derivation. The merge-sort space model also includes a linear buffer for $2T(n/2)$ with linear local work. The AST extractor currently models recognized divisions as halving, so solver tests supply other divisor values directly.
+
+The cases are stated for local work of the form $n^d \log^k n$. Work the analyzer models as exponential, factorial, a multi-variable sum or an unresolved cost has no such $(d, k)$, so the recurrence is reported unsolved with LOW confidence. Case 3's regularity condition $a\,f(n/c) \le q\,f(n)$ for some $q < 1$ holds for the stated growth rates because $a / c^{\,d} < 1$ follows from $p < d$.
+
+**Tightness.** Case 1 has a tight bound from the leaf count even if the local work is known only as an upper bound. In Cases 2 and 3, an upper bound on local work yields an upper bound on the solution.
+
+**Exponent comparison.** $p = d$ is decided as $a = c^{\,d}$ for integer $d$ rather than by comparing floating-point logarithms, which are not reliable at the boundary — `math.log(243, 3)` is `4.999999999999999`, not `5`. A fractional degree falls back to the computed exponent with a tolerance narrow enough not to merge genuinely different exponents such as $\log_2 3 = 1.585$ and $1.5$.
+
 The loop recurrence solver uses a proven iteration count for a single `range` loop with straight-line recursive calls that decrement the first parameter by one. A nonempty fixed-size loop requires a terminating base case. An empty range leaves only local work. The analyzer reports a partial result for loop bounds or recursive call paths it cannot prove, including independent bounds such as `range(m)` when recursion decrements `n`.
 
 ---
@@ -365,7 +398,73 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
 5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
 
+**Receiver-aware string calls.** For a direct call on a statically established built-in
+`str`, the composer models this subset (CPython-style upper bounds, not tight bounds):
+
+| Operations | Time upper bound | Auxiliary/output storage upper bounds |
+| --- | --- | --- |
+| `find`, `rfind` | `O(s*p)` | `O(p)` temporary widening; scalar output |
+| `split`, `rsplit`, `partition`, `rpartition` | `O(s*p)`; whitespace splitting `O(s)` | `O(p)` temporary widening for a supplied separator; `O(s)` output |
+| `replace` | `O(s*p + s*r)` | `O(p + s*r)` temporary Unicode normalization; `O(s*r)` output |
+| `join` | `O(k + t + k*s)` | `O(t + k*s)` output; `O(k)` temporary storage for iteration over a string, otherwise constant for a built-in list/tuple |
+
+Here `s` is the receiver length, `p` the needle/separator length, `r` the replacement
+length, `k` the number of joined items, and `t` their total text length. Dimensions
+denote one plus length/count, so empty input is covered; a string literal or
+fixed literal cardinality is constant. Replacement may copy up to `s` matches
+even for an empty old substring. For example, a two-level loop with both loops
+bounded by `n` multiplies *both* terms of `replace` by `n²`. If an explicit loop symbol
+would be confused with a string size, the total stays partial.
+See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
+for width conversions and allocation details.
+
+Literals and agreeing local bindings supply receiver evidence. An unshadowed
+built-in annotation is a conditional contract, not a runtime guarantee; a
+source class with an unproven or non-`object` base prevents using such an
+assumption. Unknown, shadowed, inconsistently rebound, or custom receivers
+are not classified by spelling. More complex index/count expressions,
+user-defined string conversions, unproven iterables, and arbitrary unpacking remain unresolved. Literal
+list/tuple inputs to `join` must have established string items; for proven
+built-in list/tuple inputs the bound is conditional on a successful string
+join. The model does not infer the size accumulated by arbitrarily retaining
+results across calls or loops, and does not add new slicing or recurrence rules.
+Directly returned results are recorded as output, while other call results
+contribute to the existing peak live-heap estimate.
+
 ---
+
+### 7.3 Built-in list sorting costs
+
+For a receiver proven to be a built-in list, `list.sort()` is modelled with
+Timsort's O(n log n) worst-case comparison bound, assuming O(1) primitive
+comparisons. A `key` callback is evaluated once per element, so its established
+cost is multiplied by O(n) and combined with the sorting cost. Unknown,
+ambiguous, or dynamically rebound callbacks remain unresolved rather than
+being assigned a guessed cost. The analyzer does not execute callbacks.
+
+Unlike `sorted()`, `list.sort()` sorts the existing list in place and returns
+`None`; it does not create a replacement sorted list. The time-cost model
+therefore does not imply that the operation allocates a second result list.
+
+### 7.4 Receiver-gated container method costs
+
+Container method names alone do not establish built-in dispatch. The call
+graph records compatible list, dict, set, tuple or standard-library deque
+receivers based on literal/comprehension syntax, verified constructor origins,
+or supported annotations and consistent local bindings. Annotations and
+modeled list operations are assumptions, not runtime type checks. Conflicting
+or unproven assignments (including nested branches, context-manager targets,
+and annotated assignments with an unproven initializer) remain unresolved.
+Alias resolution is bounded and flow-insensitive; complex inner scopes,
+dynamic namespaces, conditional-only bindings, and inherited source-class
+methods without an existing proven call target stay conservative.
+
+For direct methods on established source classes, the indexed user method
+takes precedence. A compatible built-in receiver is required for the container
+cost model and associated sort/copy/insert operation hints. In particular,
+list index-based pop shifts differ from dictionary and set removal (average
+constant time under the usual hashing assumptions). The analyzer does not
+execute user code or constructors to establish a receiver.
 
 ## 8. Interprocedural Cost Composition
 
@@ -381,11 +480,16 @@ The same resolution applies inside a deferred lambda body (§7, above). A lambda
 
    | Callee `func_type` | Body charged when the call site is | Otherwise |
    |---|---|---|
-   | `"generator"` | consumed: the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
+   | `"generator"` | consumed: a proven direct `yield from` delegate, the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
    | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
    | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
 
    A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
+
+
+5. **Generator delegation (`yield from`)**: Direct, unambiguous local generator calls compose the delegate's full iteration cost, not merely the cost of creating its iterator. Nested delegation composes transitively; callers that only create a generator still pay eager argument evaluation and object creation. Fixed built-in iterable literals and empty built-in constructors have constant advancement cost; a proven built-in `range` with one unchanged integer-size parameter and fixed endpoints/stride has a linear upper bound under that integer-input assumption. Operand evaluation is counted separately. Dynamic iterators, generator factories, shadowed or rebound targets, recursive delegation without an exhaustion bound, and unsupported argument forms remain unresolved; full consumers inherit unresolved delegation costs.
+
+   The CFG evaluates the operand once, summarizes repeated advancement through a suspend/resume back edge, distinguishes exhaustion (`StopIteration`) from candidate exceptions, and routes candidate exceptions through enclosing handlers and cleanup. Proven empty iterables exhaust without suspension. This is a static CFG summary, not a complete simulation of the iterator protocol: injected `send`, `throw`, `close`, exact delegate termination and returned values are not modeled. Nonempty/dynamic delegation therefore retains PARTIAL CFG status independently of its cost status. Source-level decision counts are not incremented for the synthetic delegation loop. No analyzed code is executed. Regression tests: `test_yield_from_delegation.py`.
 
 ---
 

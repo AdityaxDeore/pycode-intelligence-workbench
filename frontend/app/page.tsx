@@ -17,7 +17,7 @@ import { ReportModal } from "@/components/ReportModal";
 import { StaleResultNotice, isAnalysisStale } from "@/components/StaleResultNotice";
 import { Navbar } from "@/components/Navbar";
 import { CODE_EXAMPLES, CodeExample } from "@/lib/examples";
-import { analyzeCode, checkBackendHealth, getHistoryDetail } from "@/lib/api";
+import { analyzeCode, checkBackendHealth, getHistoryDetail, getProjects, createProject, Project } from "@/lib/api";
 import { AnalyzeResponse } from "@/types/analysis";
 import {
   AlertTriangle,
@@ -30,17 +30,24 @@ import {
 
 export default function Home() {
   const [code, setCode] = useState(CODE_EXAMPLES[0].code);
+  const [includeSource, setIncludeSource] = useState(false);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [newProjectName, setNewProjectName] = useState("");
+  const [isCreatingProject, setIsCreatingProject] = useState(false);
   const [activeTab, setActiveTab] = useState<"chart" | "structure" | "call_graph">("chart");
   const [selectedScopeId, setSelectedScopeId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalyzeResponse | null>(null);
   // The exact pair from one analysis: the response, the source it was
-  // produced from, and the timestamp captured once at completion. The
-  // report modal exports this snapshot, never the live editor text.
+  // produced from, and the canonical backend timestamp. The report modal
+  // exports this snapshot, never the live editor text.
   const [analysisSnapshot, setAnalysisSnapshot] = useState<{
     result: AnalyzeResponse;
     code: string;
+    includeSource: boolean;
     generatedAt: string;
+    fieldPresence: string[];
   } | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
@@ -55,7 +62,9 @@ export default function Home() {
   // are set together on analyze/restore and cleared together on reset).
   // When the editor no longer matches it, the dashboard is marked stale.
   const isResultStale =
-    analysisResult !== null && isAnalysisStale(analysisSnapshot?.code, code);
+    analysisResult !== null &&
+    (isAnalysisStale(analysisSnapshot?.code, code) ||
+      analysisSnapshot?.includeSource !== includeSource);
 
   // Verify backend health on mount
   useEffect(() => {
@@ -80,18 +89,52 @@ export default function Home() {
     return () => clearInterval(interval);
   }, []);
 
+  useEffect(() => {
+    const loadProjects = async () => {
+      try {
+        setProjects(await getProjects());
+      } catch {
+        // Preserve standalone analysis if project loading fails.
+      }
+    };
+    void loadProjects();
+  }, []);
+
+  const handleCreateProject = async () => {
+    const name = newProjectName.trim();
+    if (!name || isCreatingProject) return;
+
+    setIsCreatingProject(true);
+    setErrorMessage(null);
+    try {
+      const project = await createProject(name);
+      setProjects((current) => [...current, project]);
+      setSelectedProjectId(project.id);
+      setNewProjectName("");
+    } catch (err: unknown) {
+      setErrorMessage(err instanceof Error ? err.message : "Could not create project.");
+    } finally {
+      setIsCreatingProject(false);
+    }
+  };
+
   const handleAnalyze = async () => {
     if (!code.trim() || isLoading) return;
     setIsLoading(true);
     setErrorMessage(null);
 
     try {
-      const res = await analyzeCode(code);
+      const res = await analyzeCode(code, undefined, includeSource, selectedProjectId || null);
+      if (!res.generated_at || !Array.isArray(res.field_presence)) {
+        throw new Error("Analysis response is missing export metadata.");
+      }
       setAnalysisResult(res);
       setAnalysisSnapshot({
         result: res,
         code,
-        generatedAt: new Date().toISOString(),
+        includeSource,
+        generatedAt: res.generated_at,
+        fieldPresence: res.field_presence,
       });
       if (!res.success && res.error) {
         setErrorMessage(
@@ -121,10 +164,30 @@ export default function Home() {
   const handleRestoreFromHistory = async (submissionId: string) => {
     try {
       setIsLoading(true);
+
       const detail = await getHistoryDetail(submissionId);
-      setCode(detail.code);
-      // Construct analyze response from history detail
-      const restoredResult: AnalyzeResponse = {
+      const persisted = detail.analysis_snapshot;
+      const comparison = detail.comparison_snapshot;
+
+      const isRecord = (value: unknown): value is Record<string, unknown> =>
+        typeof value === "object" && value !== null && !Array.isArray(value);
+
+      // The backend currently persists comparison snapshot schema 1.0.0.
+      // Unknown versions must not be interpreted as if they were compatible.
+      const comparisonSupported =
+        isRecord(comparison) && comparison.schema_version === "1.0.0";
+
+      const headline =
+        comparisonSupported && isRecord(comparison.headline)
+          ? comparison.headline
+          : {};
+
+      const persistedAnalysis =
+        persisted?.analysis && isRecord(persisted.analysis)
+          ? persisted.analysis
+          : null;
+
+      const legacyResult: AnalyzeResponse = {
         success: true,
         time_complexity: detail.time_complexity,
         space_complexity: detail.space_complexity,
@@ -144,11 +207,135 @@ export default function Home() {
         submission_id: detail.submission_id,
         provenance: detail.provenance ?? null,
       };
+
+      // Keep the detailed persisted analysis whenever it is available.
+      // Older records without that envelope use the explicit legacy result.
+      const restoredResult: AnalyzeResponse = {
+        ...legacyResult,
+        ...(persistedAnalysis ?? {}),
+        success: true,
+        submission_id: detail.submission_id,
+        provenance: detail.provenance ?? (
+          persistedAnalysis?.provenance as AnalyzeResponse["provenance"]
+        ) ?? null,
+      } as AnalyzeResponse;
+
+      if (comparisonSupported) {
+        restoredResult.time_complexity =
+          typeof headline.time_complexity === "string"
+            ? headline.time_complexity
+            : restoredResult.time_complexity;
+
+        restoredResult.tight_bound =
+          typeof headline.tight_bound === "string"
+            ? headline.tight_bound
+            : restoredResult.tight_bound;
+
+        restoredResult.space_complexity =
+          typeof headline.space_complexity === "string"
+            ? headline.space_complexity
+            : restoredResult.space_complexity;
+
+        if (
+          headline.confidence === "HIGH" ||
+          headline.confidence === "MEDIUM" ||
+          headline.confidence === "LOW" ||
+          headline.confidence === "UNSUPPORTED"
+        ) {
+          restoredResult.confidence = headline.confidence;
+        }
+
+        if (
+          headline.analysis_status === "COMPLETE" ||
+          headline.analysis_status === "PARTIAL" ||
+          headline.analysis_status === "UNSUPPORTED" ||
+          headline.analysis_status === "LEGACY_RECORD"
+        ) {
+          restoredResult.analysis_status = headline.analysis_status;
+        }
+
+        if (typeof headline.analysis_complete === "boolean" ||
+            headline.analysis_complete === null) {
+          restoredResult.analysis_complete = headline.analysis_complete;
+        }
+
+        if (typeof headline.cost_model_complete === "boolean" ||
+            headline.cost_model_complete === null) {
+          restoredResult.cost_model_complete = headline.cost_model_complete;
+        }
+
+        if (isRecord(comparison.statistics)) {
+          restoredResult.statistics =
+            comparison.statistics as unknown as AnalyzeResponse["statistics"];
+        }
+
+        if (Array.isArray(comparison.detected_patterns)) {
+          restoredResult.detected_patterns =
+            comparison.detected_patterns as string[];
+        }
+
+        if (Array.isArray(comparison.unresolved_costs)) {
+          restoredResult.unresolved_costs =
+            comparison.unresolved_costs as AnalyzeResponse["unresolved_costs"];
+        }
+
+        if (Array.isArray(comparison.unresolved_calls)) {
+          restoredResult.unresolved_calls =
+            comparison.unresolved_calls as AnalyzeResponse["unresolved_calls"];
+        }
+
+        if (isRecord(comparison.space_breakdown)) {
+          restoredResult.space_breakdown =
+            comparison.space_breakdown as unknown as AnalyzeResponse["space_breakdown"];
+        }
+
+        if (isRecord(comparison.recurrence)) {
+          restoredResult.recurrence =
+            comparison.recurrence as unknown as AnalyzeResponse["recurrence"];
+        }
+
+        if (Array.isArray(comparison.scope_metrics)) {
+          restoredResult.scope_metrics =
+            comparison.scope_metrics as AnalyzeResponse["scope_metrics"];
+        }
+
+        if (isRecord(comparison.project_metrics)) {
+          restoredResult.project_metrics =
+            comparison.project_metrics as unknown as AnalyzeResponse["project_metrics"];
+        }
+      }
+
+      const restoredIncludeSource = persisted?.source?.included === true;
+      const restoredCode =
+        restoredIncludeSource && typeof persisted?.source?.code === "string"
+          ? persisted.source.code
+          : detail.code;
+
+      const restoredFieldPresence = Array.isArray(persisted?.field_presence)
+        ? persisted.field_presence
+        : [
+            "time_complexity",
+            "space_complexity",
+            "confidence",
+            "complexity_reasoning",
+            "statistics",
+            "structure",
+            "graph",
+            "detected_patterns",
+            "optimization_suggestions",
+            "submission_id",
+            ...(detail.provenance !== undefined ? ["provenance"] : []),
+          ];
+
+      setIncludeSource(restoredIncludeSource);
+      setCode(restoredCode);
       setAnalysisResult(restoredResult);
       setAnalysisSnapshot({
         result: restoredResult,
-        code: detail.code,
-        generatedAt: detail.created_at,
+        code: restoredCode,
+        includeSource: restoredIncludeSource,
+        generatedAt: persisted?.generated_at || detail.created_at,
+        fieldPresence: restoredFieldPresence,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Unknown error";
@@ -172,10 +359,46 @@ export default function Home() {
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left Column: Monaco Code Editor */}
         <section className="lg:col-span-5 flex flex-col lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] h-[550px] sm:h-[650px]">
+          <div className="mb-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-3">
+            <select
+              value={selectedProjectId}
+              onChange={(event) => setSelectedProjectId(event.target.value)}
+              aria-label="Select project"
+              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
+            >
+              <option value="">Standalone analysis (no project)</option>
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>{project.name}</option>
+              ))}
+            </select>
+            <div className="flex gap-2">
+              <input
+                value={newProjectName}
+                onChange={(event) => setNewProjectName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") void handleCreateProject();
+                }}
+                placeholder="New project name"
+                aria-label="New project name"
+                className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateProject()}
+                disabled={!newProjectName.trim() || isCreatingProject}
+                className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50"
+              >
+                {isCreatingProject ? "Creating..." : "Create project"}
+              </button>
+            </div>
+          </div>
+
           <CodeEditor
             code={code}
             onChange={setCode}
             onAnalyze={handleAnalyze}
+            includeSource={includeSource}
+            onIncludeSourceChange={setIncludeSource}
             onReset={handleReset}
             isLoading={isLoading}
             onSelectExample={handleSelectExample}
@@ -400,6 +623,9 @@ export default function Home() {
                 confidenceReasons={analysisResult.confidence_reasons}
                 limitations={analysisResult.limitations}
                 unresolvedCalls={analysisResult.unresolved_calls}
+                costEvidence={analysisResult.cost_evidence}
+                costEvidenceTruncated={analysisResult.cost_evidence_truncated}
+                costEvidenceSchemaVersion={analysisResult.cost_evidence_schema_version}
               />
 
               {/* 5. Analyzer & Runtime Provenance */}
@@ -426,7 +652,9 @@ export default function Home() {
           onClose={() => setIsReportOpen(false)}
           result={analysisSnapshot.result}
           code={analysisSnapshot.code}
+          includeSource={analysisSnapshot.includeSource}
           generatedAt={analysisSnapshot.generatedAt}
+          fieldPresence={analysisSnapshot.fieldPresence}
         />
       )}
     </div>

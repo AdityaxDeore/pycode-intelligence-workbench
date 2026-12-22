@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import get_current_user
 from app.db.database import get_db
-from app.models.models import AnalysisResult, CodeSubmission, User
+from app.models.models import AnalysisResult, CodeSubmission, Project, User
 from app.schemas.provenance import parse_stored_provenance
 from app.schemas.project import (
     HistoryItemResponse,
@@ -179,9 +179,20 @@ def get_history(
         else:
             query = query.filter(status_expression == normalized_status)
 
-    if project_id:
+    if project_id is not None:
+        normalized_project_id = project_id.strip()
+        project = (
+            db.query(Project)
+            .filter(
+                Project.id == normalized_project_id,
+                Project.user_id == current_user.id,
+            )
+            .first()
+        )
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
         query = query.filter(
-            CodeSubmission.project_id == project_id.strip()
+            CodeSubmission.project_id == normalized_project_id
         )
 
     # Keyset pagination uses both timestamp and unique record ID.
@@ -364,6 +375,45 @@ def get_history_detail(
             submission_id,
         )
 
+    restored_snapshot = None
+    stored_snapshot = result.analysis_snapshot
+
+    if isinstance(stored_snapshot, dict):
+        stored_analysis = stored_snapshot.get("analysis")
+        if isinstance(stored_analysis, dict):
+            restored_analysis = dict(stored_analysis)
+
+            # Reconstruct fields intentionally omitted from the JSON envelope
+            # because they are already stored in dedicated database columns.
+            column_values = {
+                "time_complexity": result.time_complexity,
+                "space_complexity": result.space_complexity,
+                "confidence": result.confidence,
+                "complexity_reasoning": result.complexity_reasoning,
+                "statistics": result.statistics,
+                "structure": result.structure,
+                "graph": result.graph_data,
+                "detected_patterns": result.detected_patterns,
+                "optimization_suggestions": result.optimization_suggestions,
+                "provenance": provenance.model_dump(mode="json") if provenance else None,
+            }
+
+            stored_column_fields = stored_snapshot.get(
+                "analysis_fields_in_columns", []
+            )
+            if isinstance(stored_column_fields, list):
+                for field_name in stored_column_fields:
+                    if field_name in column_values:
+                        restored_analysis[field_name] = column_values[field_name]
+
+            restored_snapshot = {
+                "schema_version": stored_snapshot.get("schema_version"),
+                "generated_at": stored_snapshot.get("generated_at"),
+                "source": stored_snapshot.get("source"),
+                "analysis": restored_analysis,
+                "field_presence": stored_snapshot.get("field_presence", []),
+            }
+
     return HistoryDetailResponse(
         id=result.id,
         submission_id=result.submission_id,
@@ -380,6 +430,7 @@ def get_history_detail(
         optimization_suggestions=result.optimization_suggestions,
         comparison_snapshot=result.comparison_snapshot,
         provenance=provenance,
+        analysis_snapshot=restored_snapshot,
         created_at=result.created_at,
     )
 

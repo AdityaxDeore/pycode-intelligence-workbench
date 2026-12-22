@@ -54,6 +54,7 @@ class HistoryDetailResponse(BaseModel):
     optimization_suggestions: List[str]
     comparison_snapshot: Optional[Dict[str, Any]] = None
     provenance: Optional[AnalysisProvenance] = None
+    analysis_snapshot: Optional[Dict[str, Any]] = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -212,3 +213,7 @@ class HistoryTrendsResponse(BaseModel):
         "Trends represent static-analysis metrics across saved runs. "
         "They do not represent runtime benchmark performance."
     )
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    description: Optional[str] = None

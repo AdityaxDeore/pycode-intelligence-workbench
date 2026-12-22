@@ -33,13 +33,59 @@ async function readErrorDetail(response: Response, fallback: string): Promise<st
   }
 }
 
-export async function analyzeCode(code: string, title?: string): Promise<AnalyzeResponse> {
+export interface Project {
+  id: string;
+  name: string;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function getProjects(): Promise<Project[]> {
+  const response = await fetch(`${API_BASE}/projects/`, {
+    headers: await jsonHeaders(),
+  });
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to view projects.");
+  }
+  if (!response.ok) {
+    throw new Error(await readErrorDetail(response, "Failed to load projects."));
+  }
+  return response.json();
+}
+
+export async function createProject(
+  name: string,
+  description?: string
+): Promise<Project> {
+  const response = await fetch(`${API_BASE}/projects/`, {
+    method: "POST",
+    headers: await jsonHeaders(),
+    body: JSON.stringify({ name, description }),
+  });
+  if (response.status === 401) {
+    throw new AuthenticationRequiredError("Sign in to create projects.");
+  }
+  if (!response.ok) {
+    throw new Error(await readErrorDetail(response, "Failed to create project."));
+  }
+  return response.json();
+}
+
+export async function analyzeCode(
+  code: string,
+  title?: string,
+  includeSource = false,
+  projectId?: string | null
+): Promise<AnalyzeResponse> {
   const response = await fetch(`${API_BASE}/analyze`, {
     method: "POST",
     headers: await jsonHeaders(),
     body: JSON.stringify({
       code,
       title: title || "Analysis Session",
+      include_source: includeSource,
+      ...(projectId ? { project_id: projectId } : {}),
     }),
   });
 

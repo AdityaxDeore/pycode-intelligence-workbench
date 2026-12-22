@@ -10,9 +10,11 @@ from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.call_graph import CallGraph
 from app.analyzers.cost_composer import CostComposer, FunctionCost
+from app.analyzers.cost_evidence import build_cost_evidence
 from app.analyzers.metrics_pipeline import UnifiedMetricsPipeline
 from app.analyzers.provenance import collect_analysis_provenance
 from app.schemas.analysis import (
+    COST_EVIDENCE_SCHEMA_VERSION,
     AnalyzeResponse,
     CodeStatistics,
     CodeStructureData,
@@ -49,7 +51,11 @@ class ComplexityAnalyzer:
         recurrence_relations = self.recursion_analyzer.analyze(tree)
         # File-wide operation diagnostics (each scope analysed on its own) for
         # optimization suggestions; per-function costs come from CostComposer.
-        op_report = self.operation_analyzer.analyze_all_scopes(tree)
+        op_report = self.operation_analyzer.analyze_all_scopes(
+            tree, container_calls={id(site.call_node): site.container_receiver.kind
+                                   for site in call_graph.call_sites
+                                   if site.container_receiver is not None},
+        )
 
         has_recursion = len(recurrence_relations) > 0 or len(call_graph.recursion_components) > 0
         stats, structure = self.structure_analyzer.analyze(
@@ -158,6 +164,19 @@ class ComplexityAnalyzer:
         provenance = collect_analysis_provenance(
             target_python_syntax_version=target_python_syntax_version
         )
+        cost_evidence, cost_evidence_truncated = build_cost_evidence(
+            composer, headline_scope_id=chosen_cost.func_id
+        )
+        if cost_evidence:
+            headline_count = sum(
+                1 for record in cost_evidence
+                if record.scope_id == chosen_cost.func_id
+            )
+            reasoning = (
+                f"{reasoning} Structured cost evidence records for this conclusion: "
+                f"{headline_count} (schema {COST_EVIDENCE_SCHEMA_VERSION}"
+                f"{', truncated' if cost_evidence_truncated else ''})."
+            )
 
         return AnalyzeResponse(
             success=(confidence != "UNSUPPORTED"),
@@ -189,6 +208,9 @@ class ComplexityAnalyzer:
             known_space_complexity=known_space_comp,
             unresolved_costs=unresolved_costs,
             unresolved_calls=unresolved_calls,
+            cost_evidence=cost_evidence,
+            cost_evidence_schema_version=COST_EVIDENCE_SCHEMA_VERSION,
+            cost_evidence_truncated=cost_evidence_truncated,
             unsupported_patterns=list(self.structure_analyzer.unsupported_patterns),
             limitations=chosen_cost.limitations,
             call_graph=call_graph.to_dict(),
@@ -243,6 +265,9 @@ class ComplexityAnalyzer:
             rec_info = RecurrenceInfo(
                 present=True,
                 expression=rel.recurrence_str,
+                has_memoization=rel.has_memoization,
+                memoization_status=rel.memoization_status,
+                memoization_evidence=rel.memoization_evidence,
                 is_solved=rel.is_solved,
                 branching_factor=rel.branching_factor,
                 total_call_sites=rel.total_call_sites,
@@ -574,7 +599,7 @@ class ComplexityAnalyzer:
             )
 
     def _generate_graph_data(self, active_complexity: str) -> TheoreticalGraphData:
-        """Generates mathematical asymptotic growth curves for comparison across all major classes."""
+        """Generate comparison curves and highlight only faithfully represented classes."""
         sample_n = [1, 2, 4, 8, 16, 32, 64]
         points: List[Dict[str, Any]] = []
 
@@ -600,24 +625,41 @@ class ComplexityAnalyzer:
                 "O(n!)": float(fact),
             })
 
-        # Match active complexity string to closest curve name for UI highlight
-        canonical_active = "O(1)"
-        if "!" in active_complexity:
-            canonical_active = "O(n!)"
-        elif "3^" in active_complexity:
-            canonical_active = "O(3^n)"
-        elif "2^" in active_complexity:
-            canonical_active = "O(2^n)"
-        elif "⁴" in active_complexity or "^4" in active_complexity or "³" in active_complexity or "^3" in active_complexity:
-            canonical_active = "O(n³)"
-        elif "²" in active_complexity or "^2" in active_complexity or "*" in active_complexity:
-            canonical_active = "O(n²)"
-        elif "log" in active_complexity and "n" in active_complexity:
-            canonical_active = "O(n log n)"
-        elif "log" in active_complexity:
-            canonical_active = "O(log n)"
-        elif "n" in active_complexity:
-            canonical_active = "O(n)"
+        canonical_active = "UNAVAILABLE"
+
+        try:
+            parsed = ComplexityClass.from_big_o(active_complexity)
+            single_n_variable = set(parsed.variables) == {"n"}
+
+            if parsed.category == "constant":
+                canonical_active = "O(1)"
+            elif parsed.category == "logarithmic":
+                if single_n_variable and parsed.log_degree == 1:
+                    canonical_active = "O(log n)"
+            elif parsed.category == "linear":
+                if single_n_variable:
+                    canonical_active = "O(n)"
+            elif parsed.category == "linearithmic":
+                if single_n_variable:
+                    canonical_active = "O(n log n)"
+            elif parsed.category == "polynomial":
+                if single_n_variable and parsed.log_degree == 0:
+                    if parsed.poly_degree == 2:
+                        canonical_active = "O(n²)"
+                    elif parsed.poly_degree == 3:
+                        canonical_active = "O(n³)"
+            elif parsed.category == "exponential":
+                if single_n_variable and parsed.poly_degree == 0:
+                    if parsed.exp_base == 2:
+                        canonical_active = "O(2^n)"
+                    elif parsed.exp_base == 3:
+                        canonical_active = "O(3^n)"
+            elif parsed.category == "factorial":
+                if single_n_variable:
+                    canonical_active = "O(n!)"
+
+        except (TypeError, ValueError, AttributeError):
+            canonical_active = "UNAVAILABLE"
 
         return TheoreticalGraphData(
             active_complexity=canonical_active,

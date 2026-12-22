@@ -11,8 +11,10 @@ from app.analyzers.function_index import (
     iter_execution_nodes,
     iter_scope_nodes,
 )
-from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
+from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent, BUILTIN_CONTAINER_METHODS
+from app.analyzers.container_receivers import CONTAINER_METHODS
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
+from app.analyzers.property_resolution import UNRESOLVED_PREFIX, describe_unresolved_reason
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
 from app.analyzers.operation_analyzer import (
@@ -28,6 +30,12 @@ from app.analyzers.stdlib_cost_model import (
     SequenceOperationOrigins,
     sequence_argument,
     sequence_time_bound,
+)
+from app.analyzers.string_method_costs import (
+    STRING_METHODS,
+    StringMethodCost,
+    model_string_method,
+    scale_string_call,
 )
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
@@ -235,6 +243,32 @@ def _name_is_rebound_in_enclosing_functions(scope, name, index) -> bool:
         visited.add(parent_id)
         parent = index.functions.get(parent_id)
         if parent is None:
+            break
+        if name in parent.local_variables or name in parent.shadowed_names:
+            return True
+        parent_id = parent.parent_scope_id
+
+    return False
+
+
+def _name_is_rebound_in_enclosing_function_scopes(scope, name, index) -> bool:
+    """Check function scopes without treating verified module imports as rebindings."""
+    if _name_is_rebound(scope, name):
+        return True
+    if scope is None or index is None:
+        return False
+
+    current = next(
+        (info for info in index.functions.values() if info.node is scope),
+        None,
+    )
+    parent_id = current.parent_scope_id if current else None
+    visited = set()
+
+    while parent_id and parent_id not in visited:
+        visited.add(parent_id)
+        parent = index.functions.get(parent_id)
+        if parent is None or parent.scope_type == "module":
             break
         if name in parent.local_variables or name in parent.shadowed_names:
             return True
@@ -470,6 +504,8 @@ class CostComposer:
         self.operation_analyzer = operation_analyzer
         self.loop_tree_evaluator = loop_tree_evaluator
         self.computed_costs: Dict[str, FunctionCost] = {}
+        # Operation diagnostics retained per execution scope for cost evidence.
+        self.operation_reports: Dict[str, OperationReport] = {}
         self._sequence_operation_origins = SequenceOperationOrigins(index)
         self._sequence_operation_cache: Dict[int, Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
@@ -484,6 +520,9 @@ class CostComposer:
         self._module_binds_len: Optional[bool] = None
         self._module_uncertain: Optional[bool] = None
         self._scope_parent_cache: Optional[Dict[int, ast.AST]] = None
+        self._expression_parent_cache: Optional[Dict[int, ast.AST]] = None
+        self._string_call_cache: Dict[Tuple[str, int], Optional[StringMethodCost]] = {}
+        self._string_contract_ambiguous: Optional[bool] = None
         self._length_mutation_cache: Optional[Tuple[Set[str], bool]] = None
         self._alias_bindings_cache: Optional[
             Tuple[Dict[Tuple[int, str], Set[str]], Dict[Tuple[int, str], List[ast.AST]]]
@@ -682,7 +721,11 @@ class CostComposer:
             func_info.node,
             eager_annotations=self.index.eager_annotations,
             module_tree=module_tree,
+            container_calls={id(site.call_node): site.container_receiver.kind
+                             for site in self.call_graph.call_sites
+                             if site.caller_id == func_id and site.container_receiver is not None},
         )
+        self.operation_reports[func_id] = op_report
 
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
@@ -800,7 +843,12 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async comprehension with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
-                            scaled_cost = self._scale_loop_call(site, c_cost)
+                            loop_depth = max(1, site.loop_depth)
+                            multiplier = ComplexityClass.polynomial(float(loop_depth))
+                            if self._string_call_profile(site) is not None:
+                                scaled_cost = scale_string_call(multiplier, c_cost)
+                            else:
+                                scaled_cost = self._scale_loop_call(site, c_cost)
                             loop_class = ComplexityClass.dominant_of(loop_class, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Comprehension loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
@@ -889,6 +937,18 @@ class CostComposer:
                     "reason": "Unknown asynchronous iteration cardinality: stream size cannot be bounded statically",
                 })
 
+        for site in self.call_graph.call_sites:
+            if site.caller_id != func_id:
+                continue
+            profile = self._string_call_profile(site)
+            if profile is not None:
+                cost.detected_patterns.append(
+                    f"Built-in str.{site.call_node.func.attr}() on line {site.lineno}: "
+                    f"{profile.explanation} ({profile.time.big_o} time, "
+                    f"{profile.result.big_o} result); annotations are conditional on "
+                    "the documented built-in contract."
+                )
+
         # 6. Synthesize combined Time Complexity
         known_time_class = ComplexityClass.dominant_of(loop_class, sequential_call_class, builtin_class)
         reasoning_parts: List[str] = list(loop_reasons)
@@ -898,6 +958,9 @@ class CostComposer:
             cost.recurrence_info = RecurrenceInfo(
                 present=True,
                 expression=recurrence_rel.recurrence_str,
+                has_memoization=recurrence_rel.has_memoization,
+                memoization_status=recurrence_rel.memoization_status,
+                memoization_evidence=recurrence_rel.memoization_evidence,
                 is_solved=recurrence_rel.is_solved,
                 branching_factor=recurrence_rel.branching_factor,
                 total_call_sites=recurrence_rel.total_call_sites,
@@ -961,6 +1024,30 @@ class CostComposer:
                     reasoning_parts.append(f"Dominant computational cost derived as {known_time_class.big_o}.")
             cost.complexity_reasoning = " ".join(reasoning_parts)
 
+        if recurrence_rel is not None and recurrence_rel.memoization_status == "ambiguous":
+            memo_messages = list(recurrence_rel.memoization_evidence) or [
+                "Ambiguous memoization pattern: cache-like mapping accesses do not form a coherent same-mapping lookup/store proof."
+            ]
+            for message in memo_messages:
+                if message not in recurrence_rel.derivation_steps:
+                    recurrence_rel.derivation_steps.append(message)
+                if message not in cost.limitations:
+                    cost.limitations.append(message)
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+            if recurrence_rel.confidence == "HIGH":
+                recurrence_rel.confidence = "MEDIUM"
+            if cost.confidence == "HIGH":
+                cost.confidence = "MEDIUM"
+            cost.unresolved_costs.append({
+                "operation": "memoization",
+                "line": getattr(func_info.node, "lineno", 1),
+                "context": "recursion",
+                "loop_depth": 0,
+                "reason": " ".join(memo_messages),
+            })
+
         # Check unknown decorators
         if func_info.has_unknown_decorator:
             cost.confidence = "MEDIUM" if cost.confidence == "HIGH" else cost.confidence
@@ -1014,6 +1101,7 @@ class CostComposer:
             # 2. Peak live heap: caller allocations and temporary call arguments
             # remain live while the callee executes.
             peak_live_heap_class = local_alloc_class
+            string_output_class = ComplexityClass.constant()
             for site in self.call_graph.call_sites:
                 if site.caller_id != func_id:
                     continue
@@ -1024,6 +1112,17 @@ class CostComposer:
                 simul_heap = ComplexityClass.dominant_of(
                     local_alloc_class, arg_space
                 )
+
+                string_cost = self._string_call_profile(site)
+                if string_cost is not None:
+                    simul_heap = ComplexityClass.dominant_of(simul_heap, string_cost.auxiliary)
+                    parent = self._expression_parents().get(id(site.call_node))
+                    if isinstance(parent, ast.Return) and parent.value is site.call_node:
+                        string_output_class = ComplexityClass.dominant_of(
+                            string_output_class, string_cost.result
+                        )
+                    else:
+                        simul_heap = ComplexityClass.dominant_of(simul_heap, string_cost.result)
 
                 callee_cost = (
                     self.computed_costs.get(site.callee_id)
@@ -1043,7 +1142,7 @@ class CostComposer:
                 )
 
             # 3. Retained output space (with alias tracking)
-            retained_output_class = ComplexityClass.constant()
+            retained_output_class = string_output_class
             if self._detect_retained_loop_appends(func_info.node) and loops:
                 has_unknown_loop = any(l.loop_type == "async_for" or l.bound_symbol == "unknown" for l in loops)
                 if has_unknown_loop:
@@ -1117,6 +1216,8 @@ class CostComposer:
             for site in self.call_graph.call_sites:
                 if site.caller_id == fid and site.callee_id in scc:
                     total_cycle_calls += 1
+                    if site.delegation is not None:
+                        has_unknown_transformation = True
                     if site.arg_classifications:
                         for ac in site.arg_classifications:
                             cat = ac.get("category")
@@ -1240,6 +1341,7 @@ class CostComposer:
                         max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
                     cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
             reasoning_additions: List[str] = []
+            string_loop_bounds: Optional[Dict[Tuple[str, int], ComplexityClass]] = None
             for site in self.call_graph.call_sites:
                 if site.caller_id == func_id and site.is_in_loop:
                     c_cost, is_complete, reason = self._resolve_call_site_cost(site)
@@ -1284,7 +1386,40 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async loop with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
-                            scaled_cost = self._scale_loop_call(site, c_cost)
+                            loop_depth = max(1, site.loop_depth)
+                            multiplier = ComplexityClass.polynomial(float(loop_depth))
+                            is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
+                            if self._string_call_profile(site) is not None:
+                                if string_loop_bounds is None:
+                                    string_loop_bounds = self._string_loop_bounds(loops)
+                                bound = string_loop_bounds.get((site.enclosing_loop_id, loop_depth), multiplier)
+                                shared = (ComplexityClass._get_class_vars(bound)
+                                          & ComplexityClass._get_class_vars(c_cost)
+                                          & {"s", "p", "r", "k", "t"})
+                                if shared:
+                                    # Do not identify a source-level loop
+                                    # symbol with an independent string size.
+                                    reason = "Loop bound symbol overlaps an independent string-size dimension"
+                                    cost.unresolved_costs.append({
+                                        "operation": site.callee_name,
+                                        "line": site.lineno,
+                                        "context": "loop",
+                                        "loop_depth": loop_depth,
+                                        "reason": reason,
+                                    })
+                                    cost.limitations.append(reason)
+                                    continue
+                                scaled_cost = scale_string_call(bound, c_cost)
+                            elif site.delegation is not None:
+                                if string_loop_bounds is None:
+                                    string_loop_bounds = self._string_loop_bounds(loops)
+                                bound = string_loop_bounds.get((site.enclosing_loop_id, loop_depth), multiplier)
+                                if is_independent and bound.category == "linear" and c_cost.category == "linear":
+                                    scaled_cost = ComplexityClass.multi_variable("n*m")
+                                else:
+                                    scaled_cost = ComplexityClass.multiply(bound, c_cost)
+                            else:
+                                scaled_cost = self._scale_loop_call(site, c_cost)
                             max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
@@ -1684,32 +1819,106 @@ class CostComposer:
         return None
 
     def _resolve_container_method_cost(
-        self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None
+        self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None, receiver_type: str = ""
     ) -> Tuple[ComplexityClass, bool, str]:
+        if method_name not in CONTAINER_METHODS.get(receiver_type, ()):
+            reason = f"No receiver evidence for {receiver_type or 'unknown'}.{method_name}()"
+            return ComplexityClass.unknown(reason), False, reason
         receiver_name = ""
         if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
             receiver_name = call_node.func.value.id
 
+        if method_name == "sort":
+            key_kw = next((kw.value for kw in call_node.keywords if kw.arg == "key"), None)
+            if key_kw is None or (
+                isinstance(key_kw, ast.Constant) and key_kw.value is None
+            ):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() Timsort worst-case O(n log n); comparison cost assumes O(1) primitive comparisons",
+                )
+
+            # Lambda callback work is separately tracked by OperationAnalyzer.
+            # Its repeated expensive operations make the enclosing analysis partial.
+            if isinstance(key_kw, ast.Lambda):
+                return (
+                    ComplexityClass.linearithmic(),
+                    True,
+                    "Built-in list.sort() with lambda key; callback repetition is analysed separately; Timsort O(n log n)",
+                )
+
+            if isinstance(key_kw, ast.Name):
+                key_name = key_kw.id
+                rebound = _name_is_rebound_in_enclosing_functions(
+                    scope_node, key_name, self.index
+                )
+                candidates = self.index.name_to_funcs.get(key_name, [])
+                if not rebound and len(candidates) == 1:
+                    callback_cost = self.computed_costs.get(candidates[0].func_id)
+                    if callback_cost is not None:
+                        total = ComplexityClass.dominant_of(
+                            ComplexityClass.linearithmic(),
+                            ComplexityClass.multiply(
+                                ComplexityClass.linear(),
+                                callback_cost.time_complexity,
+                            ),
+                        )
+                        return (
+                            total,
+                            callback_cost.cost_model_complete,
+                            f"Built-in list.sort() with key function '{key_name}': key runs once per element; total {total.big_o}",
+                        )
+
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] == ComplexityClass.constant()
+                    and not self.index.name_to_funcs.get(key_name)
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
+                ):
+                    return (
+                        ComplexityClass.linearithmic(),
+                        True,
+                        f"Built-in list.sort() with constant-cost built-in key '{key_name}': O(n log n)",
+                    )
+                if (
+                    not rebound
+                    and key_name in BUILTIN_COST_MODEL
+                    and BUILTIN_COST_MODEL[key_name] > ComplexityClass.constant()
+                    and self.index.resolve_origin(key_kw) == f"builtins.{key_name}"
+                ):
+                    return (
+                        ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown per-row input size"
+                        ),
+                        False,
+                        f"Built-in list.sort() key '{key_name}' is not constant-cost; callback input size is unknown",
+                    )
+                return (
+                    ComplexityClass.unknown(f"unresolved key function '{key_name}'"),
+                    False,
+                    f"Built-in list.sort() has unresolved or ambiguous key callback '{key_name}'",
+                )
+
+            return (
+                ComplexityClass.unknown("unresolved dynamic sort key callback"),
+                False,
+                "Built-in list.sort() has a dynamic key callback whose cost cannot be established",
+            )
+
         if method_name == "clear":
             receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
-            annotation = _receiver_annotation(scope_node, receiver_name)
-            if annotation is not None and LocalTypeInference.infer_annotation_type(annotation) not in ("list", "dict", "set"):
-                declared = ast.unparse(annotation) if hasattr(ast, "unparse") else "custom type"
-                return (
-                    ComplexityClass.unknown(f"clear() on non-built-in type '{declared}'"),
-                    False,
-                    f"clear() on '{receiver_name}' declared as '{declared}', which is not an established built-in container",
-                )
             if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
-            if _is_builtin_container_local(scope_node, receiver_name, self.index):
-                return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
-            target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
-            return (
-                ComplexityClass.unknown(f"clear() on '{target}' whose type is not established as a built-in container"),
-                False,
-                f"clear() on '{target}': no annotation or binding establishes it as a built-in list, dict or set",
-            )
+            return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
+
+        if receiver_type in ("dict", "set") and method_name in ("pop", "popitem", "remove", "setdefault"):
+            return ComplexityClass.constant(), True, f"{receiver_type}.{method_name}() takes average O(1) time"
+        if receiver_type == "deque" and method_name in ("pop", "popleft", "append", "appendleft"):
+            return ComplexityClass.constant(), True, f"deque.{method_name}() operates at an end in O(1) time"
+        if receiver_type == "deque" and method_name == "insert":
+            return ComplexityClass.linear(), True, "deque.insert() requires O(n) time in the worst case"
 
         if method_name == "pop":
             if call_node.args:
@@ -1734,7 +1943,7 @@ class CostComposer:
                     return ComplexityClass.linear(), True, f"list.insert({idx}, ...) shifts elements in O(n) time on '{receiver_name}'"
             return ComplexityClass.linear(), True, f"list.insert() shifts subsequent elements requiring O(n) time on '{receiver_name}'"
 
-        if method_name in ("extend", "copy", "remove", "count", "index", "update"):
+        if method_name in ("extend", "extendleft", "copy", "remove", "count", "index", "update", "reverse"):
             return ComplexityClass.linear(), True, f"Container method '{method_name}' traverses elements in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
         if method_name in ("append", "add", "discard", "get", "keys", "values", "items"):
@@ -2764,6 +2973,8 @@ class CostComposer:
         node: Optional[ast.AST],
         depth: int = 0,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Static evidence about the object the expression ``node`` produces.
 
@@ -2796,13 +3007,20 @@ class CostComposer:
                 return self._builtin_receiver("bytes", "bytes literal")
             return LengthReceiver.unknown("a constant of a type that has no length")
         if isinstance(node, ast.BinOp):
-            return self._resolve_operated_receiver(scope_id, node, depth, local_receivers)
+            return self._resolve_operated_receiver(
+                scope_id, node, depth, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
         if isinstance(node, ast.Call):
-            return self._resolve_constructed_receiver(scope_id, node, local_receivers)
+            return self._resolve_constructed_receiver(
+                scope_id, node, local_receivers, strict_string_conversion=strict_string_conversion
+            )
         if isinstance(node, ast.Name):
             if local_receivers is not None and node.id in local_receivers:
                 return local_receivers[node.id]
-            return self._resolve_named_receiver(scope_id, node.id, depth)
+            return self._resolve_named_receiver(
+                scope_id, node.id, depth, strict_string_conversion=strict_string_conversion
+            )
         # Attribute reads, subscripts, arithmetic, conditional expressions and
         # awaited values carry no type evidence this analysis can establish.
         return LengthReceiver.unknown(
@@ -2815,6 +3033,8 @@ class CostComposer:
         node: ast.BinOp,
         depth: int,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Receiver evidence for a binary expression over built-in sequences.
 
@@ -2832,7 +3052,8 @@ class CostComposer:
         if isinstance(node.op, ast.Mult):
             for repeated, count in ((node.left, node.right), (node.right, node.left)):
                 sequence = self._resolve_length_receiver(
-                    scope_id, repeated, depth + 1, local_receivers
+                    scope_id, repeated, depth + 1, local_receivers,
+                    strict_string_conversion=strict_string_conversion,
                 )
                 if sequence.kind != "builtin" or sequence.detail not in sequence_types:
                     continue
@@ -2846,7 +3067,8 @@ class CostComposer:
                 # defined here is not: its ``__rmul__`` decides the result
                 # type, so the repetition establishes nothing.
                 counter = self._resolve_length_receiver(
-                    scope_id, count, depth + 1, local_receivers
+                    scope_id, count, depth + 1, local_receivers,
+                    strict_string_conversion=strict_string_conversion,
                 )
                 if counter.kind == "class":
                     return LengthReceiver.unknown(
@@ -2863,8 +3085,14 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Add):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
-            right = self._resolve_length_receiver(scope_id, node.right, depth + 1, local_receivers)
+            left = self._resolve_length_receiver(
+                scope_id, node.left, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
+            right = self._resolve_length_receiver(
+                scope_id, node.right, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
             if (
                 left.kind == "builtin"
                 and left.detail in sequence_types
@@ -2881,7 +3109,10 @@ class CostComposer:
             )
 
         if isinstance(node.op, ast.Mod):
-            left = self._resolve_length_receiver(scope_id, node.left, depth + 1, local_receivers)
+            left = self._resolve_length_receiver(
+                scope_id, node.left, depth + 1, local_receivers,
+                strict_string_conversion=strict_string_conversion,
+            )
             if left.kind == "builtin" and left.detail in ("str", "bytes"):
                 return self._builtin_receiver(
                     left.detail,
@@ -2898,6 +3129,8 @@ class CostComposer:
         scope_id: str,
         call: ast.Call,
         local_receivers: Optional[Dict[str, LengthReceiver]] = None,
+        *,
+        strict_string_conversion: bool = False,
     ) -> LengthReceiver:
         """Receiver evidence for the result of a call expression."""
         if not isinstance(call.func, ast.Name):
@@ -2913,6 +3146,13 @@ class CostComposer:
                 f"'{self._unparse(call)}' is not established"
             )
         if name in SIZED_BUILTIN_TYPES:
+            if strict_string_conversion and name == "str" and (
+                call.keywords or len(call.args) > 1
+                or call.args and not isinstance(call.args[0], ast.Constant)
+            ):
+                # str(value) may return a subclass from a user __str__ hook.
+                # A decoder or custom object is not proof of exact str.
+                return LengthReceiver.unknown("str() may delegate to an unproven conversion")
             return self._named_builtin_receiver(name, f"'{name}()' constructor result")
         if self._classes_by_name().get(name):
             receiver = self._class_receiver(
@@ -3085,7 +3325,9 @@ class CostComposer:
             f"annotation '{self._unparse(annotation)}' does not establish a sized type"
         )
 
-    def _resolve_named_receiver(self, scope_id: str, name: str, depth: int) -> LengthReceiver:
+    def _resolve_named_receiver(
+        self, scope_id: str, name: str, depth: int, *, strict_string_conversion: bool = False
+    ) -> LengthReceiver:
         """Receiver evidence for a name, from every binding it has in its own scope.
 
         Every binding of the name inside the scope is collected and they must
@@ -3135,14 +3377,21 @@ class CostComposer:
             else list(getattr(info.node, "body", []))
         )
 
-        for node in iter_scope_nodes(statements):
+        binding_nodes = (
+            iter_binding_nodes(statements, eager_annotations=self.index.eager_annotations)
+            if strict_string_conversion else iter_scope_nodes(statements)
+        )
+        for node in binding_nodes:
             if isinstance(node, ast.Assign):
                 if not self._targets_bind_name(node.targets, name):
                     continue
                 if any(
                     isinstance(target, ast.Name) and target.id == name for target in node.targets
                 ):
-                    bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                    bindings.append(self._resolve_length_receiver(
+                        scope_id, node.value, depth + 1,
+                        strict_string_conversion=strict_string_conversion,
+                    ))
                 else:
                     bindings.append(LengthReceiver.unknown(
                         f"'{name}' is bound by unpacking on line {getattr(node, 'lineno', 0)}"
@@ -3161,7 +3410,10 @@ class CostComposer:
                 # have to agree, which keeps ``buffer: list = [0] * n`` constant
                 # while leaving ``value: list = Custom()`` unresolved.
                 bindings.append(self._annotation_receiver(scope_id, node.annotation))
-                bindings.append(self._resolve_length_receiver(scope_id, node.value, depth + 1))
+                bindings.append(self._resolve_length_receiver(
+                    scope_id, node.value, depth + 1,
+                    strict_string_conversion=strict_string_conversion,
+                ))
             elif isinstance(node, ast.AugAssign):
                 if isinstance(node.target, ast.Name) and node.target.id == name:
                     bindings.append(LengthReceiver.unknown(
@@ -3218,6 +3470,10 @@ class CostComposer:
                     bindings.append(LengthReceiver.unknown(
                         f"'{name}' is bound to a definition, not to a sized object"
                     ))
+            elif strict_string_conversion and name in bound_names(node):
+                bindings.append(LengthReceiver.unknown(
+                    f"'{name}' has an unsupported binding on line {getattr(node, 'lineno', 0)}"
+                ))
 
         if not bindings:
             return LengthReceiver.unknown(
@@ -3239,6 +3495,10 @@ class CostComposer:
                 return LengthReceiver.unknown(
                     f"'{name}' is bound to more than one kind of object in '{info.name}'"
                 )
+        if strict_string_conversion and not merged.assumed:
+            assumption = next((binding for binding in bindings if binding.assumed), None)
+            if assumption is not None:
+                return assumption
         return merged
 
     @staticmethod
@@ -3423,6 +3683,10 @@ class CostComposer:
         """Resolves built-in function calls under explicit, documented assumptions."""
         fname = site.callee_name
         call = site.call_node
+        scope_info = self.index.functions.get(site.caller_id)
+        scope = scope_info.node if scope_info else (
+            self.index.module_func.node if self.index.module_func else None
+        )
 
         if fname == "next" and call and call.args and isinstance(call.args[0], ast.GeneratorExp):
             return ComplexityClass.unknown(), False, "Work before the first yield of a generator expression is unresolved"
@@ -3874,8 +4138,22 @@ class CostComposer:
                     if found_cost:
                         total = ComplexityClass.dominant_of(ComplexityClass.linearithmic(), ComplexityClass.multiply(ComplexityClass.linear(), found_cost))
                         return total, True, f"sorted() with key function '{key_name}' ({total.big_o})"
-                    elif key_kw.id in BUILTIN_COST_MODEL:
-                        return ComplexityClass.linearithmic(), True, f"sorted() with built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] == ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.linearithmic(), True, f"sorted() with constant-cost built-in key '{key_name}' in O(n log n)"
+                    elif (
+                        key_kw.id in BUILTIN_COST_MODEL
+                        and BUILTIN_COST_MODEL[key_kw.id] > ComplexityClass.constant()
+                        and not _name_is_rebound_in_enclosing_functions(scope, key_kw.id, self.index)
+                        and self.index.resolve_origin(key_kw) == f"builtins.{key_kw.id}"
+                    ):
+                        return ComplexityClass.unknown(
+                            f"non-constant built-in key callback '{key_name}' has unknown input size"
+                        ), False, f"sorted() key '{key_name}' is not constant-cost; callback input size is unknown"
                     else:
                         return ComplexityClass.unknown(f"unresolved key function '{key_name}'"), False, f"sorted() with unresolved key function '{key_name}'"
             return (
@@ -3998,10 +4276,97 @@ class CostComposer:
             return ComplexityClass.multi_variable("n*m")
         return ComplexityClass.multiply(multiplier, cost)
 
+    @staticmethod
+    def _string_loop_bounds(loops: List[LoopInfo]) -> Dict[Tuple[str, int], ComplexityClass]:
+        """Use known per-loop bounds instead of treating each depth as linear."""
+        result: Dict[Tuple[str, int], ComplexityClass] = {}
+        pending = [(loop, ComplexityClass.constant(), 1) for loop in loops]
+        while pending:
+            loop, outer, depth = pending.pop()
+            bound = scale_string_call(outer, ComplexityClass.from_big_o(loop.complexity_class))
+            result[(f"loop@{loop.lineno}", depth)] = bound
+            pending.extend((child, bound, depth + 1) for child in loop.children)
+        return result
+
+    def _expression_parents(self) -> Dict[int, ast.AST]:
+        if self._expression_parent_cache is None:
+            root = self.index.module_func.node if self.index.module_func else None
+            self._expression_parent_cache = {
+                id(child): node
+                for node in ast.walk(root)
+                for child in ast.iter_child_nodes(node)
+            } if root is not None else {}
+        return self._expression_parent_cache
+
+    def _string_call_profile(self, site: CallSite) -> Optional[StringMethodCost]:
+        call = site.call_node
+        if (
+            call is None or (site.is_resolved and site.callee_id)
+            or not isinstance(call.func, ast.Attribute)
+            or call.func.attr not in STRING_METHODS
+        ):
+            return None
+        key = (site.caller_id, id(call))
+        if key in self._string_call_cache:
+            return self._string_call_cache[key]
+
+        # Existing receiver inference is function scoped. Do not reuse that
+        # evidence in an implicit comprehension, lambda or class scope.
+        parents = self._expression_parents()
+        parent = parents.get(id(call))
+        implicit_scope = False
+        while parent is not None and not isinstance(
+            parent, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)
+        ):
+            if isinstance(parent, (ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                implicit_scope = True
+                break
+            parent = parents.get(id(parent))
+
+        def builtin_type(value: ast.AST) -> Optional[str]:
+            if (implicit_scope or self._source_may_hide_bindings()) and any(
+                isinstance(node, ast.Name) for node in ast.walk(value)
+            ):
+                return None
+            evidence = self._resolve_length_receiver(
+                site.caller_id, value, strict_string_conversion=True
+            )
+            if evidence.kind != "builtin":
+                return None
+            if evidence.assumed:
+                if self._string_contract_ambiguous is None:
+                    # A non-object base may be an alias, imported hierarchy,
+                    # or factory the local resolver cannot prove unrelated.
+                    self._string_contract_ambiguous = any(
+                        not isinstance(base, ast.Name) or base.id != "object"
+                        or self._name_is_rebound_outside("object", None)
+                        for cls in self._class_definitions().values()
+                        for base in cls.bases
+                    )
+                if self._string_contract_ambiguous:
+                    return None
+            return evidence.detail
+
+        profile = model_string_method(call, builtin_type)
+        self._string_call_cache[key] = profile
+        return profile
+
     def _resolve_call_site_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
         """Resolve call cost, including eagerly evaluated argument expressions."""
+        if site.delegation is not None:
+            profile = site.delegation
+            if profile.kind == "unknown":
+                reason = f"Unresolved yield from on line {site.lineno}: {profile.description}"
+                return ComplexityClass.unknown(reason), False, reason
+            if profile.kind in ("constant", "linear"):
+                bound = ComplexityClass.linear() if profile.kind == "linear" else ComplexityClass.constant()
+                return bound, True, f"Delegated iteration over {profile.description}: {bound.big_o}"
+            if site.callee_id == site.caller_id:
+                reason = "Recursive yield from delegation has no verified exhaustion bound"
+                return ComplexityClass.unknown(reason), False, reason
+
         arg_time, _, args_complete, args_reason = (
             self._evaluate_call_argument_profile(site.call_node, site.caller_id)
         )
@@ -4051,6 +4416,10 @@ class CostComposer:
 
             callee_cost = self.computed_costs.get(site.callee_id)
             if callee_cost:
+                if (callee_info and callee_info.is_generator and site.generator_consumption == "full"
+                        and (not callee_cost.cost_model_complete or callee_cost.time_complexity.category in ("unknown", "unsupported"))):
+                    reason = f"Full iteration cost of generator '{site.callee_name}' is unresolved"
+                    return ComplexityClass.unknown(reason), False, reason
                 resolved_cost = callee_cost.time_complexity
                 node = callee_info.node if callee_info else None
 
@@ -4096,9 +4465,20 @@ class CostComposer:
                         ):
                             resolved_cost = ComplexityClass.constant()
 
-                return include_arguments(resolved_cost, f"Resolved to user function '{site.callee_name}'")
+                description = (f"Full delegated iteration of generator '{site.callee_name}'"
+                               if site.delegation is not None else f"Resolved to user function '{site.callee_name}'")
+                return include_arguments(resolved_cost, description)
 
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
+
+        if (site.unresolved_reason or "").startswith(f"{UNRESOLVED_PREFIX}:"):
+            # A property getter may run here but which one is not established
+            # (issue #118): report that instead of an external-call message.
+            reason = (
+                f"unresolved property access '{site.callee_name}' on line {site.lineno}: "
+                f"{describe_unresolved_reason(site.unresolved_reason)}"
+            )
+            return ComplexityClass.unknown(reason), False, reason
 
         is_super_call = bool(
             site.call_node
@@ -4106,6 +4486,14 @@ class CostComposer:
                 site.caller_id, site.call_node
             )
         )
+
+        if site.unresolved_reason == "builtin:deque_constructor":
+            call = site.call_node
+            iterable = bool(call.args or any(k.arg != "maxlen" for k in call.keywords))
+            return include_arguments(
+                ComplexityClass.linear() if iterable else ComplexityClass.constant(),
+                "collections.deque() construction with established standard-library origin",
+            )
 
         # Resolve built-in functions without misclassifying super() calls.
         if not is_super_call and (
@@ -4117,30 +4505,28 @@ class CostComposer:
                 return cost, False, description
             return include_arguments(cost, description)
 
-        # Resolve standard container methods.
-        if (
-            not is_super_call
-            and site.call_node
-            and isinstance(site.call_node.func, ast.Attribute)
-        ):
-            method_name = site.call_node.func.attr
+        if not is_super_call:
+            string_cost = self._string_call_profile(site)
+            if string_cost is not None:
+                return include_arguments(string_cost.time, string_cost.explanation)
+
+        # Apply a container model only to the type/method pair established
+        # by the call graph. Unknown and incompatible receivers stay partial.
+        if (not is_super_call and site.call_node
+                and isinstance(site.call_node.func, ast.Attribute)
+                and site.callee_name in BUILTIN_CONTAINER_METHODS):
+            receiver = site.container_receiver
+            if receiver is None:
+                reason = f"{site.callee_name}() receiver has no established compatible built-in container or source-method target"
+                return ComplexityClass.unknown(reason), False, reason
             caller_info = self.index.functions.get(site.caller_id)
             cost, valid, description = self._resolve_container_method_cost(
-                site.call_node, method_name, caller_info.node if caller_info else None
+                site.call_node, site.callee_name, caller_info.node if caller_info else None,
+                receiver.kind,
             )
             if valid:
-                return include_arguments(cost, description)
-            if method_name == "clear":
-                return cost, False, description
-
-        if (
-            not is_super_call
-            and site.callee_name in BUILTIN_METHOD_COST_MODEL
-        ):
-            return include_arguments(
-                BUILTIN_METHOD_COST_MODEL[site.callee_name],
-                f"Standard container method '{site.callee_name}'",
-            )
+                return include_arguments(cost, f"{description}; receiver evidence: {receiver.basis}")
+            return cost, False, description
 
         return (
             ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"),
