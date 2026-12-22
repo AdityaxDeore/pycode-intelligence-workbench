@@ -890,7 +890,7 @@ def lookup_keys(mapping, keys):
 
 def test_g9_set_membership():
     code = """
-def check_set(unique_set, items):
+def check_set(unique_set: set, items):
     for item in items:
         if item in unique_set:
             pass
