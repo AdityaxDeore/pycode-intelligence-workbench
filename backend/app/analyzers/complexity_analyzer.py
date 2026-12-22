@@ -614,8 +614,8 @@ class ComplexityAnalyzer:
                 "O(log n)": log_val,
                 "O(n)": float(n),
                 "O(n log n)": n_log_n,
-                "O(nÂ²)": float(min(n2, 5000.0)),
-                "O(nÂ³)": float(n3),
+                "O(n²)": float(min(n2, 5000.0)),
+                "O(n³)": float(n3),
                 "O(2^n)": float(exp2),
                 "O(3^n)": float(exp3),
                 "O(n!)": float(fact),
@@ -641,9 +641,9 @@ class ComplexityAnalyzer:
             elif parsed.category == "polynomial":
                 if single_n_variable and parsed.log_degree == 0:
                     if parsed.poly_degree == 2:
-                        canonical_active = "O(nÂ²)"
+                        canonical_active = "O(n²)"
                     elif parsed.poly_degree == 3:
-                        canonical_active = "O(nÂ³)"
+                        canonical_active = "O(n³)"
             elif parsed.category == "exponential":
                 if single_n_variable and parsed.poly_degree == 0:
                     if parsed.exp_base == 2:

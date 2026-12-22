@@ -1,3 +1,5 @@
+from pathlib import Path
+import re
 import pytest
 from app.analyzers.ast_parser import SafeASTParser
 from app.analyzers.complexity_analyzer import ComplexityAnalyzer
@@ -835,15 +837,15 @@ def test_preparse_nesting_ignores_fstring_format_spec_brackets(parser):
         ("O(log n)", "O(log n)"),
         ("O(n)", "O(n)"),
         ("O(n log n)", "O(n log n)"),
-        ("O(n^2)", "O(nÂ²)"),
-        ("O(n^3)", "O(nÂ³)"),
+        ("O(n^2)", "O(n²)"),
+        ("O(n^3)", "O(n³)"),
         ("O(2^n)", "O(2^n)"),
         ("O(3^n)", "O(3^n)"),
         ("O(n!)", "O(n!)"),
         ("O(n^4)", "UNAVAILABLE"),
         ("O(5^n)", "UNAVAILABLE"),
         ("O(n*m)", "UNAVAILABLE"),
-        ("O(nÂ²*m)", "UNAVAILABLE"),
+        ("O(n²*m)", "UNAVAILABLE"),
         ("Unknown", "UNAVAILABLE"),
         ("Unsupported / Cannot Determine", "UNAVAILABLE"),
     ],
@@ -852,3 +854,26 @@ def test_graph_active_complexity_classification(analyzer, complexity, expected):
     graph = analyzer._generate_graph_data(complexity)
     assert graph.active_complexity == expected
     assert len(graph.growth_points) == 7
+
+def test_growth_point_keys_match_frontend_curve_configs(analyzer):
+    repo_root = Path(__file__).resolve().parents[2]
+    frontend_path = repo_root / "frontend" / "components" / "ComplexityChart.tsx"
+    frontend_source = frontend_path.read_text(encoding="utf-8")
+
+    match = re.search(
+        r"const curveConfigs\s*:.*?=\s*\{(.*?)\n\s*\};",
+        frontend_source,
+        re.DOTALL,
+    )
+    assert match is not None, "Could not locate frontend curveConfigs"
+
+    frontend_keys = set(
+        re.findall(r'^\s*"([^"]+)"\s*:', match.group(1), re.MULTILINE)
+    )
+
+    graph = analyzer._generate_graph_data("O(n^2)")
+    backend_keys = set(graph.growth_points[0]) - {"n"}
+
+    assert backend_keys == frontend_keys
+    assert graph.active_complexity == "O(n²)"
+    assert graph.active_complexity in frontend_keys
