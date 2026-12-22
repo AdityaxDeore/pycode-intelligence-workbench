@@ -1,5 +1,5 @@
 from typing import Dict, Any, List, Optional, Tuple, Callable, Set
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime
 import re
 
@@ -531,6 +531,46 @@ class ComparisonService:
         return patterns_added, patterns_removed, patterns_retained
 
     @staticmethod
+    def _payload_fingerprint(value: Any) -> Any:
+        """Canonical hashable fingerprint of a JSON-like payload.
+
+        Two payloads that compare equal produce the same fingerprint, so
+        exact occurrences can be indexed in a dict instead of matched by
+        pairwise comparison. Numbers share one tag so 1, 1.0 and True --
+        equal under ``==`` -- fingerprint alike; containers are tagged by
+        type so a list never fingerprints as a tuple.
+        """
+        if isinstance(value, dict):
+            return (
+                "dict",
+                tuple(
+                    sorted(
+                        (
+                            (
+                                ComparisonService._payload_fingerprint(k),
+                                ComparisonService._payload_fingerprint(v),
+                            )
+                            for k, v in value.items()
+                        ),
+                        key=repr,
+                    )
+                ),
+            )
+        if isinstance(value, (list, tuple)):
+            return (
+                type(value).__name__,
+                tuple(ComparisonService._payload_fingerprint(v) for v in value),
+            )
+        if isinstance(value, (set, frozenset)):
+            return (
+                type(value).__name__,
+                frozenset(ComparisonService._payload_fingerprint(v) for v in value),
+            )
+        if isinstance(value, bool) or isinstance(value, (int, float)):
+            return ("num", value)
+        return (type(value).__name__, value)
+
+    @staticmethod
     def _compare_unresolved_inventory(
         base_snap: Dict[str, Any],
         target_snap: Dict[str, Any],
@@ -581,13 +621,21 @@ class ComparisonService:
             # Pair exact payloads first so that, when same-key occurrences
             # differ in details outside the key (col_offset, loop_depth,
             # reason), the occurrence left unmatched is the one that
-            # actually appeared/disappeared.
+            # actually appeared/disappeared. Index base occurrences by
+            # canonical payload fingerprint, each mapped to a queue of
+            # occurrence indices, so exact matching stays linear in the
+            # group size instead of scanning every base occurrence for
+            # every target occurrence (O(k^2) for k duplicates).
+            base_queues: Dict[Any, Any] = defaultdict(deque)
+            for b_index in b_indices:
+                fingerprint = ComparisonService._payload_fingerprint(b_items[b_index])
+                base_queues[fingerprint].append(b_index)
             for t_index in t_indices:
-                for b_index in b_indices:
-                    if b_index not in matched_base and b_items[b_index] == t_items[t_index]:
-                        matched_base.add(b_index)
-                        matched_target.add(t_index)
-                        break
+                fingerprint = ComparisonService._payload_fingerprint(t_items[t_index])
+                queue = base_queues.get(fingerprint)
+                if queue:
+                    matched_base.add(queue.popleft())
+                    matched_target.add(t_index)
             # Pair any remaining same-key occurrences in order; they are
             # retained under the existing key identity, showing the target
             # payload.

@@ -203,3 +203,32 @@ def test_compare_records_preserves_duplicate_occurrences_end_to_end():
     assert diff.unresolved_costs_diff.delta == -1
     assert len(diff.unresolved_costs_diff.removed) == 1
     assert len(diff.unresolved_costs_diff.retained) == 1
+
+
+def test_large_duplicate_group_matches_exact_payloads_first():
+    # Stress: thousands of same-key occurrences whose payloads differ only
+    # outside the key. Exact-payload matching must stay indexed (payload
+    # fingerprint -> occurrence queue), not a nested scan, and the
+    # occurrence left unmatched must be the one that actually disappeared.
+    base = [_call(col_offset=i) for i in range(4000)]
+    # Target keeps every occurrence except col_offset 0 and 3999, reversed
+    # so a positional pairing would attribute the removals wrongly.
+    target = [_call(col_offset=i) for i in range(3998, 0, -1)]
+
+    diff = _diff(base, target)
+
+    assert diff.base_count == 4000
+    assert diff.target_count == 3998
+    assert diff.delta == -2
+    assert diff.status == "CHANGED"
+    assert sorted(item["col_offset"] for item in diff.removed) == [0, 3999]
+    assert diff.added == []
+    assert len(diff.retained) == 3998
+    _assert_agrees(diff)
+
+    # Identical large group: everything retained, nothing added/removed.
+    same = _diff(base, [_call(col_offset=i) for i in range(4000)])
+    assert same.status == "IDENTICAL"
+    assert same.delta == 0
+    assert len(same.retained) == 4000
+    _assert_agrees(same)
