@@ -25,6 +25,12 @@ from app.analyzers.operation_analyzer import (
     _scope_body,
     is_constant_sized_materializing_call,
 )
+from app.analyzers.stdlib_cost_model import (
+    SEQUENCE_OPERATIONS,
+    SequenceOperationOrigins,
+    sequence_argument,
+    sequence_time_bound,
+)
 from app.analyzers.string_method_costs import (
     STRING_METHODS,
     StringMethodCost,
@@ -500,6 +506,8 @@ class CostComposer:
         self.computed_costs: Dict[str, FunctionCost] = {}
         # Operation diagnostics retained per execution scope for cost evidence.
         self.operation_reports: Dict[str, OperationReport] = {}
+        self._sequence_operation_origins = SequenceOperationOrigins(index)
+        self._sequence_operation_cache: Dict[int, Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]] = {}
         # Lazily built indexes supporting len() receiver resolution. They are
         # derived from the immutable AST and the function index, so building
         # them never mutates analysis state.
@@ -837,19 +845,16 @@ class CostComposer:
                         elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
-                            is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
                             if self._string_call_profile(site) is not None:
                                 scaled_cost = scale_string_call(multiplier, c_cost)
-                            elif is_independent and c_cost.category == "linear":
-                                scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
-                                scaled_cost = ComplexityClass.multiply(multiplier, c_cost)
+                                scaled_cost = self._scale_loop_call(site, c_cost)
                             loop_class = ComplexityClass.dominant_of(loop_class, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Comprehension loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
                             )
                             loop_reasons.append(
-                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside comprehension of depth {loop_depth} "
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside comprehension of depth {site.loop_depth} "
                                 f"scales total time to {scaled_cost.big_o}."
                             )
 
@@ -981,9 +986,11 @@ class CostComposer:
         known_classes = [c for c in (loop_class, sequential_call_class, builtin_class) if c.category not in ("unknown", "unsupported")]
         for site in self.call_graph.call_sites:
             if site.caller_id == func_id:
-                c_cost, is_complete, _ = self._resolve_call_site_cost(site)
+                c_cost, is_complete, explanation = self._resolve_call_site_cost(site)
                 if is_complete and c_cost.category not in ("unknown", "unsupported"):
                     known_classes.append(c_cost)
+                    if self._sequence_operation(site)[0] is not None:
+                        cost.detected_patterns.append(f"Line {site.lineno}: {explanation}")
         if recurrence_rel is not None and recurrence_rel.is_solved:
             rec_class = recurrence_rel.solved_complexity
             if rec_class.category not in ("unknown", "unsupported"):
@@ -1078,6 +1085,18 @@ class CostComposer:
             if op_report.space_complexity_from_allocations != "O(1)":
                 local_alloc_class = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
                 cost.detected_patterns.append(f"Auxiliary memory allocation: {local_alloc_class.big_o}")
+            if not has_async_iter:
+                for site in self.call_graph.call_sites:
+                    if site.caller_id != func_id or not site.is_in_loop:
+                        continue
+                    origin, sequence, bound, _ = self._sequence_operation(site)
+                    if origin and bound and isinstance(sequence, ast.Name) and SEQUENCE_OPERATIONS[origin].grows:
+                        # One extra retained list slot per bounded call in the worst case.
+                        growth = ComplexityClass.from_big_o(ComplexityClass.polynomial(float(site.loop_depth)).big_o)
+                        local_alloc_class = ComplexityClass.dominant_of(local_alloc_class, growth)
+                        cost.detected_patterns.append(
+                            f"Repeated {origin} calls may retain {growth.big_o} extra list slots"
+                        )
 
             # 2. Peak live heap: caller allocations and temporary call arguments
             # remain live while the callee executes.
@@ -1399,16 +1418,14 @@ class CostComposer:
                                     scaled_cost = ComplexityClass.multi_variable("n*m")
                                 else:
                                     scaled_cost = ComplexityClass.multiply(bound, c_cost)
-                            elif is_independent and c_cost.category == "linear":
-                                scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
-                                scaled_cost = ComplexityClass.multiply(multiplier, c_cost)
+                                scaled_cost = self._scale_loop_call(site, c_cost)
                             max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
                             )
                             reasoning_additions.append(
-                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside loop of depth {loop_depth} "
+                                f"Enclosed helper call '{site.callee_name}' ({c_cost.big_o}) inside loop of depth {site.loop_depth} "
                                 f"multiplies iteration cost, scaling total time to {scaled_cost.big_o}."
                             )
 
@@ -4197,6 +4214,68 @@ class CostComposer:
             and (first.value.value is None or isinstance(first.value.value, (ast.Name, ast.Constant)))
         )
 
+    def _sequence_operation(
+        self, site: CallSite
+    ) -> Tuple[Optional[str], Optional[ast.expr], Optional[ComplexityClass], str]:
+        call = site.call_node
+        if call is None:
+            return None, None, None, ""
+        if id(call) in self._sequence_operation_cache:
+            return self._sequence_operation_cache[id(call)]
+
+        origin = self._sequence_operation_origins.resolve(site.caller_id, call)
+        sequence = sequence_argument(origin, call) if origin else None
+        bound = None
+        detail = ""
+        if origin and sequence is None:
+            detail = "unsupported argument form, search bounds, or custom key callback"
+        elif origin and sequence is not None:
+            operation = SEQUENCE_OPERATIONS[origin]
+            receiver = self._resolve_length_receiver(site.caller_id, sequence)
+            allowed = ("list",) if operation.mutable else ("list", "tuple")
+            if operation.grows and site.is_in_loop and self._sequence_operation_origins.grows_iterated_list(call, sequence):
+                detail = "grows the list being traversed; the loop cardinality is unresolved"
+            elif receiver.kind != "builtin" or receiver.detail not in allowed:
+                detail = f"requires evidence of a built-in {' or '.join(allowed)} argument"
+            else:
+                bound = sequence_time_bound(origin, call, sequence)
+                evidence = f"{receiver.detail} established by {receiver.basis}"
+                if receiver.assumed:
+                    evidence += "; assumes the built-in runtime type"
+                detail = (
+                    f"{bound.big_o} time, O(1) auxiliary work space; {operation.effect} "
+                    f"({evidence}; unit-cost comparisons, excludes input storage and resizing)"
+                )
+        result = (origin, sequence, bound, detail)
+        self._sequence_operation_cache[id(call)] = result
+        return result
+
+    def _scale_loop_call(self, site: CallSite, cost: ComplexityClass) -> ComplexityClass:
+        depth = max(1, site.loop_depth)
+        multiplier = ComplexityClass.polynomial(float(depth))
+        origin, sequence, intrinsic_cost, _ = self._sequence_operation(site)
+        if origin and sequence is not None and intrinsic_cost and cost.big_o == intrinsic_cost.big_o:
+            # Only the sequence argument supplies the size to these models;
+            # the inserted/search item is not an independent size dimension.
+            call = site.call_node
+            assert call is not None
+            args = [*call.args, *(kw.value for kw in call.keywords)]
+            independent = any(
+                arg is sequence and profile.get("category") == "INDEPENDENT_INPUT_SIZE"
+                for arg, profile in zip(args, site.arg_classifications)
+            )
+            if independent and cost.category in ("linear", "logarithmic"):
+                factor = "m" if cost.category == "linear" else "log m"
+                return ComplexityClass.from_big_o(f"O({multiplier._raw_expression()}*{factor})")
+            if cost.category == "logarithmic" and depth > 1:
+                return ComplexityClass("polynomial", poly_degree=float(depth), log_degree=1.0, is_tight=False)
+            return ComplexityClass.from_big_o(ComplexityClass.multiply(multiplier, cost).big_o)
+        elif cost.category == "linear" and any(
+            profile.get("category") == "INDEPENDENT_INPUT_SIZE" for profile in site.arg_classifications
+        ):
+            return ComplexityClass.multi_variable("n*m")
+        return ComplexityClass.multiply(multiplier, cost)
+
     @staticmethod
     def _string_loop_bounds(loops: List[LoopInfo]) -> Dict[Tuple[str, int], ComplexityClass]:
         """Use known per-loop bounds instead of treating each depth as linear."""
@@ -4300,6 +4379,13 @@ class CostComposer:
             if arg_time > ComplexityClass.constant():
                 description += f"; eager call arguments add {arg_time.big_o} work"
             return combined, True, description
+
+        origin, _, sequence_cost, detail = self._sequence_operation(site)
+        if origin is not None:
+            description = f"Standard-library {origin}: {detail}"
+            if sequence_cost is None:
+                return ComplexityClass.unknown(description), False, description
+            return include_arguments(sequence_cost, description)
 
         if site.is_resolved and site.callee_id:
             callee_info = self.index.functions.get(site.callee_id)
