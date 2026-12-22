@@ -190,7 +190,7 @@ describe("Home stale analysis results", () => {
     fireEvent.click(screen.getByRole("button", { name: "Re-run Analyze" }));
 
     await waitFor(() => expect(screen.getByTestId("time-complexity").textContent).toBe("O(n)"));
-    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(EDITED, undefined, false);
+    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(EDITED, undefined, false, null);
     expect(screen.queryByTestId("stale-result-notice")).toBeNull();
   });
 
@@ -223,6 +223,6 @@ describe("Home stale analysis results", () => {
     fireEvent.click(screen.getByLabelText("Include source code in JSON export"));
     await analyzeAndWait("O(n²)");
 
-    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(ORIGINAL, undefined, true);
+    expect(mockedAnalyzeCode).toHaveBeenLastCalledWith(ORIGINAL, undefined, true, null);
   });
 });
