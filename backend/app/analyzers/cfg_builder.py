@@ -4,6 +4,11 @@ from collections import deque
 from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionTypes
+from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
+
+_ASSERTION_ANCESTORS = tuple(
+    base for base in AssertionError.__mro__ if issubclass(base, BaseException)
+)
 
 CFGBlockType = Literal[
     "entry",
@@ -307,6 +312,7 @@ class CFGBuilder:
         self.exception_scope = None
         self.function_index = None
         self.scope_node = None
+        self.delegation_resolver: Optional[DelegationResolver] = None
 
     def _collect_scope_names(self, body: List[ast.stmt]) -> Set[str]:
         names: Set[str] = set()
@@ -590,6 +596,10 @@ class CFGBuilder:
     def build_from_body(self, body: List[ast.stmt]) -> ControlFlowGraph:
         """Builds the CFG for the provided sequence of statements."""
         self.scope_names = self._collect_scope_names(body)
+        if self.exception_types is None:
+            synthetic_mod = ast.Module(body=body, type_ignores=[])
+            self.exception_types = ExceptionTypes(synthetic_mod)
+            self.exception_scope = self.exception_types.scopes[synthetic_mod]
         if not body:
             # Empty scope: Entry -> Exit
             self._add_edge(self.entry_id, self.exit_id, edge_type="fallthrough")
@@ -633,34 +643,19 @@ class CFGBuilder:
             # Only expressions evaluated by this statement are inspected; nested
             # statement bodies and nested generator scopes are handled separately.
             for yield_node in self._get_statement_yields(stmt):
-                is_delegated = isinstance(yield_node, ast.YieldFrom)
+                if isinstance(yield_node, ast.YieldFrom):
+                    curr = self._handle_delegation(yield_node, curr)
+                    continue
                 suspension = self._create_block(
-                    block_type="yield_suspension",
-                    label="yield from suspension" if is_delegated else "yield suspension",
+                    block_type="yield_suspension", label="yield suspension",
                     lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
                 )
                 continuation = self._create_block(
-                    block_type="basic_block",
-                    label="resume after yield from" if is_delegated else "resume after yield",
+                    block_type="basic_block", label="resume after yield",
                     lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
                 )
-                self._add_edge(
-                    curr.block_id,
-                    suspension.block_id,
-                    edge_type="yield_suspend",
-                    label="delegated suspension" if is_delegated else "generator suspended",
-                )
-                self._add_edge(
-                    suspension.block_id,
-                    continuation.block_id,
-                    edge_type="yield_resume",
-                    label="resume after delegated iteration" if is_delegated else "next generator advancement",
-                )
-                if is_delegated:
-                    self._add_limitation(
-                        "yield from delegation and injected-exception behavior are "
-                        "modeled conservatively; delegated iterator execution is not evaluated"
-                    )
+                self._add_edge(curr.block_id, suspension.block_id, "yield_suspend", "generator suspended")
+                self._add_edge(suspension.block_id, continuation.block_id, "yield_resume", "next generator advancement")
                 curr = continuation
 
             # Check if this statement has an embedded branching expression requiring lowering
@@ -1326,6 +1321,48 @@ class CFGBuilder:
                         label="suppressed (candidate)",
                     )
 
+    def _handle_delegation(self, node: ast.YieldFrom, curr: BasicBlock) -> BasicBlock:
+        """Summarize repeated delegate advancements, not a single yield."""
+        profile = (
+            self.delegation_resolver.resolve(self.scope_id, node.value)
+            if self.delegation_resolver is not None else UNKNOWN
+        )
+        header = self._create_block(
+            block_type="loop_header", label=f"yield from: {profile.description}", lineno=node.lineno,
+        )
+        continuation = self._create_block(
+            block_type="basic_block", label="delegate exhausted", lineno=node.lineno,
+        )
+        self._add_edge(curr.block_id, header.block_id, "fallthrough", "evaluate delegate once")
+        self._add_edge(header.block_id, continuation.block_id, "loop_exit", "delegate exhausted (StopIteration)")
+        if profile.empty:
+            return continuation
+        suspension = self._create_block(
+            block_type="yield_suspension", label="yield from suspension", lineno=node.lineno,
+        )
+        self._add_edge(header.block_id, suspension.block_id, "yield_suspend", "delegate yields item")
+        self._add_edge(suspension.block_id, header.block_id, "yield_resume", "advance same delegate")
+        # Exhaustion is distinct from a non-StopIteration failure. Candidate
+        # propagation uses the existing try/cleanup machinery; no delegate
+        # body or send/throw/close protocol is executed or simulated exactly.
+        self._add_limitation(
+            "yield from delegation summarizes normal iteration and candidate exception propagation; "
+            "injected send/throw/close and exact delegate termination are not modeled"
+        )
+        if profile.kind == "unknown":
+            self._add_limitation(f"yield from delegation unresolved: {profile.description}")
+        for depth in range(len(self.try_stack), 0, -1):
+            context = self.try_stack[depth - 1]
+            for handler, target in context.handlers:
+                self._route_abrupt_transfer(
+                    header, "except_dispatch", target,
+                    "delegate exception (candidate)", target_try_depth=depth,
+                )
+                if handler.type is None and not context.is_star:
+                    return continuation
+        self._route_abrupt_transfer(header, "raise", self.exit_id, "delegate exception (unhandled candidate)")
+        return continuation
+
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
         curr.add_statement(stmt)
@@ -1413,29 +1450,17 @@ class CFGBuilder:
             return None
         return any(exc_type in ancestors for exc_type in cleanup_ctx.suppressed_types)
 
-    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
-        self._inspect_statement_expressions(stmt)
-        if self.try_stack and curr.statements:
-            # Keep candidate edges for earlier operations separate from
-            # the explicit raise's outgoing edges.
-            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
-            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
-            curr = raise_block
-        curr.add_statement(stmt)
-        curr.terminator_type = "raise"
-        ancestors = self._raised_type(stmt)
-        if ancestors is None:
-            self._add_limitation("Explicit exception type or handler order could not be resolved statically")
-        label = "raise (unhandled)" if self.try_stack else "raise"
-        return self._route_exception_from_block(curr, ancestors, unhandled_label=label)
-
-    def _route_exception_from_block(
+    def _dispatch_exception(
         self,
         curr: BasicBlock,
         ancestors: Optional[Tuple[Any, ...]],
-        unhandled_label: str = "raise",
+        *,
+        unhandled_label: str,
     ) -> BasicBlock:
+        """Routes a raising block through active try/cleanup contexts."""
         uncertain = ancestors is None
+        if uncertain:
+            self._add_limitation("Explicit exception type or handler order could not be resolved statically")
 
         cleanup_idx = len(self.cleanup_stack) - 1
         may_suppress_ids: List[int] = []
@@ -1491,7 +1516,9 @@ class CFGBuilder:
                     uncertain = True
                     self._add_limitation("Explicit exception type or handler order could not be resolved statically")
                 self._route_abrupt_transfer(
-                    curr, "except_dispatch", target,
+                    curr,
+                    "except_dispatch",
+                    target,
                     "except_dispatch (candidate)" if uncertain else "except_dispatch (matched)",
                     target_try_depth=depth,
                     may_suppress_ids=tuple(may_suppress_ids),
@@ -1519,6 +1546,20 @@ class CFGBuilder:
             may_suppress_ids=tuple(may_suppress_ids),
         )
         return curr
+
+    def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
+        self._inspect_statement_expressions(stmt)
+        if self.try_stack and curr.statements:
+            # Keep candidate edges for earlier operations separate from
+            # the explicit raise's outgoing edges.
+            raise_block = self._create_block(block_type="raise_block", label="Raise", lineno=stmt.lineno)
+            self._add_edge(curr.block_id, raise_block.block_id, edge_type="fallthrough")
+            curr = raise_block
+        curr.add_statement(stmt)
+        curr.terminator_type = "raise"
+        ancestors = self._raised_type(stmt)
+        label = "raise (unhandled)" if self.try_stack else "raise"
+        return self._dispatch_exception(curr, ancestors, unhandled_label=label)
 
     def _may_raise_implicitly(self, statements) -> bool:
         # Explicit raises have their own dispatch. A nested try can still
@@ -1932,11 +1973,22 @@ class CFGBuilder:
         execution mode (-O), where assert statements are removed at compile time by the
         bytecode compiler, is outside the scope of this static analysis model.
         """
+        if isinstance(stmt.test, ast.IfExp):
+            if_exp = stmt.test
+            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
+            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
+            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
+            ast.copy_location(lowered, stmt)
+            lowered._decision_kind = "if_exp"
+            return self._handle_if(lowered, curr)
+
         self._record_decision("assert", 1)
         next_block = self._create_block(block_type="basic_block", label="Assert Pass")
         raise_block = self._create_block(block_type="raise_block", label="AssertionError", lineno=stmt.lineno)
         raise_block.statements.append(stmt)
         raise_block.terminator_type = "raise"
+        unhandled_label = "raise AssertionError (unhandled)" if self.try_stack else "raise AssertionError"
+        self._dispatch_exception(raise_block, _ASSERTION_ANCESTORS, unhandled_label=unhandled_label)
 
         if isinstance(stmt.test, ast.BoolOp):
             entry_test = self._build_boolean_expr(
@@ -1952,14 +2004,6 @@ class CFGBuilder:
                 false_target_id=next_block.block_id,
             )
             self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
-        elif isinstance(stmt.test, ast.IfExp):
-            if_exp = stmt.test
-            s_true = ast.Assert(test=if_exp.body, msg=stmt.msg)
-            s_false = ast.Assert(test=if_exp.orelse, msg=stmt.msg)
-            lowered = ast.If(test=if_exp.test, body=[s_true], orelse=[s_false])
-            ast.copy_location(lowered, stmt)
-            lowered._decision_kind = "if_exp"
-            return self._handle_if(lowered, curr)
         else:
             self._inspect_statement_expressions(stmt)
             test_block = self._create_block(
@@ -1972,14 +2016,6 @@ class CFGBuilder:
             self._add_edge(test_block.block_id, next_block.block_id, edge_type="branch_true", label="Pass")
             self._add_edge(test_block.block_id, raise_block.block_id, edge_type="branch_false", label="Fail")
 
-        assertion_ancestors = tuple(
-            base for base in AssertionError.__mro__ if issubclass(base, BaseException)
-        )
-        self._route_exception_from_block(
-            raise_block,
-            assertion_ancestors,
-            unhandled_label="raise AssertionError",
-        )
         return next_block
 
     def _finalize_with_cleanup(
@@ -2085,6 +2121,7 @@ class CFGBuilder:
             self.cleanup_stack.append(cleanup_ctx)
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
+        # Handler/else suites are protected only by enclosing try blocks and this try's finally.
         self.try_stack.pop()
         if stmt.orelse:
             else_start = self._create_block(block_type="basic_block", label="Try Else")
@@ -2257,6 +2294,7 @@ class CFGBuilder:
         cfgs: Dict[str, ControlFlowGraph] = {}
         index = FunctionIndex.from_ast(tree)
         exception_types = ExceptionTypes(tree)
+        delegation_resolver = DelegationResolver(index)
 
         # 1. Module-level CFG
         module_lineno = 1
@@ -2296,6 +2334,7 @@ class CFGBuilder:
             f_builder.exception_scope = exception_types.scopes.get(f_node)
             f_builder.function_index = index
             f_builder.scope_node = f_node
+            f_builder.delegation_resolver = delegation_resolver
             cfgs[func_id] = f_builder.build_from_body(f_body)
 
         # 3. Class Bodies (statements directly inside class definition, excluding methods)

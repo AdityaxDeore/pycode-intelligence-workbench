@@ -1762,19 +1762,6 @@ class TestDynamicNamespaceMutations:
     @pytest.mark.parametrize(
         "source",
         [
-            # Read-only unknown-key sys.modules lookup must not invalidate origins
-            """
-            import sys
-            from contextlib import suppress
-
-            def inspect_mod(name):
-                return sys.modules[name]
-
-            def subject():
-                with suppress(ValueError):
-                    raise ValueError()
-                return 1
-            """,
             # Read-only constant-key globals() lookup must not invalidate origins
             """
             import contextlib
@@ -1846,29 +1833,6 @@ class TestDynamicNamespaceMutations:
                     raise ValueError()
                 return 1
             """,
-            # Dynamic globals()[key] does not taint local import inside another function
-            """
-            def mutate(key):
-                globals()[key] = custom_contextlib
-
-            def subject():
-                import contextlib
-                with contextlib.suppress(ValueError):
-                    raise ValueError()
-                return 1
-            """,
-            # Unrelated statically known sys.modules entry leaves contextlib.suppress trusted
-            """
-            import sys
-            import contextlib
-            sys.modules["other_mod"] = custom_mod
-            sys.modules["other_mod"].suppress = custom_suppress
-
-            def subject():
-                with contextlib.suppress(ValueError):
-                    raise ValueError()
-                return 1
-            """,
             # Read-only __dict__ and vars() lookups must not invalidate origins
             """
             import contextlib
@@ -1906,6 +1870,58 @@ class TestDynamicNamespaceMutations:
         _assert_complete_invariants(cfg, 1)
         assert not any(e.edge_type == "raise" for e in cfg.edges)
         assert not _blocks_with_snippet(cfg, "return 1")[0].is_unreachable
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            # Read-only unknown-key sys.modules lookup must not invalidate FunctionIndex origin
+            """
+            import sys
+            from contextlib import suppress
+
+            def inspect_mod(name):
+                return sys.modules[name]
+
+            def subject():
+                with suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Dynamic globals()[key] does not taint local import inside another function
+            """
+            def mutate(key):
+                globals()[key] = custom_contextlib
+
+            def subject():
+                import contextlib
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+            # Unrelated statically known sys.modules entry leaves contextlib.suppress trusted
+            """
+            import sys
+            import contextlib
+            sys.modules["other_mod"] = custom_mod
+            sys.modules["other_mod"].suppress = custom_suppress
+
+            def subject():
+                with contextlib.suppress(ValueError):
+                    raise ValueError()
+                return 1
+            """,
+        ],
+    )
+    def test_function_index_preserves_suppress_origin_when_exception_types_is_conservative(self, source):
+        from app.analyzers.function_index import FunctionIndex
+
+        tree = ast.parse(dedent(source).strip())
+        idx = FunctionIndex.from_ast(tree)
+        subj = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "subject")
+        with_stmt = next(n for n in ast.walk(subj) if isinstance(n, ast.With))
+        assert idx.resolve_origin(with_stmt.items[0].context_expr.func, subj) == "contextlib.suppress"
+        cfg = _build(source)
+        _assert_partial_invariants(cfg)
 
     def test_ordinary_context_manager_remains_partial_with_exception_propagation(self):
         cfg = _build("""
