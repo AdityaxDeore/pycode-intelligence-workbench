@@ -417,6 +417,26 @@ Unlike `sorted()`, `list.sort()` sorts the existing list in place and returns
 `None`; it does not create a replacement sorted list. The time-cost model
 therefore does not imply that the operation allocates a second result list.
 
+### 7.4 Receiver-gated container method costs
+
+Container method names alone do not establish built-in dispatch. The call
+graph records compatible list, dict, set, tuple or standard-library deque
+receivers based on literal/comprehension syntax, verified constructor origins,
+or supported annotations and consistent local bindings. Annotations and
+modeled list operations are assumptions, not runtime type checks. Conflicting
+or unproven assignments (including nested branches, context-manager targets,
+and annotated assignments with an unproven initializer) remain unresolved.
+Alias resolution is bounded and flow-insensitive; complex inner scopes,
+dynamic namespaces, conditional-only bindings, and inherited source-class
+methods without an existing proven call target stay conservative.
+
+For direct methods on established source classes, the indexed user method
+takes precedence. A compatible built-in receiver is required for the container
+cost model and associated sort/copy/insert operation hints. In particular,
+list index-based pop shifts differ from dictionary and set removal (average
+constant time under the usual hashing assumptions). The analyzer does not
+execute user code or constructors to establish a receiver.
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
